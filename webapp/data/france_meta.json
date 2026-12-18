@@ -102,9 +102,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 215.0,
+      "wind_dir": 216.0,
       "vw": 1.8,
-      "snow72": 0.0,
+      "snow72": 0.1,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "Formation de petites plaques à vent"
@@ -136,7 +136,7 @@
       ],
       "wind_dir": 225.0,
       "vw": 3.0,
-      "snow72": 1.4,
+      "snow72": 0.7,
       "snowline_n": 1100,
       "snowline_s": 1100,
       "accidentel": "Formation de petites plaques à vent"
@@ -166,9 +166,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 166.0,
+      "wind_dir": 164.0,
       "vw": 0.9,
-      "snow72": 29.4,
+      "snow72": 14.4,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "Formation de petites plaques à vent"
@@ -195,9 +195,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 183.0,
+      "wind_dir": 181.0,
       "vw": 3.6,
-      "snow72": 1.2,
+      "snow72": 1.4,
       "snowline_n": 1300,
       "snowline_s": 1400,
       "accidentel": "Formation de rares et petites plaques à vent"
@@ -222,9 +222,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 170.0,
-      "vw": 3.5,
-      "snow72": 16.1,
+      "wind_dir": 171.0,
+      "vw": 3.6,
+      "snow72": 11.4,
       "snowline_n": 1200,
       "snowline_s": 1400,
       "accidentel": "quelques plaques dans la neige ventée en versant froid."
@@ -252,7 +252,7 @@
         "W"
       ],
       "wind_dir": 150.0,
-      "vw": 2.5,
+      "vw": 2.6,
       "snow72": 0.0,
       "snowline_n": 1300,
       "snowline_s": 1400,
@@ -283,9 +283,9 @@
         "W",
         "NW"
       ],
-      "wind_dir": 186.0,
+      "wind_dir": 185.0,
       "vw": 3.8,
-      "snow72": 1.8,
+      "snow72": 1.1,
       "snowline_n": 1400,
       "snowline_s": 1600,
       "accidentel": "Peu probables, ou sous les skis en neige humide."
@@ -310,9 +310,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 221.0,
+      "wind_dir": 223.0,
       "vw": 1.2,
-      "snow72": 0.7,
+      "snow72": 1.1,
       "snowline_n": 1500,
       "snowline_s": 1600,
       "accidentel": "Quelques plaques dures résiduelles en versants nord d'altitude. D'éventuelles petites plaques en formation sous le vent de Sud."
@@ -339,7 +339,7 @@
       ],
       "wind_dir": 133.0,
       "vw": 3.8,
-      "snow72": 2.1,
+      "snow72": 0.0,
       "snowline_n": 1500,
       "snowline_s": 1600,
       "accidentel": "quelques plaques dans la neige ventée en versant froid."
@@ -366,8 +366,8 @@
         "NW",
         "W"
       ],
-      "wind_dir": 157.0,
-      "vw": 3.6,
+      "wind_dir": 158.0,
+      "vw": 3.7,
       "snow72": 0.0,
       "snowline_n": 1300,
       "snowline_s": 1500,
@@ -396,8 +396,8 @@
         "W"
       ],
       "wind_dir": 143.0,
-      "vw": 1.5,
-      "snow72": 47.6,
+      "vw": 1.4,
+      "snow72": 48.5,
       "snowline_n": 1300,
       "snowline_s": 1600,
       "accidentel": "quelques plaques dans la neige ventée en versant froid."
@@ -426,7 +426,7 @@
       ],
       "wind_dir": 220.0,
       "vw": 3.0,
-      "snow72": 43.8,
+      "snow72": 25.6,
       "snowline_n": 1500,
       "snowline_s": 1600,
       "accidentel": "Quelques plaques dures résiduelles en versants nord d'altitude. D'éventuelles petites plaques en formation sous le vent de Sud."
@@ -452,8 +452,8 @@
         "NW"
       ],
       "wind_dir": 172.0,
-      "vw": 2.6,
-      "snow72": 91.0,
+      "vw": 2.7,
+      "snow72": 88.7,
       "snowline_n": 1400,
       "snowline_s": 2100,
       "accidentel": "instabilités de surface, difficilement déclenchables dans la neige ventée"
@@ -484,8 +484,8 @@
         "NW"
       ],
       "wind_dir": 131.0,
-      "vw": 4.6,
-      "snow72": 11.0,
+      "vw": 4.7,
+      "snow72": 9.0,
       "snowline_n": 1400,
       "snowline_s": 1600,
       "accidentel": "Peu probables, ou sous les skis en neige humide."
@@ -515,8 +515,8 @@
         "W"
       ],
       "wind_dir": 185.0,
-      "vw": 5.6,
-      "snow72": 59.7,
+      "vw": 5.7,
+      "snow72": 43.8,
       "snowline_n": 1500,
       "snowline_s": 1600,
       "accidentel": "Quelques plaques dures résiduelles en versants nord d'altitude. D'éventuelles petites plaques en formation sous le vent de Sud."
@@ -541,9 +541,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 231.0,
-      "vw": 1.5,
-      "snow72": 95.2,
+      "wind_dir": 227.0,
+      "vw": 1.6,
+      "snow72": 92.9,
       "snowline_n": 1300,
       "snowline_s": 2000,
       "accidentel": "instabilités de surface, difficilement déclenchables dans la neige ventée"
@@ -568,9 +568,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 72.0,
+      "wind_dir": 70.0,
       "vw": 1.4,
-      "snow72": 19.6,
+      "snow72": 13.8,
       "snowline_n": 1500,
       "snowline_s": 2300,
       "accidentel": "instabilités de surface, difficilement déclenchables dans la neige ventée"
@@ -595,9 +595,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 182.0,
-      "vw": 4.6,
-      "snow72": 59.5,
+      "wind_dir": 181.0,
+      "vw": 4.7,
+      "snow72": 44.4,
       "snowline_n": 1500,
       "snowline_s": 2000,
       "accidentel": "instabilités de surface, difficilement déclenchables dans la neige ventée"
@@ -622,9 +622,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 129.0,
+      "wind_dir": 130.0,
       "vw": 3.3,
-      "snow72": 135.5,
+      "snow72": 113.3,
       "snowline_n": 1600,
       "snowline_s": 2000,
       "accidentel": "instabilités de surface, difficilement déclenchables dans la neige ventée"
@@ -649,9 +649,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 175.0,
-      "vw": 1.2,
-      "snow72": 25.2,
+      "wind_dir": 173.0,
+      "vw": 1.1,
+      "snow72": 24.5,
       "snowline_n": 1600,
       "snowline_s": 2200,
       "accidentel": "instabilités de surface, difficilement déclenchables dans la neige ventée"
@@ -680,7 +680,7 @@
       ],
       "wind_dir": 162.0,
       "vw": 3.7,
-      "snow72": 65.0,
+      "snow72": 60.5,
       "snowline_n": 1600,
       "snowline_s": 2100,
       "accidentel": "petites plaques à vent en altitude."
@@ -705,9 +705,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 104.0,
+      "wind_dir": 103.0,
       "vw": 2.6,
-      "snow72": 179.4,
+      "snow72": 185.4,
       "snowline_n": 1700,
       "snowline_s": 2100,
       "accidentel": "petites plaques à vent en altitude."
@@ -734,7 +734,7 @@
       ],
       "wind_dir": 213.0,
       "vw": 3.4,
-      "snow72": 266.9,
+      "snow72": 250.8,
       "snowline_n": 1800,
       "snowline_s": 2300,
       "accidentel": "petites plaques à vent en altitude."
@@ -764,9 +764,9 @@
         "W",
         "NW"
       ],
-      "wind_dir": 235.0,
+      "wind_dir": 234.0,
       "vw": 2.8,
-      "snow72": 43.6,
+      "snow72": 40.7,
       "snowline_n": 1600,
       "snowline_s": 1900,
       "accidentel": "Rares petites plaques à vent, en pentes Nord à Est"
@@ -796,9 +796,9 @@
         "W",
         "NW"
       ],
-      "wind_dir": 276.0,
+      "wind_dir": 278.0,
       "vw": 3.7,
-      "snow72": 44.1,
+      "snow72": 47.2,
       "snowline_n": 1600,
       "snowline_s": 2000,
       "accidentel": "Rares petites plaques à vent, en pentes Nord à Est"
@@ -829,8 +829,8 @@
         "NW"
       ],
       "wind_dir": 192.0,
-      "vw": 7.3,
-      "snow72": 12.2,
+      "vw": 7.5,
+      "snow72": 11.9,
       "snowline_n": 1700,
       "snowline_s": 2000,
       "accidentel": "Rien à signaler"
@@ -886,7 +886,7 @@
       ],
       "wind_dir": 175.0,
       "vw": 3.4,
-      "snow72": 2.1,
+      "snow72": 4.7,
       "snowline_n": 1700,
       "snowline_s": 2300,
       "accidentel": "Plaques à vent facilement déclenchables en altitude"
@@ -913,8 +913,8 @@
         "NW"
       ],
       "wind_dir": 204.0,
-      "vw": 4.0,
-      "snow72": 0.5,
+      "vw": 4.1,
+      "snow72": 0.6,
       "snowline_n": 1800,
       "snowline_s": 2300,
       "accidentel": "Plaques à vent facilement déclenchables en altitude"
@@ -940,9 +940,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 161.0,
+      "wind_dir": 162.0,
       "vw": 2.3,
-      "snow72": 0.4,
+      "snow72": 1.6,
       "snowline_n": 1800,
       "snowline_s": 2300,
       "accidentel": "Plaques à vent facilement déclenchables en altitude"
@@ -968,9 +968,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 215.0,
-      "vw": 3.0,
-      "snow72": 7.8,
+      "wind_dir": 216.0,
+      "vw": 3.1,
+      "snow72": 14.0,
       "snowline_n": 1700,
       "snowline_s": 2000,
       "accidentel": "Possibles structures de plaque au-dessus de 2200m dans un large secteur nord"
@@ -1028,7 +1028,7 @@
         "W",
         "NW"
       ],
-      "wind_dir": 189.0,
+      "wind_dir": 187.0,
       "vw": 1.6,
       "snow72": 9.7,
       "snowline_n": 0,
@@ -1056,8 +1056,8 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 193.0,
-      "vw": 1.4,
+      "wind_dir": 192.0,
+      "vw": 1.5,
       "snow72": 0.4,
       "snowline_n": 1700,
       "snowline_s": 2100,
@@ -1118,7 +1118,7 @@
       ],
       "wind_dir": 155.0,
       "vw": 2.7,
-      "snow72": 47.3,
+      "snow72": 46.9,
       "snowline_n": 2100,
       "snowline_s": 2400,
       "accidentel": "Très peu probables"

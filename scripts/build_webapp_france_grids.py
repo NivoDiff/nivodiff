@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import requests
 import tifffile
+import torch
 
 from nivodiff.data.bera import fetch_bera_day, parse_bera_xml
 from nivodiff.data.massif_polygons import rasterize_massif_grid
@@ -30,7 +31,7 @@ from nivodiff.data.native_stability import (
     load_latest_live_kinematics,
     load_latest_live_stability,
 )
-from nivodiff.data.snowpack_io import SnowProfile
+from nivodiff.data.snowpack_io import SnowProfile, collate_profiles
 from nivodiff.data.snowpack_runner import (
     OPEN_METEO_HOURLY_VARS,
     open_meteo_to_dataframe,
@@ -42,6 +43,11 @@ from nivodiff.live.forecaster import (
     load_hybrid_live_bundle,
 )
 from nivodiff.live.terrain_map import _load_latest_live_profiles
+from nivodiff.models.hybrid import (
+    compute_analytical_fracture_features,
+    extract_snowpack_summary_features,
+)
+from nivodiff.physics.anticrack import compute_weac_mixed_mode_features
 from scripts.build_alpine_risk_maps import add_storm_slab
 from scripts.download_france_terrain import FRANCE_REGIONS, tile_filename
 
@@ -641,8 +647,325 @@ def build_region_grid(
             _bilinear_resize(ac.reshape(cy, cx), ny, nx),
         )
 
-    p9_live_hi, ssk_live_hi, ac_live_hi = _eval_coarse(False)
-    p9_d3_hi, _, _ = _eval_coarse(True)
+    def _trilerp_idx(vals: np.ndarray, grid: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        f = np.interp(vals, grid, np.arange(len(grid), dtype=np.float32)).astype(np.float32)
+        i0 = np.clip(np.floor(f).astype(np.int32), 0, len(grid) - 2)
+        return i0, f - i0
+
+    def _trilerp_sample(
+        lut: np.ndarray,
+        li0: np.ndarray, lt: np.ndarray,
+        si0: np.ndarray, st: np.ndarray,
+        ki0: np.ndarray, kt: np.ndarray,
+    ) -> np.ndarray:
+        li1 = li0 + 1
+        si1 = si0 + 1
+        ki1 = ki0 + 1
+        lt1 = lt[:, None]
+        st1 = st[:, None]
+        kt1 = kt[:, None]
+        omt_l = 1.0 - lt1
+        omt_s = 1.0 - st1
+        omt_k = 1.0 - kt1
+        return (
+            lut[li0, si0, ki0] * omt_l * omt_s * omt_k
+            + lut[li1, si0, ki0] * lt1 * omt_s * omt_k
+            + lut[li0, si1, ki0] * omt_l * st1 * omt_k
+            + lut[li1, si1, ki0] * lt1 * st1 * omt_k
+            + lut[li0, si0, ki1] * omt_l * omt_s * kt1
+            + lut[li1, si0, ki1] * lt1 * omt_s * kt1
+            + lut[li0, si1, ki1] * omt_l * st1 * kt1
+            + lut[li1, si1, ki1] * lt1 * st1 * kt1
+        )
+
+    def _eval_full_res(is_d3: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Evaluate NivoDiff on 100% of main-grid pixels (~143 m) with zero coarse-grid aliasing.
+
+        Terrain/meteo/BERA features are exact at every pixel. Physics diagnostics depending on
+        the 1D SNOWPACK profile and (lee, Sx, slope_eff) are precomputed on a 7x7x5 trilinear
+        LUT per virtual station (2100/2500 m x N/E/S/W) and continuously blended across adjacent
+        elevations and cardinal aspects (eliminating 1.2 km bilinear facets and 1-deg/1-m snaps).
+        """
+        n_hi = ny * nx
+        p9_out = np.full(n_hi, 0.088, dtype=np.float32)
+        ssk_out = np.full(n_hi, 1.5, dtype=np.float32)
+        ac_out = np.full(n_hi, 0.45, dtype=np.float32)
+        midx_flat = midx_hi.reshape(-1)
+        inside_mask = midx_flat < len(ALL_MASSIF_KEYS)
+        p9_out[inside_mask] = 0.0
+        if not is_d3:
+            ssk_out[inside_mask] = 0.0
+            ac_out[inside_mask] = 0.0
+
+        z_flat = z_hi.reshape(-1)
+        sl_flat = sl_hi.reshape(-1)
+        asp_flat = asp_hi.reshape(-1)
+        curv_flat = curv_hi.reshape(-1)
+        tpi_flat = tpi_hi.reshape(-1)
+        tri_flat = tri_hi.reshape(-1)
+        sx_flat = sx_hi.reshape(-1)
+
+        lee_lut = np.linspace(-1.0, 1.0, 7, dtype=np.float32)
+        sx_lut = np.array([-25.0, -12.0, -4.0, 4.0, 12.0, 22.0, 35.0], dtype=np.float32)
+        sl_lut = np.linspace(32.0, 42.0, 5, dtype=np.float32)
+        nL, nS, nK = len(lee_lut), len(sx_lut), len(sl_lut)
+        n_lut = nL * nS * nK
+        ll_g, ss_g, kk_g = np.meshgrid(lee_lut, sx_lut, sl_lut, indexing="ij")
+        lees_a = ll_g.reshape(-1)
+        sxs_a = ss_g.reshape(-1)
+        sls_a = kk_g.reshape(-1)
+
+        d3_nat_shift = np.array([0.3567, 0.3567, 0.3567, 0.3567, 0.1625], dtype=np.float32)
+        asp4_names = ("N", "E", "S", "W")
+        asp8_list = list(ASPECTS_8)
+        uses_nat = bool(getattr(bundle, "uses_native_stability", False))
+        uses_kin = bool(getattr(bundle, "uses_surface_kinematics", False))
+        uses_weac3 = bool(getattr(bundle, "uses_weac3", False))
+        use_richter = bool(getattr(bundle, "uses_richter_in_analytical", False))
+        scaler_dim = len(bundle.scaler_mean) if bundle.scaler_mean is not None else 15
+        n_features_gbdt = int(getattr(bundle.b9_gbdt, "n_features_in_", 0))
+
+        t_ev = time.perf_counter()
+        n_inside = int(inside_mask.sum())
+        n_gbdt_rows = 0
+        chunk = 65536
+
+        for mi, mk in enumerate(ALL_MASSIF_KEYS):
+            m_idx = np.flatnonzero(midx_flat == mi)
+            if len(m_idx) == 0:
+                continue
+            mm = m_meta[mk]
+            met = mm["meteo"]
+            wdir = float(met["wind72_dir_from_deg"])
+            if is_d3:
+                sn24_i, sn72_i, vwmax_i, drift_i, ta_i = 18.0, 42.0, 14.0, 32.0, -5.0
+            else:
+                sn24_i = float(met["snow24_mm"])
+                sn72_i = max(float(met["snow72_mm"]), 0.0)
+                vwmax_i = float(met["vw72_max"])
+                drift_i = max(float(met["wind_drift_idx"]), 0.0)
+                ta_i = float(met["ta24_mean"])
+
+            zm = z_flat[m_idx]
+            slm = sl_flat[m_idx]
+            aspm = asp_flat[m_idx]
+            sxm = sx_flat[m_idx]
+            M = len(m_idx)
+            asp_rad = np.radians(aspm)
+            leem = (-np.cos(np.radians(aspm - wdir))).astype(np.float32)
+            sleffm = np.clip(0.5 * 38.0 + 0.5 * slm, 32.0, 42.0).astype(np.float32)
+            asp8_idx = (np.floor(((aspm + 22.5) % 360.0) / 45.0).astype(np.int32)) % 8
+
+            if is_d3:
+                d_lvl_m = np.full(M, 3.0, dtype=np.float32)
+                rmax_m = np.full(M, 3.0, dtype=np.float32)
+                in_c_m = ((leem > -0.15) | (asp8_idx == 0) | (asp8_idx == 1) | (asp8_idx == 7)).astype(np.float32)
+            else:
+                d_lvl_m = np.where(zm < float(mm["alt"]), float(mm["r1"]), float(mm["r2"])).astype(np.float32)
+                rmax_m = np.full(M, float(mm["rmax"]), dtype=np.float32)
+                crit_ids = [asp8_list.index(a) for a in mm["crit"] if a in asp8_list]
+                in_c_m = np.isin(asp8_idx, crit_ids).astype(np.float32)
+
+            X_tw_m = np.empty((M, 15), dtype=np.float32)
+            X_tw_m[:, 0] = slm
+            X_tw_m[:, 1] = curv_flat[m_idx]
+            X_tw_m[:, 2] = tpi_flat[m_idx]
+            X_tw_m[:, 3] = tri_flat[m_idx]
+            X_tw_m[:, 4] = zm
+            X_tw_m[:, 5] = np.cos(asp_rad)
+            X_tw_m[:, 6] = np.sin(asp_rad)
+            X_tw_m[:, 7] = sn24_i
+            X_tw_m[:, 8] = sn72_i
+            X_tw_m[:, 9] = vwmax_i
+            X_tw_m[:, 10] = drift_i
+            X_tw_m[:, 11] = ta_i
+            X_tw_m[:, 12] = leem
+            X_tw_m[:, 13] = sxm
+            X_tw_m[:, 14] = drift_i * np.maximum(leem, 0.0)
+
+            X_bera_m = np.empty((M, 5), dtype=np.float32)
+            X_bera_m[:, 0] = d_lvl_m
+            X_bera_m[:, 1] = in_c_m
+            X_bera_m[:, 2] = d_lvl_m * in_c_m
+            X_bera_m[:, 3] = rmax_m
+            X_bera_m[:, 4] = rmax_m - d_lvl_m
+
+            li0_m, lt_m = _trilerp_idx(leem, lee_lut)
+            si0_m, st_m = _trilerp_idx(sxm, sx_lut)
+            ki0_m, kt_m = _trilerp_idx(sleffm, sl_lut)
+
+            we_hi = np.clip((zm - 2100.0) / 400.0, 0.0, 1.0).astype(np.float32)
+            q_asp = (aspm % 360.0) / 90.0
+            a0 = np.floor(q_asp).astype(np.int32) % 4
+            wa1 = (q_asp - np.floor(q_asp)).astype(np.float32)
+            a1 = (a0 + 1) % 4
+
+            pmap = all_profs[mk]
+            smap = all_stab.get(mk, {})
+            kmap = (all_kin or {}).get(mk, {})
+            drifts_a = np.full(n_lut, drift_i, dtype=np.float32)
+            sn72s_a = np.full(n_lut, sn72_i, dtype=np.float32)
+
+            for se_i, se in ((0, 2100), (1, 2500)):
+                we = (1.0 - we_hi) if se_i == 0 else we_hi
+                for a4_i, a4 in enumerate(asp4_names):
+                    wa = np.where(a0 == a4_i, 1.0 - wa1, np.where(a1 == a4_i, wa1, 0.0)).astype(np.float32)
+                    w_st = we * wa
+                    sel = np.flatnonzero(w_st > 1e-6)
+                    if len(sel) == 0:
+                        continue
+
+                    base_p = pmap.get((se, a4), next(iter(pmap.values())))
+                    base_nat = smap.get((se, a4))
+                    if base_nat is None and smap:
+                        base_nat = next(iter(smap.values()))
+                    base_kin = kmap.get((se, a4))
+                    if base_kin is None and kmap:
+                        base_kin = next(iter(kmap.values()))
+
+                    # Build 7x7x5 physics LUT for this virtual station
+                    lut_parts: List[np.ndarray] = []
+                    if is_d3:
+                        profs_49: List[SnowProfile] = []
+                        xs_49 = []
+                        pk_49 = []
+                        for lv in lee_lut:
+                            for sv in sx_lut:
+                                pd3 = add_storm_slab(base_p, float(lv), float(sv))
+                                profs_49.append(pd3)
+                                xs_49.append(extract_snowpack_summary_features(pd3))
+                                pk_49.append(compute_ski_penetration_from_profile(pd3))
+                        xs_lut = np.repeat(np.vstack(xs_49).astype(np.float32), nK, axis=0)
+                        profs_lut = [p for p in profs_49 for _ in range(nK)]
+                        _, xp_lut = compute_analytical_fracture_features(
+                            profs_lut, sls_a, drifts_a, lees_a, sxs_a, sn72s_a, use_richter_fwl=use_richter
+                        )
+                        lut_parts.extend([xs_lut, xp_lut.astype(np.float32)])
+                        if uses_weac3:
+                            xw_lut = compute_weac_mixed_mode_features(profs_lut, sls_a).astype(np.float32)
+                            lut_parts.append(xw_lut)
+                        if uses_kin:
+                            pk_lut = np.repeat(np.array(pk_49, dtype=np.float32), nK)[:, None]
+                            lut_parts.append(pk_lut)
+                    else:
+                        xs_0 = extract_snowpack_summary_features(base_p).astype(np.float32)
+                        profs_lut = [base_p] * n_lut
+                        _, xp_lut = compute_analytical_fracture_features(
+                            profs_lut, sls_a, drifts_a, lees_a, sxs_a, sn72s_a, use_richter_fwl=use_richter
+                        )
+                        lut_parts.append(xp_lut.astype(np.float32))
+                        if uses_weac3:
+                            xw_5 = compute_weac_mixed_mode_features([base_p] * nK, sl_lut).astype(np.float32)
+                            xw_lut = np.tile(xw_5, (nL * nS, 1))
+                            lut_parts.append(xw_lut)
+                        batch_lut = collate_profiles(profs_lut)
+                        with torch.no_grad():
+                            pb4 = bundle.b4_model(
+                                batch_lut,
+                                torch.tensor(sls_a, dtype=torch.float32),
+                                terrain_features=torch.zeros((n_lut, scaler_dim), dtype=torch.float32),
+                                wind_drift_raw=torch.tensor(drifts_a, dtype=torch.float32),
+                                lee_alignment=torch.tensor(lees_a, dtype=torch.float32),
+                                winstral_sx_deg=torch.tensor(sxs_a, dtype=torch.float32),
+                                snow72_raw=torch.tensor(sn72s_a, dtype=torch.float32),
+                            )
+                            trig = pb4.trigger
+                            dom = trig.dominant_layer_idx.detach().cpu().numpy()
+                            ridx = np.arange(n_lut)
+                            ssk_lut = trig.skier_stability_mean.detach().cpu().numpy()[ridx, dom].astype(np.float32)
+                            ac_lut = trig.critical_crack_length.detach().cpu().numpy()[ridx, dom].astype(np.float32)
+                        lut_parts.extend([ssk_lut[:, None], ac_lut[:, None]])
+
+                    lut = np.hstack(lut_parts).reshape(nL, nS, nK, -1)
+                    n_snow = xs_lut.shape[1] if is_d3 else len(xs_0)
+                    n_phys = xp_lut.shape[1]
+
+                    if uses_nat:
+                        if base_nat is not None:
+                            nat_vec = (base_nat + d3_nat_shift if is_d3 else base_nat).astype(np.float32)
+                        else:
+                            nat_vec = np.full(5, np.nan, dtype=np.float32)
+                    if uses_kin:
+                        if is_d3:
+                            visc_d3 = (
+                                float(np.clip(max(float(base_kin[0]) + 0.55, 1.05), 0.1, 1.8))
+                                if (base_kin is not None and np.isfinite(base_kin[0]))
+                                else 1.13
+                            )
+                        else:
+                            if base_kin is not None:
+                                kin_vec = np.asarray(base_kin, dtype=np.float32)
+                            else:
+                                kin_vec = np.array([np.nan, compute_ski_penetration_from_profile(base_p)], dtype=np.float32)
+
+                    for s0 in range(0, len(sel), chunk):
+                        sc = sel[s0 : s0 + chunk]
+                        nc = len(sc)
+                        iv = _trilerp_sample(lut, li0_m[sc], lt_m[sc], si0_m[sc], st_m[sc], ki0_m[sc], kt_m[sc])
+                        parts: List[np.ndarray] = []
+                        if is_d3:
+                            parts.append(iv[:, :n_snow])
+                            parts.append(X_tw_m[sc])
+                            parts.append(iv[:, n_snow : n_snow + n_phys])
+                            off = n_snow + n_phys
+                            xw_c = iv[:, off : off + 3] if uses_weac3 else None
+                            if uses_weac3:
+                                off += 3
+                            pk_c = iv[:, off] if uses_kin else None
+                        else:
+                            parts.append(np.broadcast_to(xs_0, (nc, n_snow)))
+                            parts.append(X_tw_m[sc])
+                            parts.append(iv[:, :n_phys])
+                            off = n_phys
+                            xw_c = iv[:, off : off + 3] if uses_weac3 else None
+                            if uses_weac3:
+                                off += 3
+                            ssk_c = iv[:, off]
+                            ac_c = iv[:, off + 1]
+
+                        if uses_nat:
+                            parts.append(np.broadcast_to(nat_vec, (nc, 5)))
+                        if uses_kin:
+                            if is_d3:
+                                parts.append(np.column_stack([np.full(nc, visc_d3, dtype=np.float32), pk_c]))
+                            else:
+                                parts.append(np.broadcast_to(kin_vec, (nc, 2)))
+                        if uses_weac3 and xw_c is not None:
+                            parts.append(xw_c)
+
+                        n_hyb = sum(p.shape[1] for p in parts)
+                        n_need = (n_features_gbdt - n_hyb) if n_features_gbdt > 0 else 5
+                        parts.append(X_bera_m[sc, :n_need])
+                        X_full_c = np.hstack(parts).astype(np.float32)
+
+                        p_raw = bundle.b9_gbdt.predict_proba(X_full_c)[:, 1].astype(np.float64)
+                        p_cal = bundle.b9_calibrator.predict(p_raw) if bundle.b9_calibrator is not None else p_raw
+                        wc = w_st[sc]
+                        g_idx = m_idx[sc]
+                        p9_out[g_idx] += (wc * p_cal).astype(np.float32)
+                        if not is_d3:
+                            ssk_out[g_idx] += (wc * ssk_c).astype(np.float32)
+                            ac_out[g_idx] += (wc * ac_c).astype(np.float32)
+                        n_gbdt_rows += nc
+
+        mode_lbl = "d3" if is_d3 else "live"
+        print(
+            f"    [full-res {mode_lbl}] {n_inside:,} pixels evaluated ({n_gbdt_rows:,} station-weighted GBDT rows) "
+            f"in {time.perf_counter() - t_ev:.1f}s",
+            flush=True,
+        )
+        return p9_out.reshape(ny, nx), ssk_out.reshape(ny, nx), ac_out.reshape(ny, nx)
+
+    use_full_res = (
+        getattr(bundle, "b9_gbdt", None) is not None
+        and float(getattr(bundle, "b9_weight_b4", 0.0)) == 0.0
+    )
+    if use_full_res:
+        p9_live_hi, ssk_live_hi, ac_live_hi = _eval_full_res(False)
+        p9_d3_hi, _, _ = _eval_full_res(True)
+    else:
+        p9_live_hi, ssk_live_hi, ac_live_hi = _eval_coarse(False)
+        p9_d3_hi, _, _ = _eval_coarse(True)
 
     n_hi = ny * nx
     buf = np.empty((n_hi, 12), dtype=np.uint8)
