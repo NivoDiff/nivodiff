@@ -62,6 +62,8 @@
     button.pill { background: var(--bg); border: 1px solid var(--border); padding: 5px 9px; border-radius: 8px; font-size: 12px; }
     button.pill:hover { border-color: var(--muted); }
     button.pill.active { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+    button.pill:disabled { opacity: 0.4; cursor: not-allowed; }
+    button.pill:disabled:hover { border-color: var(--border); }
     .kpi-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .kpi-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: center; }
     .kpi-box { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
@@ -114,6 +116,55 @@
       transition: opacity 0.12s ease, transform 0.12s ease;
     }
     #floating-tip.visible { opacity: 1; transform: translateY(0); }
+    .exp-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+    .exp-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border); color: var(--fg);
+      white-space: nowrap;
+    }
+    .exp-dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; }
+    .profile-wrap {
+      background: rgba(15, 23, 42, 0.65); border: 1px solid var(--border);
+      border-radius: 8px; padding: 6px 8px 4px;
+    }
+    .profile-meta {
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+      font-size: 10px; color: var(--muted); margin-bottom: 3px;
+    }
+    #prof-readout {
+      color: var(--fg); font-size: 10.5px; text-align: center;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+    }
+    .profile-svg {
+      display: block; width: 100%; height: 74px; cursor: crosshair; overflow: visible;
+    }
+    .passage-list { display: flex; flex-direction: column; gap: 5px; }
+    .passage-item {
+      display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
+      padding: 6px 8px; border-radius: 8px; cursor: pointer;
+      background: rgba(15, 23, 42, 0.6); border: 1px solid var(--border); color: var(--fg);
+      font-family: inherit; transition: border-color 0.12s ease, background 0.12s ease;
+    }
+    .passage-item:hover, .passage-item.active {
+      border-color: var(--primary); background: rgba(59, 130, 246, 0.12);
+    }
+    .passage-num {
+      width: 20px; height: 20px; border-radius: 999px; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 11px; font-weight: 800; color: #fff;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+    }
+    .passage-body { flex: 1; min-width: 0; }
+    .passage-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.5px; font-weight: 700; }
+    .passage-sub { font-size: 10.5px; color: var(--muted); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .passage-pin {
+      width: 20px; height: 20px; border-radius: 999px;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 11px; font-weight: 800; color: #fff;
+      border: 2px solid #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+      line-height: 1;
+    }
     @media (max-width: 820px) {
       .app-shell { flex-direction: column; }
       #map-wrap { height: 55vh; }
@@ -161,6 +212,9 @@
       <!-- Trace & GPX Action Bar -->
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
         <button id="btn-trace" class="pill" data-tip="Clique ensuite sur la carte pour tracer ton itinéraire et repérer automatiquement le passage le plus exposé." onclick="toggleTrace()">+ Tracer</button>
+        <button id="btn-undo-trace" class="pill" style="display:none;padding:5px 8px;" aria-label="Annuler la dernière action sur la trace" data-tip="Défaire le dernier point ou le dernier aller-retour (Ctrl+Z)." onclick="undoTrace()">↶</button>
+        <button id="btn-redo-trace" class="pill" style="display:none;padding:5px 8px;" aria-label="Rétablir la dernière action sur la trace" data-tip="Refaire le point ou l'aller-retour annulé (Ctrl+Y)." onclick="redoTrace()">↷</button>
+        <button id="btn-roundtrip" class="pill" style="display:none;color:#a7f3d0;border-color:#047857;" data-tip="Revenir au point de départ par le même itinéraire (aller-retour), sans tout recliquer." onclick="makeRoundTrip()">⇄ Boucler A/R</button>
         <button id="btn-gpx" class="pill" data-tip="Importe un fichier .gpx (Skitour, Camptocamp, Garmin, Strava…) pour repérer son passage le plus exposé." onclick="document.getElementById('inp-gpx').click()">Importer GPX</button>
         <button id="btn-export-gpx" class="pill" style="display:none;color:#93c5fd;border-color:#1d4ed8;" data-tip="Télécharge ta trace au format .gpx (compatible Garmin, Suunto, Skitour, Iphigénie…)." onclick="exportGpx()">Exporter GPX</button>
         <input id="inp-gpx" type="file" accept=".gpx,application/gpx+xml,text/xml" style="display:none;" />
@@ -188,6 +242,29 @@
             <input id="inp-opacity" type="range" min="15" max="90" value="68" style="width:68px;" />
           </label>
         </div>
+      </div>
+
+      <!-- GPX / Route Summary Card -->
+      <div id="route-summary-card" class="card" style="display:none;flex-direction:column;gap:8px;">
+        <div class="row" style="align-items:flex-start;gap:8px;">
+          <div style="min-width:0;flex:1;">
+            <div class="muted mono" style="font-size:10.5px;">Bilan de la trace</div>
+            <div id="route-sum-title" style="font-size:14px;font-weight:700;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">—</div>
+            <div id="route-sum-sub" class="muted mono" style="font-size:10.5px;margin-top:2px;">—</div>
+          </div>
+          <span id="route-verdict-badge" class="badge" style="font-size:11px;white-space:nowrap;">—</span>
+        </div>
+        <div id="route-exp-chips" class="exp-chips"></div>
+        <div id="route-profile-wrap" class="profile-wrap">
+          <div class="profile-meta">
+            <span id="prof-min" class="mono">—</span>
+            <span id="prof-readout" class="mono">Survoler ou cliquer le profil</span>
+            <span id="prof-max" class="mono">—</span>
+          </div>
+          <svg id="route-profile-svg" class="profile-svg" viewBox="0 0 320 76" preserveAspectRatio="none"></svg>
+        </div>
+        <div id="route-passages" class="passage-list"></div>
+        <div class="muted" style="font-size:10px;line-height:1.35;">Grille ~60 m : un court ressaut peut être lissé ou une barre frôlée. Distances cumulées sur la trace ; toujours vérifier sur le terrain.</div>
       </div>
 
       <!-- Selected Point / Route Verdict Card -->
@@ -328,6 +405,13 @@
     let riskTileLayer = null;
     let marker = null;
     let traceLine = null;
+    let traceRiskLayer = null;
+    let passageLayer = null;
+    let profileHoverMarker = null;
+    let activePassages = [];
+    let traceReqId = 0;
+    const traceUndoStack = [];
+    const traceRedoStack = [];
 
     function buildRiskTileUrl() {
       return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr6`;
@@ -583,15 +667,333 @@
       renderInspection(data, false);
     }
 
+    const RISK_CODE_META = {
+      P: { color: "#9333ea", label: "Critique" },
+      R: { color: "#ef4444", label: "Déconseillé" },
+      O: { color: "#f97316", label: "Vigilance" },
+      B: { color: "#38bdf8", label: "Coulée amont" },
+      G: { color: "#22c55e", label: "Favorable" },
+      N: { color: "#64748b", label: "Hors neige" },
+    };
+    const RISK_LEVEL_META = {
+      critical: { color: "#9333ea", badge: "Critique" },
+      danger: { color: "#ef4444", badge: "Déconseillé" },
+      caution: { color: "#f97316", badge: "Vigilance" },
+      runout: { color: "#38bdf8", badge: "Coulée amont" },
+      safe: { color: "#22c55e", badge: "Aucun passage critique" },
+      snowfree: { color: "#64748b", badge: "Aucun passage critique" },
+    };
+
+    function formatDistM(m) {
+      if (m >= 1000) return `${(m / 1000).toFixed(1).replace(".", ",")} km`;
+      return `${Math.round(m)} m`;
+    }
+    function formatKmFr(km) {
+      return Number(km).toFixed(1).replace(".", ",");
+    }
+    function formatElevFr(z) {
+      return `${Math.round(z).toString().replace(/\B(?=(\d{3})+(?!\d))/g, "\u202f")} m`;
+    }
+    function formatPassageKm(p) {
+      if (p.roundTrip && Array.isArray(p.kmList) && p.kmList.length >= 2) {
+        return `km ${p.kmList.slice(0, 2).map(formatKmFr).join(" & ")} (A/R)`;
+      }
+      return `km ${formatKmFr(p.peakKm)}`;
+    }
+
+    function clearRouteOverlays() {
+      if (traceRiskLayer) { map.removeLayer(traceRiskLayer); traceRiskLayer = null; }
+      if (passageLayer) { map.removeLayer(passageLayer); passageLayer = null; }
+      if (profileHoverMarker) { map.removeLayer(profileHoverMarker); profileHoverMarker = null; }
+      activePassages = [];
+      const card = document.getElementById("route-summary-card");
+      if (card) card.style.display = "none";
+      const svg = document.getElementById("route-profile-svg");
+      if (svg) {
+        svg.onmousemove = null;
+        svg.onmouseleave = null;
+        svg.onclick = null;
+        svg.innerHTML = "";
+      }
+    }
+
+    function renderColoredTrace(profile, passages) {
+      if (traceRiskLayer) { map.removeLayer(traceRiskLayer); traceRiskLayer = null; }
+      if (passageLayer) { map.removeLayer(passageLayer); passageLayer = null; }
+      if (profileHoverMarker) { map.removeLayer(profileHoverMarker); profileHoverMarker = null; }
+      if (!Array.isArray(profile) || profile.length < 2) return;
+
+      if (traceLine) traceLine.setStyle({ opacity: 0 });
+      traceRiskLayer = L.layerGroup().addTo(map);
+      const allCoords = profile.map((pt) => [pt.la, pt.lo]);
+      L.polyline(allCoords, { color: "rgba(2,6,23,0.8)", weight: 6.5, lineCap: "round", lineJoin: "round", interactive: false }).addTo(traceRiskLayer);
+
+      let runStart = 0;
+      for (let i = 1; i <= profile.length; i++) {
+        if (i === profile.length || profile[i].l !== profile[runStart].l) {
+          const code = profile[runStart].l;
+          const meta = RISK_CODE_META[code] || RISK_CODE_META.G;
+          const fromIdx = Math.max(0, runStart - 1);
+          const segCoords = profile.slice(fromIdx, i).map((pt) => [pt.la, pt.lo]);
+          if (segCoords.length >= 2) {
+            const opts = { color: meta.color, weight: 4, lineCap: "round", lineJoin: "round", interactive: false };
+            if (code === "B") opts.dashArray = "6 5";
+            L.polyline(segCoords, opts).addTo(traceRiskLayer);
+          }
+          runStart = i;
+        }
+      }
+
+      if (Array.isArray(passages) && passages.length > 0) {
+        passageLayer = L.layerGroup().addTo(map);
+        passages.forEach((p, idx) => {
+          const col = (RISK_LEVEL_META[p.level] || RISK_LEVEL_META.caution).color;
+          const icon = L.divIcon({
+            className: "",
+            html: `<div class="passage-pin" style="background:${col}">${Number(p.num)}</div>`,
+            iconSize: [20, 20],
+            iconAnchor: [10, 10],
+          });
+          const m = L.marker([p.lat, p.lon], { icon, zIndexOffset: 600 - idx }).addTo(passageLayer);
+          m.on("click", (ev) => {
+            L.DomEvent.stopPropagation(ev);
+            window.focusPassage(idx);
+          });
+        });
+      }
+    }
+
+    function renderElevationProfile(profile) {
+      const wrap = document.getElementById("route-profile-wrap");
+      const svg = document.getElementById("route-profile-svg");
+      const readout = document.getElementById("prof-readout");
+      if (!Array.isArray(profile) || profile.length < 2) {
+        wrap.style.display = "none";
+        return;
+      }
+      wrap.style.display = "block";
+      const W = 320, H = 76, padTop = 6, padBot = 3;
+      const dMax = Math.max(profile[profile.length - 1].d, 0.01);
+      let zMin = Infinity, zMax = -Infinity;
+      for (const pt of profile) {
+        if (pt.z < zMin) zMin = pt.z;
+        if (pt.z > zMax) zMax = pt.z;
+      }
+      const zPad = Math.max(20, (zMax - zMin) * 0.12);
+      const yLo = zMin - zPad, yHi = zMax + zPad;
+      const xOf = (d) => (d / dMax) * W;
+      const yOf = (z) => H - padBot - ((z - yLo) / (yHi - yLo)) * (H - padTop - padBot);
+
+      document.getElementById("prof-min").textContent = formatElevFr(zMin);
+      document.getElementById("prof-max").textContent = formatElevFr(zMax);
+      const defaultReadout = "Survoler ou cliquer le profil";
+      readout.textContent = defaultReadout;
+
+      const ns = "http://www.w3.org/2000/svg";
+      svg.innerHTML = "";
+      for (let i = 0; i < profile.length - 1; i++) {
+        const a = profile[i], b = profile[i + 1];
+        const col = (RISK_CODE_META[a.l] || RISK_CODE_META.G).color;
+        const x1 = xOf(a.d).toFixed(1), y1 = yOf(a.z).toFixed(1);
+        const x2 = xOf(b.d).toFixed(1), y2 = yOf(b.z).toFixed(1);
+        const poly = document.createElementNS(ns, "polygon");
+        poly.setAttribute("points", `${x1},${y1} ${x2},${y2} ${x2},${H - padBot} ${x1},${H - padBot}`);
+        poly.setAttribute("fill", col);
+        poly.setAttribute("fill-opacity", "0.34");
+        svg.appendChild(poly);
+
+        const seg = document.createElementNS(ns, "line");
+        seg.setAttribute("x1", x1); seg.setAttribute("y1", y1);
+        seg.setAttribute("x2", x2); seg.setAttribute("y2", y2);
+        seg.setAttribute("stroke", col);
+        seg.setAttribute("stroke-width", "2");
+        if (a.l === "B") seg.setAttribute("stroke-dasharray", "3 2");
+        svg.appendChild(seg);
+      }
+
+      const cursor = document.createElementNS(ns, "line");
+      cursor.setAttribute("id", "prof-cursor");
+      cursor.setAttribute("y1", "0");
+      cursor.setAttribute("y2", String(H));
+      cursor.setAttribute("stroke", "#f8fafc");
+      cursor.setAttribute("stroke-width", "1.2");
+      cursor.setAttribute("stroke-dasharray", "2 2");
+      cursor.setAttribute("visibility", "hidden");
+      svg.appendChild(cursor);
+
+      const pickPoint = (ev) => {
+        const rect = svg.getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(rect.width, 1)));
+        const targetD = frac * dMax;
+        let bestIdx = 0, bestDiff = Infinity;
+        for (let i = 0; i < profile.length; i++) {
+          const diff = Math.abs(profile[i].d - targetD);
+          if (diff < bestDiff) { bestDiff = diff; bestIdx = i; }
+        }
+        return profile[bestIdx];
+      };
+
+      svg.onmousemove = (ev) => {
+        const pt = pickPoint(ev);
+        const cx = xOf(pt.d).toFixed(1);
+        cursor.setAttribute("x1", cx);
+        cursor.setAttribute("x2", cx);
+        cursor.setAttribute("visibility", "visible");
+        const meta = RISK_CODE_META[pt.l] || RISK_CODE_META.G;
+        let tail = `risque rés. ${Number(pt.r).toFixed(2).replace(".", ",")}`;
+        if (pt.l === "B") tail = "Coulée amont";
+        else if (pt.l === "N") tail = "Hors neige";
+        else if (pt.l === "G" && pt.s < 30) tail = "Pente < 30°";
+        readout.textContent = `km ${formatKmFr(pt.d)} · ${formatElevFr(pt.z)} · ${Math.round(pt.s)}° · ${tail}`;
+        if (!profileHoverMarker) {
+          profileHoverMarker = L.circleMarker([pt.la, pt.lo], {
+            radius: 6, color: "#fff", weight: 2, fillColor: meta.color, fillOpacity: 1, interactive: false,
+          }).addTo(map);
+        } else {
+          profileHoverMarker.setLatLng([pt.la, pt.lo]).setStyle({ fillColor: meta.color });
+        }
+      };
+      svg.onmouseleave = () => {
+        cursor.setAttribute("visibility", "hidden");
+        readout.textContent = defaultReadout;
+        if (profileHoverMarker) { map.removeLayer(profileHoverMarker); profileHoverMarker = null; }
+      };
+      svg.onclick = (ev) => {
+        const pt = pickPoint(ev);
+        map.panTo([pt.la, pt.lo], { animate: true, duration: 0.3 });
+        inspectPoint(pt.la, pt.lo, true);
+      };
+    }
+
+    window.focusPassage = (idx) => {
+      const p = activePassages[idx];
+      if (!p) return;
+      state.lastPt = { lat: p.lat, lon: p.lon };
+      document.getElementById("sel-coords").textContent = `${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}`;
+      if (!marker) marker = L.circleMarker([p.lat, p.lon], { radius: 8, color: "#fff", weight: 2.5, fillColor: "#dc2626", fillOpacity: 1 }).addTo(map);
+      else marker.setLatLng([p.lat, p.lon]);
+      if (p.info) {
+        renderInspection(p.info, true, state.tracePts.length);
+        document.getElementById("sel-tag").textContent = `Passage #${p.num} · ${formatPassageKm(p)} · ~${formatDistM(p.lengthM)}`;
+      } else {
+        inspectPoint(p.lat, p.lon, true);
+      }
+      map.flyTo([p.lat, p.lon], Math.max(map.getZoom(), 15), { duration: 0.45 });
+      document.querySelectorAll("#route-passages .passage-item").forEach((el, i) => {
+        el.classList.toggle("active", i === idx);
+      });
+    };
+
+    function renderRouteSummary(data) {
+      const card = document.getElementById("route-summary-card");
+      card.style.display = "flex";
+      document.getElementById("route-sum-title").textContent = state.traceName || "Trace personnalisée";
+      document.getElementById("route-sum-sub").textContent =
+        `${formatKmFr(data.distKm)} km · D+ ${formatElevFr(data.dplusM)} · pente max ${data.maxSlope}°`;
+
+      const lv = RISK_LEVEL_META[data.maxLevel] || RISK_LEVEL_META.safe;
+      const badge = document.getElementById("route-verdict-badge");
+      badge.textContent = lv.badge;
+      badge.style.color = lv.color;
+      badge.style.borderColor = lv.color;
+
+      const chipsEl = document.getElementById("route-exp-chips");
+      chipsEl.innerHTML = "";
+      const exp = data.exposure || {};
+      const chipDefs = [
+        { val: exp.criticalM, label: "critique", color: "#9333ea" },
+        { val: exp.dangerM, label: "déconseillé", color: "#ef4444" },
+        { val: exp.cautionM, label: "vigilance", color: "#f97316" },
+        { val: exp.runoutM, label: "coulée amont", color: "#38bdf8" },
+      ];
+      let hasChip = false;
+      for (const cd of chipDefs) {
+        if (!cd.val || cd.val <= 0) continue;
+        hasChip = true;
+        const chip = document.createElement("span");
+        chip.className = "exp-chip";
+        const dot = document.createElement("span");
+        dot.className = "exp-dot";
+        dot.style.background = cd.color;
+        chip.appendChild(dot);
+        chip.appendChild(document.createTextNode(`${formatDistM(cd.val)} ${cd.label}`));
+        chipsEl.appendChild(chip);
+      }
+      chipsEl.style.display = hasChip ? "flex" : "none";
+
+      renderElevationProfile(data.profile);
+
+      const listEl = document.getElementById("route-passages");
+      listEl.innerHTML = "";
+      activePassages = Array.isArray(data.passages) ? data.passages : [];
+      if (activePassages.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.style.fontSize = "11px";
+        empty.textContent = "Aucun passage exposé détecté sur cette trace pour les réglages actuels.";
+        listEl.appendChild(empty);
+      } else {
+        activePassages.forEach((p, idx) => {
+          const col = (RISK_LEVEL_META[p.level] || RISK_LEVEL_META.caution).color;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "passage-item";
+          btn.onclick = () => window.focusPassage(idx);
+
+          const num = document.createElement("span");
+          num.className = "passage-num";
+          num.style.background = col;
+          num.textContent = String(p.num);
+
+          const body = document.createElement("div");
+          body.className = "passage-body";
+
+          const top = document.createElement("div");
+          top.className = "passage-top";
+          const kmSpan = document.createElement("span");
+          kmSpan.textContent = formatPassageKm(p);
+          const statSpan = document.createElement("span");
+          statSpan.className = "mono";
+          statSpan.style.color = col;
+          statSpan.textContent = p.level === "runout"
+            ? "Coulée amont"
+            : `risque rés. ${Number(p.rrNivo).toFixed(2).replace(".", ",")}`;
+          top.appendChild(kmSpan);
+          top.appendChild(statSpan);
+
+          const sub = document.createElement("div");
+          sub.className = "passage-sub";
+          sub.textContent = `${formatElevFr(p.z)} · ${Math.round(p.slope)}° ${p.aspect8} · ~${formatDistM(p.lengthM)}`;
+
+          body.appendChild(top);
+          body.appendChild(sub);
+          btn.appendChild(num);
+          btn.appendChild(body);
+          listEl.appendChild(btn);
+        });
+        if (typeof data.totalPassages === "number" && data.totalPassages > activePassages.length) {
+          const more = document.createElement("div");
+          more.className = "muted";
+          more.style.fontSize = "10.5px";
+          more.textContent = `+ ${data.totalPassages - activePassages.length} autre(s) passage(s) moins marqué(s) visible(s) sur la trace.`;
+          listEl.appendChild(more);
+        }
+      }
+    }
+
     async function evaluateTrace() {
       if (state.tracePts.length < 2) return;
+      const reqId = ++traceReqId;
       const res = await fetch("/api/route", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ points: state.tracePts, scen: state.scen, group: state.group, tracked: state.tracked }),
       });
       const data = await res.json();
+      if (reqId !== traceReqId) return;
       if (data.outOfBounds) {
+        clearRouteOverlays();
+        if (traceLine) traceLine.setStyle({ opacity: 1 });
         resetOutOfBoundsUI(
           state.traceName ? `GPX : ${state.traceName}` : "Trace hors zone",
           "Trace hors massifs BRA français",
@@ -603,6 +1005,8 @@
         if (Array.isArray(data.waypointElevs) && data.waypointElevs.length === state.tracePts.length) {
           state.traceElevs = data.waypointElevs;
         }
+        renderRouteSummary(data);
+        renderColoredTrace(data.profile, data.passages);
         if (!marker) marker = L.circleMarker([data.crux.lat, data.crux.lon], { radius: 8, color: "#fff", weight: 2.5, fillColor: "#dc2626", fillOpacity: 1 }).addTo(map);
         else marker.setLatLng([data.crux.lat, data.crux.lon]);
         renderInspection(data.crux, true, data.waypointCount);
@@ -711,6 +1115,20 @@
       bt.textContent = state.traceMode ? "Tracé actif" : "+ Tracer";
       const hasTrace = state.tracePts.length > 0;
       const canExport = state.tracePts.length >= 2 || state.rawTracePts.length >= 2;
+      const showHistory = hasTrace || traceUndoStack.length > 0 || traceRedoStack.length > 0;
+      const bUndo = document.getElementById("btn-undo-trace");
+      const bRedo = document.getElementById("btn-redo-trace");
+      const bRt = document.getElementById("btn-roundtrip");
+      if (bUndo) { bUndo.style.display = showHistory ? "inline-block" : "none"; bUndo.disabled = traceUndoStack.length === 0; }
+      if (bRedo) { bRedo.style.display = showHistory ? "inline-block" : "none"; bRedo.disabled = traceRedoStack.length === 0; }
+      if (bRt) {
+        bRt.style.display = state.tracePts.length >= 2 ? "inline-block" : "none";
+        const alreadyClosed = isTraceClosedAtStart(state.tracePts);
+        bRt.disabled = alreadyClosed;
+        bRt.setAttribute("data-tip", alreadyClosed
+          ? "La trace revient déjà au point de départ."
+          : "Revenir au point de départ par le même itinéraire (aller-retour), sans tout recliquer.");
+      }
       document.getElementById("btn-export-gpx").style.display = canExport ? "inline-block" : "none";
       document.getElementById("btn-clear-trace").style.display = hasTrace ? "inline-block" : "none";
       const tc = document.getElementById("trace-count");
@@ -746,18 +1164,120 @@
       }
       document.getElementById("massif-select").value = "";
     };
+    function cloneTracePts(pts) {
+      return Array.isArray(pts) ? pts.map((p) => p.slice()) : [];
+    }
+    function snapshotTrace() {
+      return {
+        tracePts: cloneTracePts(state.tracePts),
+        rawTracePts: cloneTracePts(state.rawTracePts),
+        traceName: state.traceName,
+      };
+    }
+    function pushTraceHistory() {
+      traceUndoStack.push(snapshotTrace());
+      if (traceUndoStack.length > 50) traceUndoStack.shift();
+      traceRedoStack.length = 0;
+    }
+    function isTraceClosedAtStart(pts) {
+      if (!Array.isArray(pts) || pts.length < 3) return false;
+      const a = pts[0], b = pts[pts.length - 1];
+      return Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.0002;
+    }
+    function buildRoundTripPoints(pts) {
+      if (!Array.isArray(pts) || pts.length < 2) return Array.isArray(pts) ? pts.map((p) => p.slice()) : [];
+      const back = pts.slice(0, -1).reverse().map((p) => p.slice());
+      return pts.map((p) => p.slice()).concat(back);
+    }
+    function applyTraceSnapshot(snap) {
+      traceReqId++;
+      state.tracePts = cloneTracePts(snap.tracePts);
+      state.rawTracePts = cloneTracePts(snap.rawTracePts);
+      state.traceName = snap.traceName || "";
+      state.traceElevs = [];
+      if (state.tracePts.length === 0) {
+        if (traceLine) { map.removeLayer(traceLine); traceLine = null; }
+        clearRouteOverlays();
+        syncButtons();
+        inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
+        return;
+      }
+      const disp = state.rawTracePts.length >= 2
+        ? state.rawTracePts.map((p) => [p[0], p[1]])
+        : state.tracePts;
+      if (!traceLine) traceLine = L.polyline(disp, { color: "#2563eb", weight: 3.5 }).addTo(map);
+      else { traceLine.setLatLngs(disp); traceLine.setStyle({ opacity: 1 }); }
+      if (state.tracePts.length === 1) {
+        clearRouteOverlays();
+        syncButtons();
+        inspectPoint(state.tracePts[0][0], state.tracePts[0][1], true);
+      } else {
+        syncButtons();
+        evaluateTrace();
+      }
+    }
+
     window.toggleTrace = () => { state.traceMode = !state.traceMode; syncButtons(); };
+    window.undoTrace = () => {
+      if (traceUndoStack.length === 0) return;
+      traceRedoStack.push(snapshotTrace());
+      applyTraceSnapshot(traceUndoStack.pop());
+    };
+    window.redoTrace = () => {
+      if (traceRedoStack.length === 0) return;
+      traceUndoStack.push(snapshotTrace());
+      applyTraceSnapshot(traceRedoStack.pop());
+    };
+    window.makeRoundTrip = () => {
+      if (state.tracePts.length < 2 || isTraceClosedAtStart(state.tracePts)) return;
+      pushTraceHistory();
+      state.traceMode = false;
+      state.traceElevs = [];
+      if (state.rawTracePts.length >= 2) {
+        const nextRaw = buildRoundTripPoints(state.rawTracePts);
+        state.rawTracePts = nextRaw;
+        state.tracePts = downsamplePoints(nextRaw, 350).map((p) => [p[0], p[1]]);
+      } else {
+        const nextTrace = buildRoundTripPoints(state.tracePts);
+        state.tracePts = nextTrace.length > 350 ? downsamplePoints(nextTrace, 350).map((p) => [p[0], p[1]]) : nextTrace;
+      }
+      const disp = state.rawTracePts.length >= 2
+        ? state.rawTracePts.map((p) => [p[0], p[1]])
+        : state.tracePts;
+      if (!traceLine) traceLine = L.polyline(disp, { color: "#2563eb", weight: 3.5 }).addTo(map);
+      else { traceLine.setLatLngs(disp); traceLine.setStyle({ opacity: 1 }); }
+      syncButtons();
+      evaluateTrace();
+    };
     window.clearTrace = () => {
+      traceReqId++;
+      traceUndoStack.length = 0;
+      traceRedoStack.length = 0;
       state.tracePts = [];
       state.rawTracePts = [];
       state.traceElevs = [];
       state.traceName = "";
       state.traceMode = false;
       if (traceLine) { map.removeLayer(traceLine); traceLine = null; }
+      clearRouteOverlays();
       document.getElementById("inp-gpx").value = "";
       syncButtons();
       inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
     };
+
+    document.addEventListener("keydown", (e) => {
+      const tag = e.target && e.target.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = String(e.key || "").toLowerCase();
+      if (key === "z" && !e.shiftKey && traceUndoStack.length > 0) {
+        e.preventDefault();
+        window.undoTrace();
+      } else if ((key === "y" || (key === "z" && e.shiftKey)) && traceRedoStack.length > 0) {
+        e.preventDefault();
+        window.redoTrace();
+      }
+    });
 
     document.getElementById("inp-gpx").addEventListener("change", async (e) => {
       const file = e.target.files && e.target.files[0];
@@ -769,14 +1289,17 @@
           alert("Ce fichier GPX ne contient pas assez de points de trace (minimum 2).");
           return;
         }
+        traceUndoStack.length = 0;
+        traceRedoStack.length = 0;
         state.traceMode = false;
         state.traceName = name;
         state.rawTracePts = pts;
         state.traceElevs = [];
         state.tracePts = downsamplePoints(pts, 180).map((p) => [p[0], p[1]]);
+        clearRouteOverlays();
         const latLngs = pts.map((p) => [p[0], p[1]]);
         if (!traceLine) traceLine = L.polyline(latLngs, { color: "#2563eb", weight: 3.5 }).addTo(map);
-        else traceLine.setLatLngs(latLngs);
+        else { traceLine.setLatLngs(latLngs); traceLine.setStyle({ opacity: 1 }); }
         map.fitBounds(traceLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
         syncButtons();
         evaluateTrace();
@@ -804,11 +1327,12 @@
     map.on("click", (ev) => {
       const { lat, lng } = ev.latlng;
       if (state.traceMode) {
+        pushTraceHistory();
         state.rawTracePts = [];
         state.tracePts.push([lat, lng]);
         state.traceElevs = [];
         if (!traceLine) traceLine = L.polyline(state.tracePts, { color: "#2563eb", weight: 3.5 }).addTo(map);
-        else traceLine.setLatLngs(state.tracePts);
+        else { traceLine.setLatLngs(state.tracePts); traceLine.setStyle({ opacity: 1 }); }
         syncButtons();
         if (state.tracePts.length >= 2) evaluateTrace();
         else inspectPoint(lat, lng, true);

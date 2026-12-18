@@ -349,6 +349,11 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
           body: JSON.stringify({ points: [[45.145, 5.955], [45.152, 5.977]], scen: "d3" }),
         }).then((r) => r.json());
         assert(okRoute.crux && Array.isArray(okRoute.waypointElevs) && okRoute.waypointElevs.length === 2);
+        assert(["safe", "runout", "caution", "danger", "critical"].includes(okRoute.maxLevel), `Bad maxLevel: ${okRoute.maxLevel}`);
+        assert(okRoute.exposure && typeof okRoute.exposure.totalM === "number" && okRoute.exposure.totalM > 0);
+        assert(Array.isArray(okRoute.passages) && okRoute.passages.length <= 5);
+        assert.strictEqual(typeof okRoute.totalPassages, "number");
+        assert(Array.isArray(okRoute.profile) && okRoute.profile.length >= 2 && okRoute.profile.length <= 180);
 
         // Tile endpoint returns valid PNG signature
         const tileBuf = Buffer.from(
@@ -368,6 +373,7 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
       assert(!/yeti|\bb9\b|log₂|log2|log-lin|odds|cotes|min\. 1\/5/i.test(html), "Forbidden UI jargon found in index.html");
       assert(html.includes("function resetOutOfBoundsUI("), "Missing resetOutOfBoundsUI");
       assert(html.includes("function resolveExportElevation("), "Missing resolveExportElevation");
+      assert(html.includes('id="route-summary-card"'), "Missing route-summary-card");
 
       // Test resolveExportElevation directly
       const fnMatch = scriptMatch[1].match(/function resolveExportElevation[\s\S]*?\n    \}/);
@@ -381,6 +387,20 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
       // Smoothly interpolates DEM traceElevs when rawTracePts > 180 downsampled points
       assert.strictEqual(resolver([45.1, 5.9], 1, 5), 1700);
       assert.strictEqual(resolver([45.1, 5.9], 4, 5), 2300);
+
+      // Undo/redo & round-trip controls and helpers
+      assert(html.includes('id="btn-undo-trace"') && html.includes('id="btn-redo-trace"') && html.includes('id="btn-roundtrip"'));
+      const rtMatch = scriptMatch[1].match(/function buildRoundTripPoints[\s\S]*?\n    \}/);
+      const clMatch = scriptMatch[1].match(/function isTraceClosedAtStart[\s\S]*?\n    \}/);
+      assert(rtMatch && clMatch, "Could not extract round-trip helpers");
+      const { buildRoundTripPoints, isTraceClosedAtStart } = new Function(`${rtMatch[0]}\n${clMatch[0]}\nreturn { buildRoundTripPoints, isTraceClosedAtStart };`)();
+      const oneWay = [[45.1, 5.9], [45.15, 5.95], [45.2, 6.0]];
+      assert.strictEqual(isTraceClosedAtStart(oneWay), false);
+      const rt = buildRoundTripPoints(oneWay);
+      assert.strictEqual(rt.length, 5);
+      assert.deepStrictEqual(rt[0], rt[4]);
+      assert.deepStrictEqual(rt[1], rt[3]);
+      assert.strictEqual(isTraceClosedAtStart(rt), true);
 
       console.log("ALL_NODE_TESTS_OK");
     })().catch((err) => {

@@ -588,6 +588,15 @@ app.post("/api/route", (req, res) => {
     : "small_spaced";
   const tracked = Boolean(req.body.tracked);
 
+  const classifyPoint = (info) => {
+    if (info.isSnowFree) return { level: "snowfree", code: "N", rank: 0 };
+    if (info.slope >= 30 && info.rrNivo > 2.5) return { level: "critical", code: "P", rank: 5 };
+    if (info.slope >= 30 && info.rrNivo > 1.5) return { level: "danger", code: "R", rank: 4 };
+    if (info.slope >= 30 && info.rrNivo > 1.0) return { level: "caution", code: "O", rank: 3 };
+    if (info.isRunoutExposed) return { level: "runout", code: "B", rank: 2 };
+    return { level: "safe", code: "G", rank: 1 };
+  };
+
   let crux = null;
   let bestScore = -1;
   let fallbackCrux = null;
@@ -596,16 +605,28 @@ app.post("/api/route", (req, res) => {
   let maxSlope = 0;
   let prevElev = null;
   let runoutHits = 0;
-  const subSteps = pts.length > 60 ? 3 : 10;
+  let maxRank = 0;
+  let maxLevel = "safe";
+  const expM = { critical: 0, danger: 0, caution: 0, runout: 0, safe: 0, snowfree: 0 };
+  const samples = [];
+  let approxTotalKm = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    approxTotalKm += haversineKm(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+  }
+  const targetStepM = Math.max(40, Math.min(200, (approxTotalKm * 1000) / 1200));
   const waypointElevs = new Array(pts.length).fill(null);
 
   for (let i = 0; i < pts.length - 1; i++) {
     const [latA, lonA] = pts[i];
     const [latB, lonB] = pts[i + 1];
-    distKm += haversineKm(latA, lonA, latB, lonB);
+    const segKm = haversineKm(latA, lonA, latB, lonB);
+    const subSteps = Math.max(1, Math.min(400, Math.ceil((segKm * 1000) / targetStepM)));
+    const stepKm = segKm / subSteps;
+    const stepM = stepKm * 1000.0;
     for (let s = 0; s <= subSteps; s++) {
       if (i > 0 && s === 0) continue;
       const t = s / subSteps;
+      const curKm = distKm + segKm * t;
       const info = samplePoint(latA + (latB - latA) * t, lonA + (lonB - lonA) * t, scen, group, tracked);
       if (!info) continue;
       if (s === 0) waypointElevs[i] = info.z;
@@ -613,6 +634,16 @@ app.post("/api/route", (req, res) => {
       if (prevElev !== null && info.z > prevElev + 2) dplusM += info.z - prevElev;
       prevElev = info.z;
       if (!fallbackCrux) fallbackCrux = info;
+
+      const cls = classifyPoint(info);
+      const contribM = (i === 0 && s === 0) ? 0 : stepM;
+      expM[cls.level] += contribM;
+      if (cls.rank > maxRank) {
+        maxRank = cls.rank;
+        maxLevel = cls.level;
+      }
+      samples.push({ dKm: curKm, segM: contribM, info, ...cls });
+
       if (info.isSnowFree) continue;
       if (info.slope > maxSlope) maxSlope = info.slope;
       if (info.isRunoutExposed) runoutHits++;
@@ -624,9 +655,146 @@ app.post("/api/route", (req, res) => {
         crux = info;
       }
     }
+    distKm += segKm;
   }
   const chosen = crux || fallbackCrux;
   if (!chosen) return res.json({ outOfBounds: true });
+
+  // Group contiguous problematic passages (rank >= 2), bridging tiny safe gaps <= 80 m
+  const rawPassages = [];
+  let cur = null;
+  let gapM = 0;
+  for (const smp of samples) {
+    const isExposed = smp.rank >= 2;
+    if (isExposed) {
+      const cat = smp.rank >= 3 ? "slope" : "runout";
+      if (cur && cur.cat === cat && gapM <= 80) {
+        cur.endKm = smp.dKm;
+        cur.lengthM += smp.segM + gapM;
+        gapM = 0;
+        if (
+          smp.rank > cur.peak.rank ||
+          (smp.rank === cur.peak.rank && smp.info.rrNivo > cur.peak.info.rrNivo) ||
+          (smp.rank === cur.peak.rank && smp.info.rrNivo === cur.peak.info.rrNivo && smp.info.slope > cur.peak.info.slope)
+        ) {
+          cur.peak = smp;
+          cur.level = smp.level;
+          cur.rank = smp.rank;
+        }
+      } else {
+        if (cur) rawPassages.push(cur);
+        cur = {
+          cat,
+          startKm: smp.dKm,
+          endKm: smp.dKm,
+          lengthM: Math.max(smp.segM, 0),
+          level: smp.level,
+          rank: smp.rank,
+          peak: smp,
+        };
+        gapM = 0;
+      }
+    } else if (cur) {
+      gapM += smp.segM;
+      if (gapM > 80) {
+        rawPassages.push(cur);
+        cur = null;
+        gapM = 0;
+      }
+    }
+  }
+  if (cur) rawPassages.push(cur);
+
+  // Sort by severity, then rrNivo, then length; merge out-and-back overlapping peaks (<= 150 m)
+  rawPassages.sort((a, b) =>
+    (b.rank - a.rank) ||
+    (b.peak.info.rrNivo - a.peak.info.rrNivo) ||
+    (b.lengthM - a.lengthM)
+  );
+  const mergedPassages = [];
+  for (const p of rawPassages) {
+    const pk = p.peak;
+    const pkKm = Number(pk.dKm.toFixed(1));
+    let dup = null;
+    for (const kept of mergedPassages) {
+      if (
+        kept.cat === p.cat &&
+        Math.abs(pk.dKm - kept.peakKm) >= 0.25 &&
+        haversineKm(pk.info.lat, pk.info.lon, kept.lat, kept.lon) <= 0.15
+      ) {
+        dup = kept;
+        break;
+      }
+    }
+    if (dup) {
+      dup.roundTrip = true;
+      if (!dup.kmList.includes(pkKm)) dup.kmList.push(pkKm);
+      dup.kmList.sort((a, b) => a - b);
+    } else {
+      mergedPassages.push({
+        cat: p.cat,
+        level: p.level,
+        rank: p.rank,
+        startKm: Number(p.startKm.toFixed(1)),
+        endKm: Number(p.endKm.toFixed(1)),
+        peakKm: pkKm,
+        kmList: [pkKm],
+        roundTrip: false,
+        lengthM: Math.max(20, Math.round(p.lengthM / 10) * 10),
+        lat: Number(pk.info.lat.toFixed(5)),
+        lon: Number(pk.info.lon.toFixed(5)),
+        z: pk.info.z,
+        slope: pk.info.slope,
+        aspect8: pk.info.aspect8,
+        rrNivo: Number(pk.info.rrNivo.toFixed(2)),
+        dLocal: Number(pk.info.dLocal.toFixed(1)),
+        info: pk.info,
+      });
+    }
+  }
+  const topPassages = mergedPassages.slice(0, 5).map(({ cat, ...rest }, idx) => ({ num: idx + 1, ...rest }));
+
+  // Peak-preserving profile downsampling (<= 180 points)
+  const MAX_PROF = 180;
+  let profSamples = samples;
+  if (samples.length > MAX_PROF) {
+    profSamples = [samples[0]];
+    const innerN = MAX_PROF - 2;
+    for (let b = 0; b < innerN; b++) {
+      const i0 = 1 + Math.floor((b * (samples.length - 2)) / innerN);
+      const i1 = 1 + Math.floor(((b + 1) * (samples.length - 2)) / innerN);
+      let best = samples[i0];
+      for (let k = i0 + 1; k < Math.max(i1, i0 + 1) && k < samples.length - 1; k++) {
+        const cand = samples[k];
+        if (cand.rank > best.rank || (cand.rank === best.rank && cand.info.rrNivo > best.info.rrNivo)) {
+          best = cand;
+        }
+      }
+      profSamples.push(best);
+    }
+    profSamples.push(samples[samples.length - 1]);
+  }
+  const profile = profSamples.map((s) => ({
+    d: Number(s.dKm.toFixed(2)),
+    z: s.info.z,
+    l: s.code,
+    la: Number(s.info.lat.toFixed(5)),
+    lo: Number(s.info.lon.toFixed(5)),
+    s: s.info.slope,
+    r: Number(s.info.rrNivo.toFixed(2)),
+  }));
+
+  const round10 = (v) => (v > 0 && v < 10 ? 10 : Math.round(v / 10) * 10);
+  const exposure = {
+    criticalM: round10(expM.critical),
+    dangerM: round10(expM.danger),
+    cautionM: round10(expM.caution),
+    runoutM: round10(expM.runout),
+    safeM: round10(expM.safe),
+    snowFreeM: round10(expM.snowfree),
+    totalM: Math.round(distKm * 1000),
+  };
+
   return res.json({
     crux: chosen,
     waypointCount: pts.length,
@@ -635,6 +803,11 @@ app.post("/api/route", (req, res) => {
     dplusM: Math.round(dplusM),
     maxSlope: Math.round(maxSlope),
     runoutHits,
+    maxLevel: maxRank === 0 ? "safe" : maxLevel,
+    exposure,
+    passages: topPassages,
+    totalPassages: mergedPassages.length,
+    profile,
   });
 });
 
