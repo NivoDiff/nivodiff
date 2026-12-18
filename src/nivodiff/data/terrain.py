@@ -629,3 +629,126 @@ def enrich_dataframe_with_horizons(
         out[c] = h_df[c]
     return out
 
+
+def compute_runout_alpha_grid(
+    z_mean: np.ndarray,
+    z_max: np.ndarray,
+    sl_max: np.ndarray,
+    aspect_deg: np.ndarray,
+    forest_frac: np.ndarray,
+    step_y_m: float,
+    step_x_m: float,
+    *,
+    max_dist_m: float = 1250.0,
+    azimuth_step_deg: int = 15,
+    start_slope_min_deg: float = 35.0,
+    start_elev_min_m: float = 1200.0,
+    start_forest_max: float = 0.45,
+    min_dz_m: float = 70.0,
+    min_facing_cos: float = 0.65,
+    max_drop_m: float = 15.0,
+) -> np.ndarray:
+    """Compute ridge-blocked, aspect-aligned overhead avalanche runout angle alpha (deg).
+
+    Marches outward from every target cell along uniform azimuths (default 24 rays every 15°)
+    up to ``max_dist_m`` using contiguous 2D NumPy slice indexing. A ray is permanently blocked
+    as soon as it leaves the grid or drops more than ``max_drop_m`` below the highest elevation
+    encountered so far along the ray (preventing runout cones from jumping across ridges,
+    counter-slopes, or opposite valley walls, while still allowing convex roll-overs).
+
+    A cell along an unblocked ray qualifies as a starting zone when:
+      - ``sl_max >= start_slope_min_deg`` (default 35°)
+      - ``z_max >= start_elev_min_m`` (default 1200 m)
+      - ``forest_frac < start_forest_max`` (default 0.45)
+      - ``z_max - z_mean(target) >= min_dz_m`` (default 70 m)
+      - ``cos(aspect_start - downslope_azimuth) >= min_facing_cos`` (default 0.65, ~±49°)
+
+    Returns ``float32`` array of shape ``z_mean.shape`` storing max alpha in degrees.
+    """
+    z_m = np.asarray(z_mean, dtype=np.float32)
+    z_hi = np.asarray(z_max, dtype=np.float32)
+    ny, nx = z_m.shape
+    is_start = (
+        (np.asarray(sl_max, dtype=np.float32) >= start_slope_min_deg)
+        & (z_hi >= start_elev_min_m)
+        & (np.asarray(forest_frac, dtype=np.float32) < start_forest_max)
+    )
+    asp_rad = np.deg2rad(np.asarray(aspect_deg, dtype=np.float32))
+    asp_sin = np.sin(asp_rad)
+    asp_cos = np.cos(asp_rad)
+
+    mean_step = 0.5 * (float(step_y_m) + float(step_x_m))
+    max_k = max(5, int(math.ceil(float(max_dist_m) / max(mean_step, 1.0))))
+    runout_alpha = np.zeros((ny, nx), dtype=np.float32)
+
+    for az_deg in range(0, 360, int(azimuth_step_deg)):
+        az = math.radians(az_deg)
+        dc_u = math.sin(az)
+        dr_u = -math.cos(az)  # row 0 is North
+        down_az = math.radians((az_deg + 180.0) % 360.0)
+        ds = math.sin(down_az)
+        dc = math.cos(down_az)
+
+        max_z_seen = z_m.copy()
+        blocked = np.zeros((ny, nx), dtype=bool)
+        seen_offsets: set[tuple[int, int]] = set()
+
+        for k in range(1, max_k + 1):
+            dr = int(round(dr_u * k))
+            dc_i = int(round(dc_u * k))
+            if (dr == 0 and dc_i == 0) or (dr, dc_i) in seen_offsets:
+                continue
+            seen_offsets.add((dr, dc_i))
+
+            dist_m = math.hypot(dr * float(step_y_m), dc_i * float(step_x_m))
+            if dist_m > float(max_dist_m) + 0.5 * mean_step:
+                break
+            if abs(dr) >= ny or abs(dc_i) >= nx:
+                break
+
+            # Target slice (t_*) and upstream source slice (s_*)
+            if dr >= 0:
+                tr = slice(0, ny - dr)
+                sr = slice(dr, ny)
+                oob_r = slice(ny - dr, ny)
+            else:
+                tr = slice(-dr, ny)
+                sr = slice(0, ny + dr)
+                oob_r = slice(0, -dr)
+
+            if dc_i >= 0:
+                tc = slice(0, nx - dc_i)
+                sc = slice(dc_i, nx)
+                oob_c = slice(nx - dc_i, nx)
+            else:
+                tc = slice(-dc_i, nx)
+                sc = slice(0, nx + dc_i)
+                oob_c = slice(0, -dc_i)
+
+            # Mark cells whose ray stepped outside the grid
+            if dr != 0:
+                blocked[oob_r, :] = True
+            if dc_i != 0:
+                blocked[:, oob_c] = True
+
+            cur_z = z_m[sr, sc]
+            mz = max_z_seen[tr, tc]
+            blk = blocked[tr, tc]
+
+            # Block if terrain drops behind an intervening ridge or into a valley
+            blk |= cur_z < (mz - float(max_drop_m))
+            blocked[tr, tc] = blk
+
+            dz = z_hi[sr, sc] - z_m[tr, tc]
+            facing = asp_sin[sr, sc] * ds + asp_cos[sr, sc] * dc
+            valid_up = (~blk) & is_start[sr, sc] & (dz >= float(min_dz_m)) & (facing >= float(min_facing_cos))
+            if np.any(valid_up):
+                ang = np.degrees(np.arctan2(dz, max(dist_m, 1.0))).astype(np.float32)
+                out_view = runout_alpha[tr, tc]
+                out_view[valid_up] = np.maximum(out_view[valid_up], ang[valid_up])
+
+            # Advance highest crest encountered along each unblocked ray
+            np.maximum(mz, cur_z, out=mz)
+
+    return runout_alpha
+

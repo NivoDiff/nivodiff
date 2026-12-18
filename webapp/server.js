@@ -212,6 +212,12 @@ function continuousAspectFR(critW) {
 
 // Continuous log-linear Werner Munter slope reduction factor:
 // passes exactly through Munter anchors (25° -> 8, 30° -> 4, 35° -> 2, >=40° -> 1)
+function runoutThresholdForDanger(danger) {
+  if (danger >= 4) return 24.0;
+  if (danger >= 3) return 26.0;
+  return 28.0;
+}
+
 function continuousSlopeFR(sl) {
   if (sl >= 40.0) return 1.0;
   if (sl <= 25.0) return 8.0;
@@ -406,7 +412,7 @@ function samplePoint(lat, lon, scen, group, tracked) {
   const snowlineRaw = snowlineForAspect(liveM, asp);
   const snowlineEff = snowlineRaw > 0 ? (isD3 ? Math.max(900, snowlineRaw - 250) : snowlineRaw) : 0;
   const isSnowFree = snowlineEff > 0 && z < snowlineEff;
-  const runoutThresh = danger >= 3 ? 26 : 28;
+  const runoutThresh = runoutThresholdForDanger(danger);
   const isRunoutExposed = !isSnowFree && sl < 30 && runoutAlpha >= runoutThresh && danger >= 2;
 
   const subLevel = formatSubLevel(dLocalRaw);
@@ -769,12 +775,12 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
           const ho01 = (hRow0 + hc1) * 2;
           const ho11 = (hRow1 + hc1) * 2;
           sl = hrBuf[ho00] * hw00 + hrBuf[ho10] * hw10 + hrBuf[ho01] * hw01 + hrBuf[ho11] * hw11;
-          if (sl < 30.0 && (!regHasRunout || runoutAlpha < 26.0)) continue;
+          if (sl < 30.0 && (!regHasRunout || runoutAlpha < 24.0)) continue;
           const hoNear = (hRowNear + Math.round(hc)) * 2;
           asp = bilerpAspect(hrBuf, ho00, ho10, ho01, ho11, hoNear, hw00, hw10, hw01, hw11, 1);
         } else {
           sl = buf[o00 + 2] * w00 + buf[o10 + 2] * w10 + buf[o01 + 2] * w01 + buf[o11 + 2] * w11;
-          if (sl < 30.0 && (!regHasRunout || runoutAlpha < 26.0)) continue;
+          if (sl < 30.0 && (!regHasRunout || runoutAlpha < 24.0)) continue;
           asp = bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, 3);
         }
 
@@ -795,13 +801,13 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
         const dBeraQuick = isD3 ? 3 : dangerForElevation(liveM, zElev);
 
         if (sl < 30.0) {
-          const runoutThresh = dBeraQuick >= 3 ? 26.0 : 28.0;
+          const runoutThresh = runoutThresholdForDanger(dBeraQuick);
           if (dBeraQuick >= 2 && runoutAlpha >= runoutThresh && ((px + py) & 7) < 2) {
             const idx4 = (pyOff + px) << 2;
             data[idx4] = 56;
             data[idx4 + 1] = 189;
             data[idx4 + 2] = 248;
-            data[idx4 + 3] = dBeraQuick >= 3 ? 165 : 125;
+            data[idx4 + 3] = dBeraQuick >= 4 ? 185 : dBeraQuick >= 3 ? 160 : 125;
           }
           continue;
         }

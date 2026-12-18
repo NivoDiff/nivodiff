@@ -32,7 +32,7 @@ from nivodiff.data.snowpack_runner import (
     open_meteo_to_dataframe,
     run_snowpack_season,
 )
-from nivodiff.data.terrain import azimuth_to_aspect_8, compute_lee_alignment
+from nivodiff.data.terrain import azimuth_to_aspect_8, compute_lee_alignment, compute_runout_alpha_grid
 from nivodiff.live.forecaster import (
     ASPECT_TO_4,
     load_hybrid_live_bundle,
@@ -473,37 +473,23 @@ def build_region_grid(
     )
     inside_frac = float((midx_hi < 255).mean())
 
-    # Calibrated aspect-aligned overhead avalanche runout cones
-    # Starting zone: open (forest < 45%), steep (max 30m slope >= 35 deg), z >= 1200 m,
-    # facing down toward target cell (cos(asp_start - down_az) >= 0.65) with dz >= 70 m
+    # Ridge-blocked, aspect-aligned overhead avalanche runout cones (24 rays, <=1250 m, max_drop=15 m)
     z_max_hi = z_blk.max(axis=(1, 3)).astype(np.float32)
     sl_max_hi = sl_blk.max(axis=(1, 3)).astype(np.float32)
-    is_start_hi = (sl_max_hi >= 35.0) & (z_max_hi >= 1200.0) & (forest_hi < 0.45)
-    asp_rad_hi = np.deg2rad(asp_hi)
-    asp_sin = np.sin(asp_rad_hi)
-    asp_cos = np.cos(asp_rad_hi)
-
     step_y = dy_m * fy
     step_x = dx_m * fx
-    max_k = max(5, int(round(810.0 / (0.5 * (step_y + step_x)))))
-    runout_alpha_hi = np.zeros((ny, nx), dtype=np.float32)
-    rows_r = np.arange(ny, dtype=np.float64)[:, None]
-    cols_r = np.arange(nx, dtype=np.float64)[None, :]
-    for az_deg in range(0, 360, 22):
-        az = math.radians(az_deg)
-        dc_u, dr_u = math.sin(az), -math.cos(az)
-        down_az = math.radians((az_deg + 180.0) % 360.0)
-        ds, dc = math.sin(down_az), math.cos(down_az)
-        for k in range(1, max_k + 1):
-            dist_m = math.hypot(k * dc_u * step_x, k * dr_u * step_y)
-            rr = np.clip(np.rint(rows_r + dr_u * k).astype(int), 0, ny - 1)
-            cc = np.clip(np.rint(cols_r + dc_u * k).astype(int), 0, nx - 1)
-            dz = z_max_hi[rr, cc] - z_hi
-            facing = asp_sin[rr, cc] * ds + asp_cos[rr, cc] * dc
-            valid_up = is_start_hi[rr, cc] & (dz >= 70.0) & (facing >= 0.65)
-            if np.any(valid_up):
-                ang = np.degrees(np.arctan2(dz, max(dist_m, 1.0))).astype(np.float32)
-                runout_alpha_hi = np.where(valid_up & (ang > runout_alpha_hi), ang, runout_alpha_hi)
+    runout_alpha_hi = compute_runout_alpha_grid(
+        z_mean=z_hi,
+        z_max=z_max_hi,
+        sl_max=sl_max_hi,
+        aspect_deg=asp_hi,
+        forest_frac=forest_hi,
+        step_y_m=step_y,
+        step_x_m=step_x,
+        max_dist_m=1250.0,
+        azimuth_step_deg=15,
+        max_drop_m=15.0,
+    )
 
     # Local TPI & directional Winstral Sx on hi-res grid
     zp = np.pad(z_hi.astype(np.float64), 2, mode="edge")
@@ -665,12 +651,82 @@ def build_region_grid(
     }
 
 
+def update_runout_only() -> None:
+    """Recompute ONLY byte 11 (runoutAlpha) of existing regional *_grid.bin files in-place."""
+    for rname, rcfg in FRANCE_REGIONS.items():
+        t0 = time.perf_counter()
+        lat_min, lat_max, lon_min, lon_max = rcfg["bounds"]
+        fy, fx = rcfg["fy"], rcfg["fx"]
+        bin_path = OUT_DIR / f"{rname}_grid.bin"
+        if not bin_path.exists():
+            print(f"  SKIP {bin_path.name} (missing)", flush=True)
+            continue
+        z30, dy_m, dx_m = load_cop30_bbox_any(lat_min, lat_max, lon_min, lon_max)
+        z_f64 = z30.astype(np.float64)
+        dz_drow, dz_dcol = np.gradient(z_f64, dy_m, dx_m)
+        zx, zy = dz_dcol, -dz_drow
+        sl30 = np.degrees(np.arctan(np.sqrt(zx * zx + zy * zy))).astype(np.float32)
+        asp30 = ((np.degrees(np.arctan2(-zx, -zy)) + 360.0) % 360.0).astype(np.float32)
+
+        ny = z30.shape[0] // fy
+        nx = z30.shape[1] // fx
+        H_cut, W_cut = ny * fy, nx * fx
+        z_blk = z30[:H_cut, :W_cut].reshape(ny, fy, nx, fx)
+        sl_blk = sl30[:H_cut, :W_cut].reshape(ny, fy, nx, fx)
+        asp_blk = asp30[:H_cut, :W_cut].reshape(ny, fy, nx, fx)
+
+        z_hi = z_blk.mean(axis=(1, 3)).astype(np.float32)
+        z_max_hi = z_blk.max(axis=(1, 3)).astype(np.float32)
+        sl_max_hi = sl_blk.max(axis=(1, 3)).astype(np.float32)
+        rad_blk = np.deg2rad(asp_blk)
+        asp_hi = ((np.degrees(np.arctan2(np.sin(rad_blk).mean(axis=(1, 3)), np.cos(rad_blk).mean(axis=(1, 3)))) + 360.0) % 360.0).astype(np.float32)
+
+        raw = bytearray(bin_path.read_bytes())
+        assert len(raw) == ny * nx * 12, f"Unexpected size for {bin_path.name}: {len(raw)} vs {ny*nx*12}"
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(ny * nx, 12)
+        forest_hi = (arr[:, 10].astype(np.float32) / 100.0).reshape(ny, nx)
+        old_alpha = arr[:, 11].copy()
+
+        new_alpha_f = compute_runout_alpha_grid(
+            z_mean=z_hi,
+            z_max=z_max_hi,
+            sl_max=sl_max_hi,
+            aspect_deg=asp_hi,
+            forest_frac=forest_hi,
+            step_y_m=dy_m * fy,
+            step_x_m=dx_m * fx,
+            max_dist_m=1250.0,
+            azimuth_step_deg=15,
+            max_drop_m=15.0,
+        )
+        new_alpha = np.clip(np.rint(new_alpha_f.reshape(-1)), 0, 60).astype(np.uint8)
+        arr[:, 11] = new_alpha
+        bin_path.write_bytes(bytes(raw))
+
+        inside = arr[:, 5] < 255
+        old26 = 100.0 * (old_alpha[inside] >= 26).mean()
+        new26 = 100.0 * (new_alpha[inside] >= 26).mean()
+        new24 = 100.0 * (new_alpha[inside] >= 24).mean()
+        blocked_removed = int(((old_alpha[inside] >= 26) & (new_alpha[inside] < 26)).sum())
+        added_long = int(((old_alpha[inside] < 24) & (new_alpha[inside] >= 24)).sum())
+        print(
+            f"  [{rname:<8}] {ny}x{nx} | >=26°: {old26:.2f}% -> {new26:.2f}% | >=24°: {new24:.2f}% | "
+            f"removed_by_ridge={blocked_removed:,} | added_long(>=24°)={added_long:,} | {time.perf_counter()-t0:.1f}s",
+            flush=True,
+        )
+
+
 def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true", help="Rebuild all regional *_grid.bin even if cached.")
+    parser.add_argument("--update-runout-only", action="store_true", help="Update only byte 11 (runoutAlpha) in-place across existing regional grids.")
     args = parser.parse_args()
+
+    if args.update_runout_only:
+        update_runout_only()
+        return
 
     t_all = time.perf_counter()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
