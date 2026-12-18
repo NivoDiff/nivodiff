@@ -1,0 +1,984 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>NivoDiff — Carte Avalanche Massifs Français</title>
+  <meta name="description" content="Carte interactive du risque d'avalanche de plaques sèches sur les 36 massifs français : BRA Météo-France synchronisé chaque jour, physique du manteau neigeux, pentes à ~60 m, forêt, GPX et méthode de Munter continue." />
+  <meta name="theme-color" content="#0f172a" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="fr_FR" />
+  <meta property="og:site_name" content="NivoDiff" />
+  <meta property="og:url" content="https://nivodiff.cloud.run/" />
+  <meta property="og:title" content="NivoDiff — Carte Avalanche · Massifs Français" />
+  <meta property="og:description" content="Modélisation physique du risque d'avalanche sur les 36 massifs français : BRA Météo-France auto, pentes à ~60 m, forêt, tracé GPX et méthode de Munter continue." />
+  <meta property="og:image" content="https://nivodiff.cloud.run/og-banner.jpg" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="NivoDiff — Modélisation physique du risque d'avalanche sur les massifs français" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="NivoDiff — Carte Avalanche · Massifs Français" />
+  <meta name="twitter:description" content="Modélisation physique du risque d'avalanche sur les 36 massifs français : BRA auto, pentes à ~60 m, GPX et méthode de Munter continue." />
+  <meta name="twitter:image" content="https://nivodiff.cloud.run/og-banner.jpg" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #111827;
+      --card: #1e293b;
+      --border: #334155;
+      --fg: #f8fafc;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --green: #22c55e;
+      --amber: #f97316;
+      --red: #ef4444;
+      --purple: #9333ea;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--fg); overflow: hidden; }
+    .app-shell { display: flex; height: 100vh; width: 100vw; }
+    #map-wrap { position: relative; flex: 1; height: 100%; min-width: 0; }
+    #map { width: 100%; height: 100%; background: #cbd5e1; }
+    aside {
+      width: 375px; max-width: 100vw; height: 100%; overflow-y: auto;
+      background: var(--panel); border-left: 1px solid var(--border);
+      padding: 14px; display: flex; flex-direction: column; gap: 12px; z-index: 500;
+    }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .seg { display: grid; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .seg-2 { grid-template-columns: 1fr 1fr; }
+    .seg-3 { grid-template-columns: 1fr 1fr 1fr; }
+    button {
+      font: inherit; color: var(--fg); background: transparent; border: none; border-radius: 6px;
+      padding: 6px 8px; font-size: 12px; cursor: pointer; transition: background 0.15s;
+    }
+    button.active { background: var(--primary); color: #fff; font-weight: 600; }
+    button.pill { background: var(--bg); border: 1px solid var(--border); padding: 5px 9px; border-radius: 8px; font-size: 12px; }
+    button.pill:hover { border-color: var(--muted); }
+    button.pill.active { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
+    .kpi-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .kpi-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: center; }
+    .kpi-box { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px; }
+    .muted { color: var(--muted); font-size: 11px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .big-val { font-size: 24px; font-weight: 700; line-height: 1.15; margin-top: 2px; }
+    .badge { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+    .legend-bar {
+      position: absolute; bottom: 16px; left: 12px; z-index: 450;
+      background: rgba(17, 24, 39, 0.92); backdrop-filter: blur(6px);
+      border: 1px solid var(--border); border-radius: 10px; padding: 7px 10px;
+      font-size: 11px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+    }
+    .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 4px; vertical-align: middle; }
+    .massif-bar {
+      position: absolute; top: 12px; left: 52px; right: 12px; z-index: 450;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px; pointer-events: none;
+    }
+    .massif-bar button, .massif-bar select {
+      pointer-events: auto; background: rgba(17, 24, 39, 0.92); border: 1px solid var(--border);
+      color: var(--fg); padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 500;
+    }
+    .massif-bar select { cursor: pointer; max-width: 215px; outline: none; }
+    .massif-bar button:hover, .massif-bar select:hover { border-color: var(--primary); }
+    .map-hint {
+      position: absolute; bottom: 56px; left: 12px; z-index: 450; display: none;
+      max-width: min(460px, calc(100% - 24px));
+      background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(6px);
+      border: 1px solid rgba(34, 197, 94, 0.45); border-radius: 10px; padding: 6px 10px;
+      font-size: 11px; line-height: 1.4; color: #cbd5e1;
+    }
+    .map-hint strong { color: #86efac; }
+    .map-hint a { color: #60a5fa; cursor: pointer; text-decoration: underline; }
+    input[type="range"] { accent-color: var(--primary); }
+    .has-tip { cursor: help; }
+    .tip-q {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 13px; height: 13px; border-radius: 999px; margin-left: 3px;
+      font-size: 9px; font-weight: 700; line-height: 1; vertical-align: middle;
+      color: var(--muted); border: 1px solid var(--border); background: rgba(15, 23, 42, 0.7);
+    }
+    .has-tip:hover .tip-q { color: var(--fg); border-color: var(--primary); }
+    .asp-sub { font-size: 9.5px; font-weight: 600; margin-top: 2px; line-height: 1.1; }
+    #floating-tip {
+      position: fixed; z-index: 9999; pointer-events: none;
+      max-width: 270px; padding: 8px 10px; border-radius: 9px;
+      background: rgba(2, 6, 23, 0.96); color: var(--fg);
+      border: 1px solid #475569; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+      font-size: 11.5px; line-height: 1.45; opacity: 0; transform: translateY(3px);
+      transition: opacity 0.12s ease, transform 0.12s ease;
+    }
+    #floating-tip.visible { opacity: 1; transform: translateY(0); }
+    @media (max-width: 820px) {
+      .app-shell { flex-direction: column; }
+      #map-wrap { height: 55vh; }
+      aside { width: 100%; height: 45vh; border-left: none; border-top: 1px solid var(--border); }
+      .massif-bar { left: 46px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left / Top: Full Interactive Leaflet OpenStreetMap / OpenTopoMap -->
+    <div id="map-wrap">
+      <div id="map"></div>
+
+      <!-- Quick Region Pills + 36-Massif Selector -->
+      <div class="massif-bar">
+        <button onclick="flyToMassif('alpes_nord')">Alpes du Nord</button>
+        <button onclick="flyToMassif('alpes_sud')">Alpes du Sud</button>
+        <button onclick="flyToMassif('pyrenees')">Pyrénées</button>
+        <button onclick="flyToMassif('corse')">Corse</button>
+        <button onclick="flyToMassif('france')">Vue France</button>
+        <select id="massif-select" aria-label="Choisir un massif français" onchange="onSelectMassif(this.value)">
+          <option value="">Aller au massif (36)…</option>
+        </select>
+      </div>
+
+      <!-- Floating Hint & Legend -->
+      <div class="map-hint" id="map-hint" role="status"></div>
+      <div class="legend-bar" id="map-legend"></div>
+    </div>
+
+    <!-- Right / Bottom: Skier Controls & Decision Card -->
+    <aside>
+      <div class="row">
+        <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+          <img src="/icon-192.png" alt="Logo NivoDiff" width="30" height="30" style="width:30px;height:30px;border-radius:7px;flex-shrink:0;border:1px solid var(--border);" />
+          <div style="min-width:0;">
+            <div style="font-size:16px;font-weight:700;letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">NivoDiff · Massifs Français</div>
+            <div class="muted" id="header-date" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Synchro BRA auto (~16h)…</div>
+          </div>
+        </div>
+        <button id="btn-refresh-bra" class="pill" title="Vérifier maintenant le dernier BRA Météo-France" onclick="manualRefreshBra()">↻</button>
+      </div>
+
+      <!-- Trace & GPX Action Bar -->
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+        <button id="btn-trace" class="pill" data-tip="Clique ensuite sur la carte pour poser les points de ton itinéraire et identifier automatiquement le passage clé (crux)." onclick="toggleTrace()">+ Tracer</button>
+        <button id="btn-gpx" class="pill" data-tip="Importe un fichier .gpx (Skitour, Camptocamp, Garmin, Strava…) pour évaluer son point critique et son profil." onclick="document.getElementById('inp-gpx').click()">Importer GPX</button>
+        <button id="btn-export-gpx" class="pill" style="display:none;color:#93c5fd;border-color:#1d4ed8;" data-tip="Sauvegarde la trace actuelle au format .gpx 1.1 avec altitudes (compatible Garmin, Suunto, Skitour, Iphigénie…)." onclick="exportGpx()">Exporter GPX</button>
+        <input id="inp-gpx" type="file" accept=".gpx,application/gpx+xml,text/xml" style="display:none;" />
+        <button id="btn-clear-trace" class="pill" style="display:none;color:#fca5a5;border-color:#7f1d1d;" onclick="clearTrace()">Effacer la trace</button>
+        <span id="trace-count" class="muted mono" style="display:none;font-size:11px;margin-left:auto;"></span>
+      </div>
+
+      <!-- Layer, Scenario & Basemap Controls -->
+      <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+        <div>
+          <div class="muted has-tip" style="margin-bottom:4px;" data-tip="Choisis la façon dont la carte colorie les pentes ≥ 30° : soit le risque résiduel final avec ton groupe (Risque NivoDiff), soit le danger intrinsèque du manteau neigeux (Combiné).">Couche affichée<span class="tip-q">?</span></div>
+          <div class="seg seg-2">
+            <button id="layer-nivodiff" class="active" data-tip="Risque résiduel Munter × NivoDiff pixel par pixel : intègre la pente en continu (30°→4, 35°→2, 40°→1), l'altitude, la rose BRA, la physique locale et la réduction de ton groupe. Transparent si acceptable (≤ 1.0), puis Orange / Rouge / Violet." onclick="setLayer('nivodiff')">Risque NivoDiff</button>
+            <button id="layer-combined" data-tip="Colorie toutes les pentes ≥ 30° selon le risque localisé intrinsèque (1.0 à 5.0), indépendamment de la taille ou de l'espacement du groupe." onclick="setLayer('combined')">Combiné</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="muted has-tip" style="margin-bottom:4px;" data-tip="Bascule entre le vrai BRA Météo-France du jour (mis à jour auto après 16h, avec prise en compte des paliers d'altitude) et une simulation de chute ventée +42 cm (Risque 3).">Conditions météo / BRA<span class="tip-q">?</span></div>
+          <div class="seg seg-2">
+            <button id="scen-live" class="active" data-tip="Bulletin d'Estimation du Risque d'Avalanche (BRA) officiel Météo-France du jour + vent/neige AROME 72h, synchronisés automatiquement chaque jour vers 16h." onclick="setScenario('live')">BRA du jour (auto)</button>
+            <button id="scen-d3" data-tip="Scénario fictif de test : +42 cm de neige fraîche ventée (BRA 3 uniforme au-dessus de la limite d'enneigement) pour visualiser l'extension des zones sensibles." onclick="setScenario('d3')">Simu Risque 3</button>
+          </div>
+        </div>
+
+        <div class="row" style="font-size:12px;">
+          <div class="seg seg-2" style="flex:1;">
+            <button id="base-otm" class="active" data-tip="Fond topographique OpenTopoMap avec courbes de niveau, sommets et refuges." onclick="setBasemap('otm')">OSM Topo</button>
+            <button id="base-osm" data-tip="Fond OpenStreetMap standard plus épuré." onclick="setBasemap('osm')">OSM Standard</button>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;" class="muted has-tip" data-tip="Transparence de la couche de risque par-dessus la carte topo.">
+            Opacité
+            <input id="inp-opacity" type="range" min="15" max="90" value="68" style="width:68px;" />
+          </label>
+        </div>
+      </div>
+
+      <!-- Selected Point / Route Verdict Card -->
+      <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="row" style="align-items:flex-start;">
+          <div style="min-width:0;">
+            <div id="sel-tag" class="muted mono">Point inspecté</div>
+            <div id="sel-title" style="font-size:15px;font-weight:700;margin-top:2px;">Belledonne · cliquez la carte</div>
+            <div style="display:flex;align-items:center;gap:6px;margin-top:3px;">
+              <span id="sel-coords" class="muted mono" style="font-size:10.5px;">45.14500, 5.95500</span>
+              <button id="btn-copy-pt" class="pill" style="padding:2px 7px;font-size:10.5px;" data-tip="Copie le lien direct vers ce point (avec tes réglages actuels) pour le partager ou le revoir ensemble." onclick="copyPointLink()">Copier lien</button>
+            </div>
+          </div>
+          <span id="verdict-badge" class="badge has-tip" style="color:var(--green);" data-tip="Verdict opérationnel sur ce point selon la pente (<30° hors plaque) et le Risque résiduel (NivoDiff Munter) : ≤1.0 Vert, 1.0–1.5 Orange, >1.5 Rouge.">—</span>
+        </div>
+
+        <div class="kpi-grid-2">
+          <div class="kpi-box has-tip" data-tip="Équivalent du niveau BRA (1 à 5) adapté localement (neige, vent, orientation), hors raideur de la pente. L'échelle reste bornée entre 1 et 5 (les signes − / = / + donnent la tendance).">
+            <div class="muted">Risque localisé<span class="tip-q">?</span></div>
+            <div style="display:flex;align-items:baseline;gap:6px;">
+              <span id="val-dlocal" class="big-val mono">—</span>
+              <span id="val-sub" class="mono muted" style="font-size:12px;">—</span>
+            </div>
+            <div id="val-mult" class="muted" style="margin-top:2px;">—</div>
+          </div>
+          <div class="kpi-box has-tip" data-tip="Risque résiduel Munter (pente continue) ajusté selon l'écart local NivoDiff par rapport à la moyenne du BRA (par ex. −42 % ou +51 %). ≤ 1.0 : acceptable (Vert) ; 1.0–1.5 : vigilance (Orange) ; 1.5–2.5 : déconseillé (Rouge) ; > 2.5 : critique (Violet).">
+            <div class="muted">Risque résiduel (NivoDiff Munter)<span class="tip-q">?</span></div>
+            <div id="val-rr-nivo" class="big-val mono">—</div>
+            <div class="muted" style="margin-top:2px;">Munter seul : <strong id="val-rr-munter" class="mono" style="color:var(--fg);">—</strong></div>
+          </div>
+        </div>
+
+        <div id="plain-advice" style="font-size:12px;line-height:1.45;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:9px;">
+          Zoomez librement sur les 36 massifs français (Alpes, Pyrénées, Corse — jusqu'au niveau 16) puis cliquez sur une pente pour voir son diagnostic NivoDiff + Munter.
+        </div>
+        <div id="bra-summary" class="muted" style="display:none;font-size:11px;line-height:1.4;padding:0 2px;"></div>
+        <div id="terrain-badges" style="display:none;flex-wrap:wrap;gap:6px;"></div>
+
+        <div class="kpi-grid-4">
+          <div id="box-elev" class="kpi-box has-tip" data-tip="Altitude du point (MNT Copernicus 30 m). Utilisée automatiquement pour appliquer le bon niveau de risque BRA lorsqu'un bulletin distingue deux tranches d'altitude (ex. risque 2 < 2000 m et risque 3 > 2000 m).">
+            <div class="muted">Alt.<span class="tip-q">?</span></div>
+            <div id="m-elev" class="mono" style="font-weight:600;margin-top:2px;">—</div>
+          </div>
+          <div id="box-slope" class="kpi-box has-tip" data-tip="Inclinaison locale (pente moyenne sur ~60 m issue du MNT Copernicus 30 m). Facteur de réduction Munter continu (progressif) : 30°→4, 35°→2, 40°→1.">
+            <div class="muted">Pente<span class="tip-q">?</span></div>
+            <div id="m-slope" class="mono" style="font-weight:600;margin-top:2px;">—</div>
+          </div>
+          <div id="box-aspect" class="kpi-box has-tip" data-tip="Orientation de la pente. « Exposée BRA » signifie que cette orientation figure dans la rose des pentes critiques du BRA Météo-France (pas de réduction Munter : FR = 1). « Hors rose » signifie qu'elle n'est pas dans les secteurs critiques du BRA (FR = 2).">
+            <div class="muted">Orient.<span class="tip-q">?</span></div>
+            <div id="m-aspect" class="mono" style="font-weight:600;margin-top:2px;">—</div>
+            <div id="m-aspect-sub" class="asp-sub">—</div>
+          </div>
+          <div id="box-sx" class="kpi-box has-tip" data-tip="Indice d'abri au vent (Winstral Sx, en degrés) : positif (+) = pente ou combe abritée sous le vent où la neige transportée s'accumule en plaque à vent ; négatif (−) = crête ou croupe exposée au vent et plutôt décapée.">
+            <div class="muted">Abri Sx<span class="tip-q">?</span></div>
+            <div id="m-sx" class="mono" style="font-weight:600;margin-top:2px;">—</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Werner Munter Group Factors -->
+      <div class="card" style="display:flex;flex-direction:column;gap:9px;">
+        <div class="row">
+          <div class="has-tip" style="font-size:13px;font-weight:600;" data-tip="Méthode de Réduction Élémentaire (Werner Munter, pente continue + ancrage forêt 10 m) : divise le Potentiel de Danger (PD) par le produit des Facteurs de Réduction (pente × orientation BRA × groupe × trace × forêt).">Facteurs de réduction (Munter)<span class="tip-q">?</span></div>
+          <span id="fr-sum" class="mono muted has-tip" data-tip="Potentiel de Danger (PD) divisé par le Facteur de Réduction total (FR) = Risque Résiduel Munter seul.">—</span>
+        </div>
+        <div class="seg seg-3">
+          <button id="grp-small_spaced" class="active" data-tip="Petit groupe (≤ 4 skieurs) qui respecte strictement les distances de délestage à la montée et descend un par un : facteur de réduction ×2." onclick="setGroup('small_spaced')">≤ 4 espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×2</span></button>
+          <button id="grp-large_spaced" data-tip="Groupe plus nombreux (> 4 skieurs) mais avec distances de sécurité strictes : facteur de réduction neutre ×1." onclick="setGroup('large_spaced')">Espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×1</span></button>
+          <button id="grp-unspaced" data-tip="Skieurs non espacés (surcharge simultanée sur la plaque) : double le risque résiduel (FR ×0.5)." onclick="setGroup('unspaced')">Groupés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×0.5</span></button>
+        </div>
+        <label class="row has-tip" style="font-size:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer;" data-tip="Pente déjà très fréquentée et tracée depuis la dernière chute de neige/épisode de vent : accorde un facteur de réduction supplémentaire ×1.5 uniquement en risque 2 ou 3.">
+          <span>Itinéraire déjà très tracé <span class="muted">(×1.5 en R2–3)</span></span>
+          <input id="chk-tracked" type="checkbox" style="width:15px;height:15px;accent-color:var(--primary);" />
+        </label>
+        <label class="row has-tip" style="font-size:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer;" data-tip="Affiche en hachures bleu glacier les zones peu raides (< 30°) mais dominées par une pente de départ ≥ 35° pouvant déclencher une coulée jusqu'ici (angle α ≥ 26–28° selon le BRA).">
+          <span>Zones de coulée amont <span class="muted">(hachures bleues)</span></span>
+          <input id="chk-runout" type="checkbox" checked style="width:15px;height:15px;accent-color:#38bdf8;" />
+        </label>
+      </div>
+    </aside>
+  </div>
+  <div id="floating-tip" role="tooltip"></div>
+
+  <script>
+    const qs = new URLSearchParams(window.location.search);
+    const qLat = parseFloat(qs.get("lat"));
+    const qLon = parseFloat(qs.get("lon"));
+    const qZoom = parseInt(qs.get("z"), 10);
+    const hasSharedPt = Number.isFinite(qLat) && Number.isFinite(qLon);
+
+    const state = {
+      layer: qs.get("layer") === "combined" ? "combined" : "nivodiff",
+      scen: qs.get("scen") === "d3" ? "d3" : "live",
+      group: ["small_spaced", "large_spaced", "unspaced"].includes(qs.get("group")) ? qs.get("group") : "small_spaced",
+      tracked: qs.get("tracked") === "1",
+      showRunout: true,
+      basemap: "otm",
+      opacity: 0.68,
+      traceMode: false,
+      tracePts: [],
+      rawTracePts: [],
+      traceElevs: [],
+      traceName: "",
+      braVersion: "init",
+      hasSharedPt,
+      lastPt: hasSharedPt ? { lat: qLat, lon: qLon } : { lat: 45.145, lon: 5.955 },
+    };
+
+    const MASSIF_VIEWS = {
+      france:     { center: [44.45, 4.30], zoom: 6 },
+      alpes_nord: { center: [45.48, 6.38], zoom: 9 },
+      alpes_sud:  { center: [44.52, 6.55], zoom: 9 },
+      pyrenees:   { center: [42.74, 0.70], zoom: 8 },
+      corse:      { center: [42.15, 9.08], zoom: 9 },
+      belledonne: { center: [45.22, 6.02], zoom: 11 },
+      oisans:     { center: [45.05, 6.35], zoom: 12 },
+      aravis:     { center: [45.92, 6.50], zoom: 12 },
+      vanoise:    { center: [45.42, 6.72], zoom: 11 },
+      mont_blanc: { center: [45.90, 6.86], zoom: 12 },
+    };
+    let MASSIF_CATALOG = {};
+
+    const initCenter = hasSharedPt ? [qLat, qLon] : [45.22, 6.02];
+    const initZoom = Number.isFinite(qZoom) ? Math.max(6, Math.min(16, qZoom)) : (hasSharedPt ? 14 : 9);
+    const map = L.map("map", { zoomControl: true, minZoom: 6, maxZoom: 16 }).setView(initCenter, initZoom);
+    document.getElementById("chk-tracked").checked = state.tracked;
+
+    const otmLayer = L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
+      maxZoom: 17,
+      attribution: "Map data: &copy; OpenStreetMap contributors, SRTM | Style: &copy; OpenTopoMap (CC-BY-SA)",
+    });
+    const osmLayer = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: "&copy; OpenStreetMap contributors",
+    });
+    otmLayer.addTo(map);
+
+    let riskTileLayer = null;
+    let marker = null;
+    let traceLine = null;
+
+    function buildRiskTileUrl() {
+      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr5`;
+    }
+
+    function refreshRiskLayer() {
+      if (riskTileLayer) map.removeLayer(riskTileLayer);
+      riskTileLayer = L.tileLayer(buildRiskTileUrl(), {
+        opacity: state.opacity,
+        maxNativeZoom: 15,
+        maxZoom: 16,
+        minZoom: 6,
+        tileSize: 256,
+      }).addTo(map);
+      updateLegend();
+    }
+
+    function updateMapHint() {
+      const hint = document.getElementById("map-hint");
+      if (!hint) return;
+      if (state.layer !== "nivodiff" || state.scen !== "live" || state.group !== "small_spaced") {
+        hint.style.display = "none";
+        return;
+      }
+      const all = Object.values(MASSIF_CATALOG);
+      if (!all.length) { hint.style.display = "none"; return; }
+      const b = map.getBounds().pad(0.15);
+      const visible = all.filter((m) => Number.isFinite(m.lat) && Number.isFinite(m.lon) && b.contains([m.lat, m.lon]));
+      if (visible.length > 0 && visible.every((m) => (m.rmax || m.r1 || 1) <= 1)) {
+        const names = visible.length <= 2 ? visible.map((m) => m.name).join(" / ") : "Cette zone";
+        hint.innerHTML = `<strong>${names} · BRA 1/5</strong> : en petit groupe espacé (FR ×2), toutes les pentes restent ≤ 1.0 (transparentes). <a onclick="setLayer('combined')">Voir Combiné</a> · <a onclick="setGroup('unspaced')">Tester Groupés</a>`;
+        hint.style.display = "block";
+      } else {
+        hint.style.display = "none";
+      }
+    }
+
+    function updateLegend() {
+      const el = document.getElementById("map-legend");
+      const runoutChip = state.showRunout
+        ? `<span><i class="dot" style="background:repeating-linear-gradient(45deg,#38bdf8 0 2px,transparent 2px 5px);border:1px solid #38bdf8;"></i>Coulée amont</span>`
+        : "";
+      if (state.layer === "nivodiff") {
+        el.innerHTML = `
+          <span class="muted">Risque NivoDiff :</span>
+          <span><i class="dot" style="border:1px solid var(--muted);"></i>≤1.0 Libre (transp.)</span>
+          <span><i class="dot" style="background:var(--amber);"></i>1.0–1.5 Vigilance</span>
+          <span><i class="dot" style="background:var(--red);"></i>1.5–2.5 Déconseillé</span>
+          <span><i class="dot" style="background:var(--purple);"></i>&gt;2.5 Critique</span>
+          ${runoutChip}
+        `;
+      } else {
+        el.innerHTML = `
+          <span class="muted">Combiné (≥30°) :</span>
+          <span><i class="dot" style="background:#22c55e;"></i>&lt;1.8</span>
+          <span><i class="dot" style="background:#eab308;"></i>1.8–2.5</span>
+          <span><i class="dot" style="background:#f97316;"></i>2.5–3.2</span>
+          <span><i class="dot" style="background:#dc2626;"></i>&gt;3.2</span>
+          ${runoutChip}
+        `;
+      }
+      updateMapHint();
+    }
+
+    function resetOutOfBoundsUI(tagTxt, titleTxt, adviceTxt) {
+      document.getElementById("sel-tag").textContent = tagTxt;
+      document.getElementById("sel-title").textContent = titleTxt;
+      document.getElementById("plain-advice").textContent = adviceTxt;
+      const vb = document.getElementById("verdict-badge");
+      vb.textContent = "Hors zone";
+      vb.style.color = "var(--muted)";
+      const dEl = document.getElementById("val-dlocal");
+      dEl.textContent = "—";
+      dEl.style.color = "var(--muted)";
+      document.getElementById("val-sub").textContent = "—";
+      document.getElementById("val-mult").textContent = "—";
+      const rrEl = document.getElementById("val-rr-nivo");
+      rrEl.textContent = "—";
+      rrEl.style.color = "var(--muted)";
+      document.getElementById("val-rr-munter").textContent = "—";
+      ["m-elev", "m-slope", "m-aspect", "m-aspect-sub", "m-sx", "fr-sum"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.textContent = "—";
+          if (id === "m-aspect-sub") el.style.color = "var(--muted)";
+        }
+      });
+      const braSumEl = document.getElementById("bra-summary");
+      braSumEl.style.display = "none";
+      braSumEl.textContent = "";
+      const tbEl = document.getElementById("terrain-badges");
+      tbEl.style.display = "none";
+      tbEl.innerHTML = "";
+    }
+
+    function renderInspection(info, isRoute = false, wpCount = 0) {
+      if (!info || info.outOfBounds) {
+        resetOutOfBoundsUI(
+          "Point hors zone",
+          "Hors massif BRA français",
+          "Ce point est en dehors des 36 massifs couverts par les BRA Météo-France (Alpes du Nord, Alpes du Sud, Pyrénées & Andorre, Corse)."
+        );
+        return;
+      }
+      const hasAltSplit = info.bera_r1 != null && info.bera_r2 != null && info.bera_r1 !== info.bera_r2 && info.bera_alt;
+      const altSplitTxt = hasAltSplit ? ` · ${info.bera_r1} < ${info.bera_alt}m / ${info.bera_r2} > ${info.bera_alt}m` : "";
+      document.getElementById("sel-tag").textContent = isRoute
+        ? `Point critique de votre trace (${wpCount} jalons)`
+        : `${info.massif} · BRA ${info.danger}/5${altSplitTxt} (${state.scen === "d3" ? "Simu R3" : info.bera_date})`;
+      document.getElementById("sel-title").textContent = `${info.massif} · ${info.z} m · ${info.slope}° ${info.aspect8}`;
+
+      let vTxt, vCol;
+      if (info.isSnowFree) { vTxt = `Hors neige (<${info.snowline_m}m)`; vCol = "var(--muted)"; }
+      else if (info.isRunoutExposed) { vTxt = `Coulée amont (α ${info.runoutAlpha}°)`; vCol = "#38bdf8"; }
+      else if (info.slope < 30) { vTxt = "Hors plaque (<30°)"; vCol = "var(--green)"; }
+      else if (info.rrNivo <= 1.0) { vTxt = "Acceptable (Vert)"; vCol = "var(--green)"; }
+      else if (info.rrNivo <= 1.5) { vTxt = "Vigilance (Orange)"; vCol = "var(--amber)"; }
+      else { vTxt = "Déconseillé (Rouge)"; vCol = "var(--red)"; }
+
+      const vb = document.getElementById("verdict-badge");
+      vb.textContent = vTxt;
+      vb.style.color = vCol;
+
+      const dEl = document.getElementById("val-dlocal");
+      dEl.textContent = info.isSnowFree ? "—" : info.dLocal.toFixed(1);
+      dEl.style.color = info.isSnowFree ? "var(--muted)" : (info.dLocal >= 3.2 ? "var(--red)" : info.dLocal >= 2.3 ? "var(--amber)" : "var(--green)");
+      document.getElementById("val-sub").textContent = info.isSnowFree ? "hors neige" : `SLF ${info.subLevel}`;
+      const pctDelta = Math.round((info.mLocal - 1) * 100);
+      const pctStr = pctDelta > 0 ? `+${pctDelta} %` : pctDelta < 0 ? `−${Math.abs(pctDelta)} %` : `0 %`;
+      let multTxt = Math.abs(pctDelta) <= 4
+        ? `dans la moyenne BRA ${info.danger}`
+        : `${pctStr} vs moy. BRA ${info.danger}`;
+      if (info.isSnowFree) {
+        multTxt = `Limite neige ~${info.snowline_m} m`;
+      }
+      document.getElementById("val-mult").textContent = multTxt;
+
+      const rrEl = document.getElementById("val-rr-nivo");
+      rrEl.textContent = info.isSnowFree ? "—" : info.rrNivo.toFixed(2);
+      rrEl.style.color = vCol;
+      document.getElementById("val-rr-munter").textContent = info.isSnowFree ? "—" : info.rrMunter.toFixed(2);
+
+      let advice = "";
+      if (info.isSnowFree) {
+        advice = `Sous la limite d'enneigement du BRA (~${info.snowline_m} m en orientation ${info.aspect8} · Nord ${info.snowline_n} m / Sud ${info.snowline_s} m) : pente non enneigée, masquée automatiquement sur la carte. Attention toutefois aux coulées pouvant descendre depuis des pentes enneigées au-dessus.`;
+      } else if (info.isRunoutExposed) {
+        advice = `⚠️ Zone de coulée amont : la pente locale est modérée (${info.slope}°), mais une pente de départ ≥ 35° te domine (angle α = ${info.runoutAlpha}°). Ne fais pas de pause dans le cône d'écoulement et traverse un par un.`;
+      } else if (info.slope < 30) {
+        advice = `Pente modérée (${info.slope}°) sans zone de départ raide proche détectée au-dessus : secteur favorable pour progresser ou regrouper le groupe.`;
+      } else if (info.rrNivo > 1.5 && info.rrMunter <= 1.0) {
+        advice = `⚠️ Piège local détecté par NivoDiff : le Munter classique paraît vert (${info.rrMunter.toFixed(2)}), mais cette pente ${info.aspect8} (${info.slope}°, abri Sx ${info.sx >= 0 ? "+" : ""}${info.sx}°) monte localement au risque ${info.dLocal.toFixed(1)} (${pctStr} vs BRA ${info.danger}).`;
+      } else if (info.rrNivo <= 1.0) {
+        advice = `Secteur favorable : pente ${info.slope}° en ${info.aspect8}, risque local ${info.dLocal.toFixed(1)} (${info.subLevel}) et risque résiduel NivoDiff de ${info.rrNivo.toFixed(2)} (≤ 1.0). Garde les distances de sécurité.`;
+      } else if (info.rrNivo <= 1.5) {
+        advice = `Zone grise (RR = ${info.rrNivo.toFixed(2)}) sur cette pente ${info.aspect8} à ${info.slope}° : passe un par un et évite les combes sous le vent (Sx > 0°).`;
+      } else {
+        advice = `Risque résiduel trop élevé (RR = ${info.rrNivo.toFixed(2)}, risque local ${info.dLocal.toFixed(1)}) sur cette pente ${info.aspect8} à ${info.slope}°. Adapte vers < 30° ou une autre orientation.`;
+      }
+      document.getElementById("plain-advice").textContent = advice;
+      const braSumEl = document.getElementById("bra-summary");
+      if (state.scen === "live" && info.bera_accidentel) {
+        braSumEl.style.display = "block";
+        braSumEl.textContent = `BRA ${info.massif} (${info.bera_date}) : ${info.bera_accidentel}`;
+      } else {
+        braSumEl.style.display = "none";
+        braSumEl.textContent = "";
+      }
+
+      const tbEl = document.getElementById("terrain-badges");
+      const chips = [];
+      if (info.forestPct >= 25) {
+        chips.push(`<span class="badge has-tip" style="color:#4ade80;font-size:10.5px;" data-tip="Couverture forestière ESA WorldCover 10 m (${info.forestPct} %) : l'ancrage des arbres freine la propagation des plaques sèches (facteur de réduction forêt ×${info.frForest}).">Forêt ${info.forestPct}% (FR ×${info.frForest})</span>`);
+      }
+      if (!info.isSnowFree && info.runoutAlpha >= 22) {
+        chips.push(`<span class="badge has-tip" style="color:#38bdf8;font-size:10.5px;" data-tip="Angle α maximal vers une pente de départ ≥ 35° située au-dessus (MNT Copernicus 30 m, rayon 800 m).">Amont α ${info.runoutAlpha}°</span>`);
+      }
+      if (chips.length > 0) {
+        tbEl.style.display = "flex";
+        tbEl.innerHTML = chips.join("");
+      } else {
+        tbEl.style.display = "none";
+        tbEl.innerHTML = "";
+      }
+
+      document.getElementById("m-elev").textContent = `${info.z} m`;
+      const snowTxt = info.snowline_m > 0
+        ? ` Limite d'enneigement BRA : ~${info.snowline_m} m ici (Nord ${info.snowline_n} m / Sud ${info.snowline_s} m) — les pentes en dessous sont masquées.`
+        : "";
+      document.getElementById("box-elev").dataset.tip = (hasAltSplit
+        ? `Altitude ${info.z} m (MNT Copernicus 30 m). Ce BRA distingue 2 altitudes : risque ${info.bera_r1} sous ${info.bera_alt} m et risque ${info.bera_r2} au-dessus de ${info.bera_alt} m → niveau BRA ${info.danger}/5.`
+        : `Altitude ${info.z} m (MNT Copernicus 30 m). BRA uniforme (${info.danger}/5) sur ce massif.`) + snowTxt;
+
+      document.getElementById("m-slope").textContent = `${info.slope}°`;
+      document.getElementById("m-aspect").textContent = info.aspect8;
+      const aspSub = document.getElementById("m-aspect-sub");
+      const cw = typeof info.critWeight === "number" ? info.critWeight : (info.inCrit ? 1 : 0);
+      if (cw >= 0.95) {
+        aspSub.textContent = "exposée BRA";
+        aspSub.style.color = "var(--amber)";
+      } else if (cw <= 0.05) {
+        aspSub.textContent = "hors rose";
+        aspSub.style.color = "var(--green)";
+      } else {
+        aspSub.textContent = "transition BRA";
+        aspSub.style.color = "#eab308";
+      }
+      const roseStr = Array.isArray(info.bera_aspects) && info.bera_aspects.length
+        ? ` Rose active du BRA : ${info.bera_aspects.join(", ")}.`
+        : "";
+      document.getElementById("box-aspect").dataset.tip = cw >= 0.95
+        ? `Orientation ${info.aspect8} (${info.aspect}°) : dans la rose des secteurs critiques du BRA → FR = ${info.frAspect}.${roseStr}`
+        : cw <= 0.05
+          ? `Orientation ${info.aspect8} (${info.aspect}°) : hors de la rose critique du BRA → FR = ${info.frAspect}.${roseStr}`
+          : `Orientation ${info.aspect8} (${info.aspect}°) : en bordure de la rose critique du BRA (poids ${Math.round(cw * 100)} %) → facteur de réduction lissé FR = ${info.frAspect} (entre 1 et 2 pour éviter un saut brutal).${roseStr}`;
+
+      document.getElementById("m-sx").textContent = `${info.sx >= 0 ? "+" : ""}${info.sx}°`;
+      document.getElementById("fr-sum").textContent = `PD ${info.pd} / FR ${info.frTotal} = ${info.rrMunter}`;
+    }
+
+    function buildShareUrl(lat, lon) {
+      const u = new URL(window.location.href);
+      u.search = "";
+      u.searchParams.set("lat", lat.toFixed(5));
+      u.searchParams.set("lon", lon.toFixed(5));
+      u.searchParams.set("z", String(map.getZoom()));
+      u.searchParams.set("layer", state.layer);
+      u.searchParams.set("scen", state.scen);
+      u.searchParams.set("group", state.group);
+      if (state.tracked) u.searchParams.set("tracked", "1");
+      return u.toString();
+    }
+
+    function syncUrlBar() {
+      if (!state.lastPt) return;
+      try {
+        window.history.replaceState(null, "", buildShareUrl(state.lastPt.lat, state.lastPt.lon));
+      } catch {}
+    }
+
+    window.copyPointLink = async () => {
+      if (!state.lastPt) return;
+      const link = buildShareUrl(state.lastPt.lat, state.lastPt.lon);
+      const btn = document.getElementById("btn-copy-pt");
+      try {
+        await navigator.clipboard.writeText(link);
+        btn.textContent = "Copié ✓";
+      } catch {
+        window.prompt("Copie ce lien :", link);
+        btn.textContent = "Lien prêt";
+      }
+      setTimeout(() => { btn.textContent = "Copier lien"; }, 1800);
+    };
+
+    async function inspectPoint(lat, lon, showPin = true) {
+      state.lastPt = { lat, lon };
+      document.getElementById("sel-coords").textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+      if (showPin) {
+        if (!marker) marker = L.circleMarker([lat, lon], { radius: 7, color: "#fff", weight: 2.5, fillColor: "#dc2626", fillOpacity: 0.95 }).addTo(map);
+        else marker.setLatLng([lat, lon]);
+        syncUrlBar();
+      }
+      const url = `/api/inspect?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      renderInspection(data, false);
+    }
+
+    async function evaluateTrace() {
+      if (state.tracePts.length < 2) return;
+      const res = await fetch("/api/route", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ points: state.tracePts, scen: state.scen, group: state.group, tracked: state.tracked }),
+      });
+      const data = await res.json();
+      if (data.outOfBounds) {
+        resetOutOfBoundsUI(
+          state.traceName ? `GPX : ${state.traceName}` : "Trace hors zone",
+          "Trace hors massifs BRA français",
+          "Ce fichier GPX est en dehors des 36 massifs français couverts (Alpes, Pyrénées & Andorre, Corse)."
+        );
+        return;
+      }
+      if (data.crux) {
+        if (Array.isArray(data.waypointElevs) && data.waypointElevs.length === state.tracePts.length) {
+          state.traceElevs = data.waypointElevs;
+        }
+        if (!marker) marker = L.circleMarker([data.crux.lat, data.crux.lon], { radius: 8, color: "#fff", weight: 2.5, fillColor: "#dc2626", fillOpacity: 1 }).addTo(map);
+        else marker.setLatLng([data.crux.lat, data.crux.lon]);
+        renderInspection(data.crux, true, data.waypointCount);
+        const namePrefix = state.traceName ? `${state.traceName} · ` : "";
+        document.getElementById("sel-tag").textContent =
+          `Crux ${namePrefix}${data.distKm} km · D+ ${data.dplusM} m · max ${data.maxSlope}°`;
+      }
+    }
+
+    function escapeXml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&apos;");
+    }
+
+    function resolveExportElevation(pt, idx, totalPts) {
+      if (pt.length >= 3 && Number.isFinite(pt[2])) return Math.round(pt[2]);
+      const elevs = state.traceElevs;
+      if (!Array.isArray(elevs) || elevs.length === 0) return null;
+      if (elevs.length === totalPts && Number.isFinite(elevs[idx])) {
+        return Math.round(elevs[idx]);
+      }
+      if (elevs.length >= 2 && totalPts >= 2) {
+        const pos = (idx / (totalPts - 1)) * (elevs.length - 1);
+        const i0 = Math.floor(pos);
+        const i1 = Math.min(elevs.length - 1, i0 + 1);
+        const e0 = elevs[i0], e1 = elevs[i1];
+        if (Number.isFinite(e0) && Number.isFinite(e1)) {
+          return Math.round(e0 + (e1 - e0) * (pos - i0));
+        }
+        if (Number.isFinite(e0)) return Math.round(e0);
+        if (Number.isFinite(e1)) return Math.round(e1);
+      }
+      return null;
+    }
+
+    window.exportGpx = () => {
+      const pts = state.rawTracePts.length >= 2 ? state.rawTracePts : state.tracePts;
+      if (pts.length < 2) return;
+      const nowIso = new Date().toISOString();
+      const ymd = nowIso.slice(0, 10);
+      const trackName = (state.traceName && state.traceName.trim()) || `Trace NivoDiff ${ymd}`;
+      const trkpts = pts.map((p, i) => {
+        const lat = Number(p[0]).toFixed(6);
+        const lon = Number(p[1]).toFixed(6);
+        const eleVal = resolveExportElevation(p, i, pts.length);
+        const ele = eleVal !== null ? `\n        <ele>${eleVal}</ele>` : "";
+        return `      <trkpt lat="${lat}" lon="${lon}">${ele}${ele ? "\n      " : ""}</trkpt>`;
+      }).join("\n");
+      const gpx = `<?xml version="1.0" encoding="UTF-8"?>\n` +
+        `<gpx version="1.1" creator="NivoDiff (https://nivodiff.cloud.run)" xmlns="http://www.topografix.com/GPX/1/1">\n` +
+        `  <metadata>\n    <name>${escapeXml(trackName)}</name>\n    <time>${nowIso}</time>\n  </metadata>\n` +
+        `  <trk>\n    <name>${escapeXml(trackName)}</name>\n    <trkseg>\n${trkpts}\n    </trkseg>\n  </trk>\n` +
+        `</gpx>\n`;
+      const slug = trackName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || `trace-nivodiff-${ymd}`;
+      const blob = new Blob([gpx], { type: "application/gpx+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${slug}.gpx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+
+    function downsamplePoints(pts, maxPts = 180) {
+      if (pts.length <= maxPts) return pts;
+      const out = [];
+      const step = (pts.length - 1) / (maxPts - 1);
+      for (let i = 0; i < maxPts; i++) {
+        out.push(pts[Math.round(i * step)]);
+      }
+      return out;
+    }
+
+    function parseGpxText(xmlText, fallbackName) {
+      const doc = new DOMParser().parseFromString(xmlText, "application/xml");
+      const nameEl = doc.querySelector("trk > name, rte > name, metadata > name");
+      const name = (nameEl && nameEl.textContent ? nameEl.textContent.trim() : "") || fallbackName.replace(/\.gpx$/i, "");
+      let nodes = Array.from(doc.querySelectorAll("trkpt"));
+      if (nodes.length < 2) nodes = Array.from(doc.querySelectorAll("rtept"));
+      if (nodes.length < 2) nodes = Array.from(doc.querySelectorAll("wpt"));
+      const pts = [];
+      for (const n of nodes) {
+        const lat = parseFloat(n.getAttribute("lat"));
+        const lon = parseFloat(n.getAttribute("lon"));
+        const eleEl = n.querySelector("ele");
+        const ele = eleEl ? parseFloat(eleEl.textContent) : NaN;
+        if (Number.isFinite(lat) && Number.isFinite(lon)) {
+          pts.push(Number.isFinite(ele) ? [lat, lon, ele] : [lat, lon]);
+        }
+      }
+      return { name, pts };
+    }
+
+    function syncButtons() {
+      ["nivodiff", "combined"].forEach((k) => document.getElementById(`layer-${k}`).classList.toggle("active", state.layer === k));
+      ["live", "d3"].forEach((k) => document.getElementById(`scen-${k}`).classList.toggle("active", state.scen === k));
+      ["otm", "osm"].forEach((k) => document.getElementById(`base-${k}`).classList.toggle("active", state.basemap === k));
+      ["small_spaced", "large_spaced", "unspaced"].forEach((k) => document.getElementById(`grp-${k}`).classList.toggle("active", state.group === k));
+      const bt = document.getElementById("btn-trace");
+      bt.classList.toggle("active", state.traceMode);
+      bt.textContent = state.traceMode ? "Tracé actif" : "+ Tracer";
+      const hasTrace = state.tracePts.length > 0;
+      const canExport = state.tracePts.length >= 2 || state.rawTracePts.length >= 2;
+      document.getElementById("btn-export-gpx").style.display = canExport ? "inline-block" : "none";
+      document.getElementById("btn-clear-trace").style.display = hasTrace ? "inline-block" : "none";
+      const tc = document.getElementById("trace-count");
+      tc.style.display = hasTrace ? "inline" : "none";
+      const dispCount = state.rawTracePts.length > state.tracePts.length ? state.rawTracePts.length : state.tracePts.length;
+      tc.textContent = state.traceName ? `GPX (${dispCount} pts)` : `${state.tracePts.length} jalon(s)`;
+    }
+
+    function reevaluateCurrent() {
+      if (state.tracePts.length >= 2) evaluateTrace();
+      else inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
+    }
+
+    window.setLayer = (l) => { state.layer = l; syncButtons(); refreshRiskLayer(); };
+    window.setScenario = (s) => { state.scen = s; syncButtons(); refreshRiskLayer(); reevaluateCurrent(); };
+    window.setGroup = (g) => { state.group = g; syncButtons(); refreshRiskLayer(); reevaluateCurrent(); };
+    window.setBasemap = (b) => {
+      state.basemap = b;
+      if (b === "otm") { map.removeLayer(osmLayer); otmLayer.addTo(map); }
+      else { map.removeLayer(otmLayer); osmLayer.addTo(map); }
+      if (riskTileLayer) riskTileLayer.bringToFront();
+      syncButtons();
+    };
+    window.flyToMassif = (k) => {
+      const v = MASSIF_VIEWS[k];
+      if (v) map.flyTo(v.center, v.zoom, { duration: 0.7 });
+    };
+    window.onSelectMassif = (key) => {
+      if (!key) return;
+      const m = MASSIF_CATALOG[key];
+      if (m && Number.isFinite(m.lat) && Number.isFinite(m.lon)) {
+        map.flyTo([m.lat, m.lon], 11, { duration: 0.7 });
+        inspectPoint(m.lat, m.lon, true);
+      }
+      document.getElementById("massif-select").value = "";
+    };
+    window.toggleTrace = () => { state.traceMode = !state.traceMode; syncButtons(); };
+    window.clearTrace = () => {
+      state.tracePts = [];
+      state.rawTracePts = [];
+      state.traceElevs = [];
+      state.traceName = "";
+      state.traceMode = false;
+      if (traceLine) { map.removeLayer(traceLine); traceLine = null; }
+      document.getElementById("inp-gpx").value = "";
+      syncButtons();
+      inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
+    };
+
+    document.getElementById("inp-gpx").addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const { name, pts } = parseGpxText(text, file.name);
+        if (pts.length < 2) {
+          alert("Ce fichier GPX ne contient pas assez de points de trace (minimum 2).");
+          return;
+        }
+        state.traceMode = false;
+        state.traceName = name;
+        state.rawTracePts = pts;
+        state.traceElevs = [];
+        state.tracePts = downsamplePoints(pts, 180).map((p) => [p[0], p[1]]);
+        const latLngs = pts.map((p) => [p[0], p[1]]);
+        if (!traceLine) traceLine = L.polyline(latLngs, { color: "#2563eb", weight: 3.5 }).addTo(map);
+        else traceLine.setLatLngs(latLngs);
+        map.fitBounds(traceLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
+        syncButtons();
+        evaluateTrace();
+      } catch {
+        alert("Impossible de lire ce fichier GPX.");
+      }
+    });
+
+    document.getElementById("inp-opacity").addEventListener("input", (e) => {
+      state.opacity = Number(e.target.value) / 100;
+      if (riskTileLayer) riskTileLayer.setOpacity(state.opacity);
+    });
+    document.getElementById("chk-tracked").addEventListener("change", (e) => {
+      state.tracked = e.target.checked;
+      refreshRiskLayer();
+      reevaluateCurrent();
+    });
+    document.getElementById("chk-runout").addEventListener("change", (e) => {
+      state.showRunout = e.target.checked;
+      refreshRiskLayer();
+    });
+
+    map.on("moveend", updateMapHint);
+
+    map.on("click", (ev) => {
+      const { lat, lng } = ev.latlng;
+      if (state.traceMode) {
+        state.rawTracePts = [];
+        state.tracePts.push([lat, lng]);
+        state.traceElevs = [];
+        if (!traceLine) traceLine = L.polyline(state.tracePts, { color: "#2563eb", weight: 3.5 }).addTo(map);
+        else traceLine.setLatLngs(state.tracePts);
+        syncButtons();
+        if (state.tracePts.length >= 2) evaluateTrace();
+        else inspectPoint(lat, lng, true);
+      } else {
+        inspectPoint(lat, lng, true);
+      }
+    });
+
+    function formatShortFrDate(ymd) {
+      if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return "";
+      const [, m, d] = ymd.split("-");
+      const months = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+      return `${Number(d)} ${months[Number(m) - 1] || m}`;
+    }
+
+    function populateMassifSelect(massifs) {
+      if (!Array.isArray(massifs)) return;
+      MASSIF_CATALOG = {};
+      const sel = document.getElementById("massif-select");
+      const order = ["Alpes du Nord", "Alpes du Sud", "Pyrénées", "Corse"];
+      const groups = {};
+      massifs.forEach((m) => {
+        MASSIF_CATALOG[m.key] = m;
+        const g = m.mountain || "Autres";
+        if (!groups[g]) groups[g] = [];
+        groups[g].push(m);
+      });
+      sel.innerHTML = `<option value="">Aller au massif (${massifs.length})…</option>`;
+      order.concat(Object.keys(groups).filter((g) => !order.includes(g))).forEach((gName) => {
+        const list = groups[gName];
+        if (!list || !list.length) return;
+        const og = document.createElement("optgroup");
+        og.label = `${gName} (${list.length})`;
+        list.forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m.key;
+          const rStr = m.r1 && m.r2 && m.r1 !== m.r2 ? `${m.r1}/${m.r2}` : `${m.rmax || m.r1 || "?"}`;
+          opt.textContent = `${m.name} · BRA ${rStr}`;
+          og.appendChild(opt);
+        });
+        sel.appendChild(og);
+      });
+    }
+
+    function applyBraSync(braSync, fallbackDate) {
+      if (!braSync) return false;
+      const latest = braSync.latestBulletinDate || fallbackDate || "";
+      const shortDate = formatShortFrDate(latest);
+      if (shortDate) {
+        document.getElementById("scen-live").textContent = `BRA ${shortDate} (auto)`;
+      }
+      document.getElementById("header-date").textContent =
+        `BRA ${shortDate || latest} · MàJ auto ~16h`;
+      const changed = braSync.version && braSync.version !== state.braVersion;
+      if (braSync.version) state.braVersion = braSync.version;
+      return changed;
+    }
+
+    window.manualRefreshBra = async () => {
+      const btn = document.getElementById("btn-refresh-bra");
+      btn.disabled = true;
+      btn.textContent = "…";
+      try {
+        const res = await fetch("/api/bra/refresh", { method: "POST" });
+        const data = await res.json();
+        const changed = applyBraSync(data.braSync);
+        if (data.massifs) { populateMassifSelect(data.massifs); updateMapHint(); }
+        if (changed) refreshRiskLayer();
+        reevaluateCurrent();
+      } catch {
+        // Silent fallback to current loaded BRA
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "↻";
+      }
+    };
+
+    // Load live BRA metadata
+    fetch("/api/meta").then((r) => r.json()).then((meta) => {
+      const changed = applyBraSync(meta.braSync, meta.target_date);
+      populateMassifSelect(meta.massifs);
+      updateMapHint();
+      if (changed) refreshRiskLayer();
+      inspectPoint(state.lastPt.lat, state.lastPt.lon, state.hasSharedPt);
+    });
+
+    // Viewport-clamped floating tooltip for all [data-tip] elements (desktop hover + mobile tap)
+    (function initTooltips() {
+      const tipEl = document.getElementById("floating-tip");
+      let activeTarget = null;
+
+      function positionTip(el) {
+        const text = el.getAttribute("data-tip");
+        if (!text) return hideTip();
+        tipEl.textContent = text;
+        tipEl.classList.add("visible");
+        const rect = el.getBoundingClientRect();
+        const tw = tipEl.offsetWidth || 260;
+        const th = tipEl.offsetHeight || 60;
+        const pad = 10;
+        let left = rect.left + rect.width / 2 - tw / 2;
+        left = Math.max(pad, Math.min(window.innerWidth - tw - pad, left));
+        let top = rect.top - th - 8;
+        if (top < pad) top = Math.min(window.innerHeight - th - pad, rect.bottom + 8);
+        tipEl.style.left = `${Math.round(left)}px`;
+        tipEl.style.top = `${Math.round(top)}px`;
+      }
+
+      function hideTip() {
+        activeTarget = null;
+        tipEl.classList.remove("visible");
+      }
+
+      document.addEventListener("pointerover", (e) => {
+        if (e.pointerType === "touch") return;
+        const target = e.target.closest("[data-tip]");
+        if (target && target !== activeTarget) {
+          activeTarget = target;
+          positionTip(target);
+        }
+      });
+
+      document.addEventListener("pointerout", (e) => {
+        if (!activeTarget) return;
+        const related = e.relatedTarget;
+        if (!related || !activeTarget.contains(related)) {
+          const next = related && related.closest ? related.closest("[data-tip]") : null;
+          if (next) { activeTarget = next; positionTip(next); }
+          else hideTip();
+        }
+      });
+
+      document.addEventListener("click", (e) => {
+        const target = e.target.closest(".has-tip[data-tip]");
+        if (target) {
+          if (activeTarget === target && tipEl.classList.contains("visible")) hideTip();
+          else { activeTarget = target; positionTip(target); }
+        } else {
+          hideTip();
+        }
+      });
+
+      window.addEventListener("scroll", hideTip, true);
+      window.addEventListener("resize", hideTip);
+    })();
+
+    syncButtons();
+    refreshRiskLayer();
+  </script>
+</body>
+</html>

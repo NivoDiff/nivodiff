@@ -1,0 +1,696 @@
+"use strict";
+
+/**
+ * Automatic daily Météo-France BRA (BERA) + Open-Meteo AROME updater.
+ *
+ * - Runs zero-cost inside the Cloud Run Node.js server (no Cloud Scheduler or extra GCP services needed).
+ * - Targets Météo-France's daily ~16:00 Europe/Paris publication cycle:
+ *     * Before 16:00 Paris on day D -> expects bulletin from D-1 (valid today until 18:00).
+ *     * At/after 16:00 Paris on day D -> expects bulletin from D (valid tomorrow until 18:00).
+ * - Fetches official Météo-France XML from:
+ *     1) Optional instant-16h DPBRA API if process.env.METEOFRANCE_API_KEY is set.
+ *     2) Free, zero-key official Météo-France open archive on files.data.gouv.fr.
+ * - Also pulls lightweight 72h AROME wind/snow summary from Open-Meteo (1 batched HTTP call).
+ */
+
+const BRA_ARCHIVE_BASE = "https://files.data.gouv.fr/meteofrance/data/BULLETIN/BRA";
+const DPBRA_API_BASE = "https://public-api.meteofrance.fr/public/DPBRA/v1/massif/BRA";
+const OPEN_METEO_MF_URL = "https://api.open-meteo.com/v1/meteofrance";
+const USER_AGENT = "nivodiff-france-webapp/1.0";
+
+const ASPECTS_8 = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+
+// Official Météo-France massif IDs, filename tokens (incl. historical/accent variants), and representative 2500m coordinates
+const MASSIF_SPECS = {
+  // --- ALPES DU NORD ---
+  chablais:             { id: 1,  tokens: ["chablais"], lat: 46.132, lon: 6.720 },
+  aravis:               { id: 2,  tokens: ["aravis"], lat: 45.907, lon: 6.502 },
+  mont_blanc:           { id: 3,  tokens: ["mont_blanc", "mont-blanc", "mont blanc"], lat: 45.870, lon: 6.822 },
+  bauges:               { id: 4,  tokens: ["bauges"], lat: 45.688, lon: 6.202 },
+  beaufortain:          { id: 5,  tokens: ["beaufortain"], lat: 45.612, lon: 6.532 },
+  haute_tarentaise:     { id: 6,  tokens: ["haute_tarentaise", "haute-tarentaise", "haute tarentaise"], lat: 45.569, lon: 6.945 },
+  chartreuse:           { id: 7,  tokens: ["chartreuse"], lat: 45.395, lon: 5.819 },
+  belledonne:           { id: 8,  tokens: ["belledonne"], lat: 45.226, lon: 6.029 },
+  maurienne:            { id: 9,  tokens: ["maurienne"], lat: 45.189, lon: 6.367 },
+  vanoise:              { id: 10, tokens: ["vanoise"], lat: 45.395, lon: 6.666 },
+  haute_maurienne:      { id: 11, tokens: ["haute_maurienne", "haute-maurienne", "haute maurienne"], lat: 45.260, lon: 6.922 },
+  grandes_rousses:      { id: 12, tokens: ["grandes_rousses", "grandes-rousses", "grandes rousses"], lat: 45.112, lon: 6.181 },
+  vercors:              { id: 14, tokens: ["vercors"], lat: 44.958, lon: 5.551 },
+  oisans:               { id: 15, tokens: ["oisans"], lat: 44.969, lon: 6.032 },
+  // --- ALPES DU SUD ---
+  thabor:               { id: 13, tokens: ["thabor"], lat: 44.999, lon: 6.576 },
+  pelvoux:              { id: 16, tokens: ["pelvoux"], lat: 44.877, lon: 6.485 },
+  queyras:              { id: 17, tokens: ["queyras"], lat: 44.747, lon: 6.808 },
+  devoluy:              { id: 18, tokens: ["devoluy", "dévoluy"], lat: 44.727, lon: 5.868 },
+  champsaur:            { id: 19, tokens: ["champsaur"], lat: 44.702, lon: 6.230 },
+  embrunais_parpaillon: { id: 20, tokens: ["embrunais_parpaillon", "embrunnais_parpaillon", "embrunais-parpaillon", "embrunnais parpaillon"], lat: 44.592, lon: 6.491 },
+  ubaye:                { id: 21, tokens: ["ubaye"], lat: 44.420, lon: 6.630 },
+  haut_var_haut_verdon: { id: 22, tokens: ["haut_var_haut_verdon", "haut-var haut-verdon", "haut-var_haut-verdon"], lat: 44.164, lon: 6.697 },
+  mercantour:           { id: 23, tokens: ["mercantour"], lat: 44.123, lon: 7.252 },
+  // --- CORSE ---
+  cinto_rotondo:        { id: 40, tokens: ["cinto_rotondo", "cinto rotondo", "cinto-rotondo"], lat: 42.334, lon: 8.991 },
+  renoso_incudine:      { id: 41, tokens: ["renoso_incudine", "renoso incudine", "renoso-incudine"], lat: 41.945, lon: 9.163 },
+  // --- PYRÉNÉES & ANDORRE ---
+  pays_basque:          { id: 64, tokens: ["pays_basque", "pays-basque", "pays basque"], lat: 43.028, lon: -1.004 },
+  aspe_ossau:           { id: 65, tokens: ["aspe_ossau", "aspe ossau", "aspe-ossau"], lat: 42.888, lon: -0.501 },
+  haute_bigorre:        { id: 66, tokens: ["haute_bigorre", "haute-bigorre", "haute bigorre"], lat: 42.843, lon: 0.002 },
+  aure_louron:          { id: 67, tokens: ["aure_louron", "aure louron", "aure-louron"], lat: 42.807, lon: 0.355 },
+  luchonnais:           { id: 68, tokens: ["luchonnais"], lat: 42.797, lon: 0.623 },
+  couserans:            { id: 69, tokens: ["couserans"], lat: 42.851, lon: 1.065 },
+  haute_ariege:         { id: 70, tokens: ["haute_ariege", "haute-ariege", "haute ariège"], lat: 42.724, lon: 1.663 },
+  andorre:              { id: 71, tokens: ["andorre", "andorre_massif", "andorre (massif)"], lat: 42.527, lon: 1.572 },
+  orlu_st_barthelemy:   { id: 72, tokens: ["orlu_st_barthelemy", "orlu st-barthelemy", "orlu__st_barthelemy"], lat: 42.735, lon: 1.835 },
+  capcir_puymorens:     { id: 73, tokens: ["capcir_puymorens", "capcir puymorens", "capcir-puymorens"], lat: 42.581, lon: 2.111 },
+  cerdagne_canigou:     { id: 74, tokens: ["cerdagne_canigou", "cerdagne canigou", "cerdagne-canigou"], lat: 42.476, lon: 2.388 },
+};
+
+function stripAccents(str) {
+  return String(str || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
+function normToken(str) {
+  return stripAccents(decodeURIComponent(String(str || "")))
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+function getParisNowParts(now = new Date()) {
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Paris",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const parts = {};
+  for (const p of fmt.formatToParts(now)) {
+    parts[p.type] = p.value;
+  }
+  const hour = Number(parts.hour === "24" ? 0 : parts.hour);
+  const minute = Number(parts.minute);
+  return {
+    year: Number(parts.year),
+    month: Number(parts.month),
+    day: Number(parts.day),
+    hour,
+    minute,
+    dateStr: `${parts.year}-${parts.month}-${parts.day}`,
+  };
+}
+
+function addDaysYmd(ymd, deltaDays) {
+  const [y, m, d] = ymd.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+/**
+ * Returns the expected BRA bulletin issue date ("YYYY-MM-DD") for the current Paris wall-clock time.
+ * Météo-France publishes around 16:00 Paris time.
+ */
+function getExpectedBraCycle(now = new Date()) {
+  const p = getParisNowParts(now);
+  const after16h = p.hour > 16 || (p.hour === 16 && p.minute >= 0);
+  return {
+    parisDate: p.dateStr,
+    parisTime: `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`,
+    after16h,
+    expectedBulletinDate: after16h ? p.dateStr : addDaysYmd(p.dateStr, -1),
+  };
+}
+
+function parseXmlAttr(tagStr, attrName) {
+  if (!tagStr) return "";
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*"([^"]*)"`, "i");
+  const m = tagStr.match(re);
+  if (!m) return "";
+  return m[1]
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .trim();
+}
+
+function parseXmlCdataOrText(xml, tagName) {
+  const re = new RegExp(`<${tagName}\\b[^>]*>\\s*(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([\\s\\S]*?))\\s*</${tagName}>`, "i");
+  const m = xml.match(re);
+  if (!m) return "";
+  const raw = (m[1] !== undefined ? m[1] : m[2]) || "";
+  return raw
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function toIntOrNull(v) {
+  if (v === undefined || v === null || v === "") return null;
+  const n = parseInt(String(v), 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Parse a Météo-France <BULLETINS_NEIGE_AVALANCHE> XML document.
+ */
+function parseBeraXml(xmlText) {
+  if (!xmlText || !xmlText.includes("BULLETINS_NEIGE_AVALANCHE")) return null;
+  const rootMatch = xmlText.match(/<BULLETINS_NEIGE_AVALANCHE\b[^>]*>/i);
+  if (!rootMatch) return null;
+  const rootTag = rootMatch[0];
+
+  const risqueMatch = xmlText.match(/<RISQUE\b[^>]*>/i);
+  const risqueTag = risqueMatch ? risqueMatch[0] : "";
+  const penteMatch = xmlText.match(/<PENTE\b[^>]*>/i);
+  const penteTag = penteMatch ? penteMatch[0] : "";
+  const satMatch = xmlText.match(/<SitAvalTyp\b[^>]*>/i);
+  const satTag = satMatch ? satMatch[0] : "";
+  const ennMatch = xmlText.match(/<ENNEIGEMENT\b[^>]*>/i);
+  const ennTag = ennMatch ? ennMatch[0] : "";
+
+  const dateBulletin = parseXmlAttr(rootTag, "DATEBULLETIN");
+  const dateValidite =
+    parseXmlAttr(rootTag, "DATEVALIDITE") ||
+    parseXmlAttr(rootTag, "DATEECHEANCE") ||
+    parseXmlCdataOrText(xmlText, "DateValidite");
+  const dateDiffusion = parseXmlAttr(rootTag, "DATEDIFFUSION");
+
+  const rMax = toIntOrNull(parseXmlAttr(risqueTag, "RISQUEMAXI"));
+  const r1Raw = toIntOrNull(parseXmlAttr(risqueTag, "RISQUE1"));
+  const r2Raw = toIntOrNull(parseXmlAttr(risqueTag, "RISQUE2"));
+  const altRaw = toIntOrNull(parseXmlAttr(risqueTag, "ALTITUDE"));
+  const loc1 = parseXmlAttr(risqueTag, "LOC1");
+  const loc2 = parseXmlAttr(risqueTag, "LOC2");
+  const commentaire = parseXmlAttr(risqueTag, "COMMENTAIRE");
+  const rJ2 = toIntOrNull(parseXmlAttr(risqueTag, "RISQUEMAXIJ2"));
+
+  const r1 = r1Raw ?? rMax ?? 2;
+  const r2 = r2Raw ?? rMax ?? r1;
+  const rmax = rMax ?? Math.max(r1, r2);
+  const alt = altRaw ?? 2000;
+
+  const aspects = [];
+  for (const asp of ASPECTS_8) {
+    if (parseXmlAttr(penteTag, asp).toLowerCase() === "true") {
+      aspects.push(asp);
+    }
+  }
+
+  const accidentel = parseXmlCdataOrText(xmlText, "ACCIDENTEL");
+  const naturel = parseXmlCdataOrText(xmlText, "NATUREL");
+  const titre = parseXmlCdataOrText(xmlText, "TITRE");
+  const sat1 = toIntOrNull(parseXmlAttr(satTag, "SAT1"));
+  const sat2 = toIntOrNull(parseXmlAttr(satTag, "SAT2"));
+  const snowlineN = toIntOrNull(parseXmlAttr(ennTag, "LimiteNord"));
+  const snowlineS = toIntOrNull(parseXmlAttr(ennTag, "LimiteSud"));
+
+  return {
+    date: dateBulletin ? dateBulletin.slice(0, 10) : "",
+    date_bulletin: dateBulletin,
+    date_validite: dateValidite,
+    date_diffusion: dateDiffusion,
+    r1,
+    r2,
+    rmax,
+    alt,
+    loc1,
+    loc2,
+    commentaire,
+    r_j2: rJ2,
+    aspects: aspects.length > 0 ? aspects : ASPECTS_8.slice(),
+    accidentel,
+    naturel,
+    titre,
+    sat1,
+    sat2,
+    snowline_n: snowlineN,
+    snowline_s: snowlineS,
+  };
+}
+
+/**
+ * Smooth cosine aspect interpolation of the BRA snowline between LimiteNord (0°) and LimiteSud (180°).
+ * Returns 0 if no snowline is provided (disables masking safely).
+ */
+function snowlineForAspect(mInfo, aspDeg) {
+  const zN = Number(mInfo.snowline_n || 0);
+  const zS = Number(mInfo.snowline_s || 0);
+  if (zN <= 0 && zS <= 0) return 0;
+  const n = zN > 0 ? zN : zS;
+  const s = zS > 0 ? zS : zN;
+  return 0.5 * (n + s) + 0.5 * (n - s) * Math.cos((aspDeg * Math.PI) / 180);
+}
+
+/**
+ * Evaluate elevation-aware BERA danger matching Météo-France LOC1 / LOC2 rules.
+ */
+function dangerForElevation(mInfo, zElev) {
+  if (mInfo.alt && mInfo.r1 != null && mInfo.r2 != null) {
+    const l1 = String(mInfo.loc1 || "").toLowerCase();
+    const l2 = String(mInfo.loc2 || "").toLowerCase();
+    const l1Above = l1.includes(">") || l1.includes("dessus");
+    const l2Below = l2.includes("<") || l2.includes("dessous");
+    if (l1Above && l2Below) {
+      return zElev >= mInfo.alt ? mInfo.r1 : mInfo.r2;
+    }
+    return zElev < mInfo.alt ? mInfo.r1 : mInfo.r2;
+  }
+  return mInfo.rmax ?? mInfo.r1 ?? 2;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 9000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        ...(options.headers || {}),
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchFromDpbraApi(massifKey, apiKey) {
+  const spec = MASSIF_SPECS[massifKey];
+  if (!spec || !apiKey) return null;
+  const url = `${DPBRA_API_BASE}?id-massif=${spec.id}&format=xml`;
+  const resp = await fetchWithTimeout(url, { headers: { apikey: apiKey } }, 9000);
+  if (!resp.ok) return null;
+  const xml = await resp.text();
+  return parseBeraXml(xml);
+}
+
+async function listAvailableDaysForMonth(yyyy, mm) {
+  const monthUrl = `${BRA_ARCHIVE_BASE}/${yyyy}/${mm}/`;
+  try {
+    const resp = await fetchWithTimeout(monthUrl, {}, 12000);
+    if (!resp.ok) return [];
+    const html = await resp.text();
+    const days = new Set();
+    for (const m of html.matchAll(/href="[^"]*\/(\d{2})\/"/g)) {
+      days.add(`${yyyy}-${mm}-${m[1]}`);
+    }
+    return [...days].sort().reverse();
+  } catch {
+    return [];
+  }
+}
+
+async function fetchLatestFromDataGouv(massifKeys, startYmd, maxLookbackDays = 6) {
+  const found = {};
+  const remaining = new Set(massifKeys);
+
+  // Discover existing day folders in 1 HTTP request instead of probing empty days sequentially
+  const [startY, startM] = startYmd.split("-");
+  let candidateDays = (await listAvailableDaysForMonth(startY, startM)).filter((d) => d <= startYmd);
+  if (candidateDays.length < 3) {
+    const prevYmd = addDaysYmd(`${startY}-${startM}-01`, -1);
+    const [pY, pM] = prevYmd.split("-");
+    candidateDays = candidateDays.concat(await listAvailableDaysForMonth(pY, pM));
+  }
+  // Fallback to explicit lookback list only if month index failed
+  if (candidateDays.length === 0) {
+    for (let delta = 0; delta <= maxLookbackDays; delta++) {
+      candidateDays.push(addDaysYmd(startYmd, -delta));
+    }
+  } else {
+    candidateDays = candidateDays.slice(0, maxLookbackDays);
+  }
+
+  for (const ymd of candidateDays) {
+    if (remaining.size === 0) break;
+    const [yyyy, mm, dd] = ymd.split("-");
+    const dirUrl = `${BRA_ARCHIVE_BASE}/${yyyy}/${mm}/${dd}/xml/`;
+
+    let html = "";
+    try {
+      const resp = await fetchWithTimeout(dirUrl, {}, 12000);
+      if (!resp.ok) continue;
+      html = await resp.text();
+    } catch {
+      continue;
+    }
+
+    const hrefs = [...html.matchAll(/href="([^"]+\.xml)"/gi)].map((m) => m[1]);
+    if (hrefs.length === 0) continue;
+
+    // Pick newest timestamped XML per remaining massif
+    const toFetch = [];
+    for (const mk of [...remaining]) {
+      const spec = MASSIF_SPECS[mk];
+      let bestHref = null;
+      let bestName = "";
+      for (const href of hrefs) {
+        const fname = href.split("/").pop() || "";
+        const norm = normToken(fname.replace(/_\d{8,14}\.xml$/i, ""));
+        if (spec.tokens.some((tok) => norm === normToken(tok))) {
+          if (!bestHref || fname > bestName) {
+            bestHref = href;
+            bestName = fname;
+          }
+        }
+      }
+      if (bestHref) {
+        const fullUrl = bestHref.startsWith("http")
+          ? bestHref
+          : bestHref.startsWith("/")
+            ? `https://files.data.gouv.fr${bestHref}`
+            : `${dirUrl}${bestHref}`;
+        toFetch.push({ mk, fullUrl });
+      }
+    }
+
+    // Fetch with bounded concurrency (6 workers) so files.data.gouv.fr never drops connections across 36 massifs
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(6, toFetch.length) }, async () => {
+      while (cursor < toFetch.length) {
+        const { mk, fullUrl } = toFetch[cursor++];
+        try {
+          const r = await fetchWithTimeout(fullUrl, {}, 12000);
+          if (!r.ok) continue;
+          const xml = await r.text();
+          const parsed = parseBeraXml(xml);
+          if (parsed && parsed.date) {
+            found[mk] = parsed;
+            remaining.delete(mk);
+          }
+        } catch {
+          // Ignore single-massif transient error; fallback keeps prior day or baseline
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  return found;
+}
+
+/**
+ * Fetch 72h Météo-France AROME/ARPEGE wind & snowfall summary for all massifs (chunked by 18).
+ */
+async function fetchLiveAromeSummary(massifKeys) {
+  const out = {};
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - 72 * 3600 * 1000;
+  const chunkSize = 18;
+
+  for (let s = 0; s < massifKeys.length; s += chunkSize) {
+    const chunk = massifKeys.slice(s, s + chunkSize).filter((k) => MASSIF_SPECS[k]);
+    if (chunk.length === 0) continue;
+    const lats = chunk.map((k) => MASSIF_SPECS[k].lat).join(",");
+    const lons = chunk.map((k) => MASSIF_SPECS[k].lon).join(",");
+    const elevs = chunk.map(() => 2500).join(",");
+    const url =
+      `${OPEN_METEO_MF_URL}?latitude=${lats}&longitude=${lons}&elevation=${elevs}` +
+      `&hourly=temperature_2m,precipitation,snowfall,wind_speed_10m,wind_direction_10m` +
+      `&past_days=3&forecast_days=1&wind_speed_unit=ms&timezone=UTC`;
+
+    try {
+      const resp = await fetchWithTimeout(url, {}, 10000);
+      if (!resp.ok) continue;
+      const raw = await resp.json();
+      const list = Array.isArray(raw) ? raw : [raw];
+
+      chunk.forEach((mk, idx) => {
+        const item = list[idx];
+        const h = item?.hourly;
+        if (!h || !Array.isArray(h.time)) return;
+        let snow72 = 0;
+        let vwMax = 0;
+        let wx = 0;
+        let wy = 0;
+        for (let i = 0; i < h.time.length; i++) {
+          const tMs = Date.parse(h.time[i] + "Z");
+          if (!Number.isFinite(tMs) || tMs < cutoffMs || tMs > nowMs + 6 * 3600 * 1000) continue;
+          const sf = Number(h.snowfall?.[i] || 0);
+          const pr = Number(h.precipitation?.[i] || 0);
+          const ta = Number(h.temperature_2m?.[i] ?? 0);
+          const snowMm = sf > 0 ? sf * 10 : ta <= 1.0 ? pr : 0;
+          snow72 += Math.max(0, snowMm);
+          const vw = Math.max(0, Number(h.wind_speed_10m?.[i] || 0));
+          if (vw > vwMax) vwMax = vw;
+          const wd = Number(h.wind_direction_10m?.[i] || 0);
+          const w3 = vw * vw * vw;
+          const rad = (wd * Math.PI) / 180;
+          wx += w3 * Math.sin(rad);
+          wy += w3 * Math.cos(rad);
+        }
+        const domDir = wx === 0 && wy === 0 ? null : ((Math.atan2(wx, wy) * 180) / Math.PI + 360) % 360;
+        out[mk] = {
+          snow72: Number(snow72.toFixed(1)),
+          vw: Number(vwMax.toFixed(1)),
+          wind_dir: domDir !== null ? Math.round(domDir) : null,
+        };
+      });
+    } catch {
+      // Continue with remaining chunks
+    }
+  }
+  return out;
+}
+
+/**
+ * Create a live BRA manager bound to the static baseline metadata.
+ */
+function createBraManager(baseMeta) {
+  const baseMassifs = baseMeta.massifs.map((m) => ({
+    ...m,
+    aspects: Array.isArray(m.aspects) ? m.aspects.slice() : ASPECTS_8.slice(),
+    loc1: m.loc1 || "",
+    loc2: m.loc2 || "",
+    accidentel: m.accidentel || "",
+    titre: m.titre || "",
+    snowline_n: m.snowline_n || 0,
+    snowline_s: m.snowline_s || 0,
+  }));
+  const baseCritSets = baseMassifs.map((m) => new Set(m.aspects));
+
+  const state = {
+    baseMassifs,
+    baseCritSets,
+    liveMassifs: baseMassifs.map((m) => ({ ...m, aspects: m.aspects.slice() })),
+    liveCritSets: baseMassifs.map((m) => new Set(m.aspects)),
+    version: `base-${baseMeta.target_date || "init"}`,
+    lastCheckedMs: 0,
+    lastSuccessMs: 0,
+    lastCycleChecked: "",
+    latestBulletinDate: baseMassifs.reduce((acc, m) => (m.date > acc ? m.date : acc), ""),
+    source: "baseline",
+    status: "initial",
+    meteoUpdated: false,
+    inFlight: null,
+  };
+
+  function computeVersion() {
+    const sig = state.liveMassifs
+      .map(
+        (m) =>
+          `${m.key}:${m.date}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
+          `${m.snowline_n || 0}-${m.snowline_s || 0}:${m.aspects.join("")}:` +
+          `${Math.round(m.snow72 || 0)}-${Math.round(m.wind_dir ?? 270)}-${Math.round((m.vw || 0) * 10)}`
+      )
+      .join("|");
+    // Simple fast deterministic hex hash
+    let h = 2166136261;
+    for (let i = 0; i < sig.length; i++) {
+      h ^= sig.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `${state.latestBulletinDate || "base"}-${(h >>> 0).toString(36)}`;
+  }
+
+  function needsRefresh(now = new Date()) {
+    const cycle = getExpectedBraCycle(now);
+    const nowMs = now.getTime();
+    if (state.lastCheckedMs === 0) return true;
+
+    // New post-16h Paris cycle started!
+    if (state.lastCycleChecked !== cycle.expectedBulletinDate) return true;
+
+    // If we don't yet have today's expected bulletin, re-check every 20 minutes
+    // (Météo-France publishes around 16:00–16:30 Paris and data.gouv.fr syncs shortly after)
+    if (state.latestBulletinDate < cycle.expectedBulletinDate) {
+      return nowMs - state.lastCheckedMs >= 20 * 60 * 1000;
+    }
+
+    // Even when up to date, re-check every 6 hours for potential Météo-France amendments or AROME updates
+    return nowMs - state.lastCheckedMs >= 6 * 3600 * 1000;
+  }
+
+  async function refreshNow({ force = false } = {}) {
+    const now = new Date();
+    const nowMs = now.getTime();
+    if (state.inFlight) return state.inFlight;
+    // Rate-limit forced refreshes to avoid spamming Météo-France (min 60s between manual calls)
+    if (force && state.lastCheckedMs > 0 && nowMs - state.lastCheckedMs < 60 * 1000) {
+      return getSyncSummary(now);
+    }
+    if (!force && !needsRefresh(now)) {
+      return getSyncSummary(now);
+    }
+
+    const cycle = getExpectedBraCycle(now);
+    const massifKeys = baseMassifs.map((m) => m.key);
+    const apiKey = (process.env.METEOFRANCE_API_KEY || "").trim();
+
+    state.inFlight = (async () => {
+      state.lastCheckedMs = Date.now();
+      state.lastCycleChecked = cycle.expectedBulletinDate;
+
+      let fetched = {};
+      let sourceUsed = state.source;
+
+      try {
+        if (apiKey) {
+          const results = await Promise.all(massifKeys.map((mk) => fetchFromDpbraApi(mk, apiKey)));
+          massifKeys.forEach((mk, i) => {
+            if (results[i]) fetched[mk] = results[i];
+          });
+          if (Object.keys(fetched).length > 0) sourceUsed = "meteofrance-dpbra";
+        }
+
+        const missingKeys = massifKeys.filter((mk) => !fetched[mk]);
+        if (missingKeys.length > 0) {
+          const arch = await fetchLatestFromDataGouv(missingKeys, cycle.parisDate, 6);
+          Object.assign(fetched, arch);
+          if (Object.keys(arch).length > 0) {
+            sourceUsed = sourceUsed === "meteofrance-dpbra" ? "dpbra+data.gouv.fr" : "meteofrance-data.gouv.fr";
+          }
+        }
+
+        const arome = await fetchLiveAromeSummary(massifKeys);
+        const updatedCount = Object.keys(fetched).length;
+
+        if (updatedCount > 0 || Object.keys(arome).length > 0) {
+          state.liveMassifs = baseMassifs.map((bm, idx) => {
+            const prev = state.liveMassifs[idx] || bm;
+            const bRaw = fetched[bm.key];
+            const b = bRaw && (!prev.date || (bRaw.date && bRaw.date >= prev.date)) ? bRaw : null;
+            const met = arome[bm.key];
+            const merged = {
+              ...prev,
+              ...(b
+                ? {
+                    r1: b.r1,
+                    r2: b.r2,
+                    rmax: b.rmax,
+                    alt: b.alt,
+                    loc1: b.loc1,
+                    loc2: b.loc2,
+                    commentaire: b.commentaire || "",
+                    r_j2: b.r_j2,
+                    date: b.date || prev.date,
+                    date_bulletin: b.date_bulletin || prev.date_bulletin || "",
+                    date_validite: b.date_validite || prev.date_validite || "",
+                    aspects: b.aspects,
+                    accidentel: b.accidentel || prev.accidentel || "",
+                    titre: b.titre || prev.titre || "",
+                    sat1: b.sat1,
+                    sat2: b.sat2,
+                    snowline_n: b.snowline_n ?? prev.snowline_n ?? 0,
+                    snowline_s: b.snowline_s ?? prev.snowline_s ?? 0,
+                  }
+                : {}),
+              ...(met
+                ? {
+                    snow72: met.snow72,
+                    vw: met.vw,
+                    wind_dir: met.wind_dir !== null ? met.wind_dir : prev.wind_dir,
+                  }
+                : {}),
+            };
+            return merged;
+          });
+          state.liveCritSets = state.liveMassifs.map((m) => new Set(m.aspects));
+          state.latestBulletinDate = state.liveMassifs.reduce((acc, m) => (m.date > acc ? m.date : acc), "");
+          state.source = sourceUsed;
+          state.meteoUpdated = Object.keys(arome).length > 0;
+          state.lastSuccessMs = Date.now();
+          state.status = updatedCount > 0 ? "ok" : "meteo_only";
+          state.version = computeVersion();
+          console.log(
+            `[BRA Sync] Updated ${updatedCount}/${massifKeys.length} massifs (latest=${state.latestBulletinDate}, source=${state.source}, version=${state.version})`
+          );
+        } else {
+          state.status = "fallback_baseline";
+        }
+      } catch (err) {
+        console.warn("[BRA Sync] Refresh error:", err && err.message ? err.message : err);
+        state.status = "error_fallback";
+      } finally {
+        state.inFlight = null;
+      }
+
+      return getSyncSummary(new Date());
+    })();
+
+    return state.inFlight;
+  }
+
+  function maybeTriggerBackgroundRefresh() {
+    if (!state.inFlight && needsRefresh(new Date())) {
+      refreshNow({ force: false }).catch(() => {});
+    }
+  }
+
+  function getSyncSummary(now = new Date()) {
+    const cycle = getExpectedBraCycle(now);
+    const nextSchedule = cycle.after16h
+      ? `${addDaysYmd(cycle.parisDate, 1)} 16:05 (Europe/Paris)`
+      : `${cycle.parisDate} 16:05 (Europe/Paris)`;
+    return {
+      version: state.version,
+      latestBulletinDate: state.latestBulletinDate,
+      expectedBulletinDate: cycle.expectedBulletinDate,
+      parisTime: `${cycle.parisDate} ${cycle.parisTime}`,
+      nextAutoRefreshParis: nextSchedule,
+      lastCheckedIso: state.lastCheckedMs ? new Date(state.lastCheckedMs).toISOString() : null,
+      lastSuccessIso: state.lastSuccessMs ? new Date(state.lastSuccessMs).toISOString() : null,
+      source: state.source,
+      meteoUpdated: state.meteoUpdated,
+      status: state.status,
+      upToDate: state.latestBulletinDate >= cycle.expectedBulletinDate,
+    };
+  }
+
+  // Lightweight background timer while instance is warm (unref'd so Cloud Run scales to zero cleanly)
+  const timer = setInterval(() => {
+    maybeTriggerBackgroundRefresh();
+  }, 30 * 60 * 1000);
+  if (typeof timer.unref === "function") timer.unref();
+
+  return {
+    state,
+    refreshNow,
+    maybeTriggerBackgroundRefresh,
+    getSyncSummary,
+  };
+}
+
+module.exports = {
+  ASPECTS_8,
+  MASSIF_SPECS,
+  parseBeraXml,
+  snowlineForAspect,
+  dangerForElevation,
+  getExpectedBraCycle,
+  createBraManager,
+};

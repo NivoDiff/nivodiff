@@ -1,0 +1,905 @@
+"use strict";
+
+const express = require("express");
+const fs = require("fs");
+const path = require("path");
+const { PNG } = require("pngjs");
+const { createBraManager, dangerForElevation, snowlineForAspect } = require("./bra_updater");
+
+const app = express();
+app.use(express.json({ limit: "256kb" }));
+
+const DATA_DIR = path.join(__dirname, "data");
+const FRANCE_META_PATH = path.join(DATA_DIR, "france_meta.json");
+const LEGACY_META_PATH = path.join(DATA_DIR, "alpes_nord_meta.json");
+
+const META = JSON.parse(
+  fs.readFileSync(fs.existsSync(FRANCE_META_PATH) ? FRANCE_META_PATH : LEGACY_META_PATH, "utf8")
+);
+
+const COP30_PPD = 3600.0;
+const D3_Z_MIN = 1400;
+const D3_Z_STEP = 200;
+const D3_Z_BINS = 6; // [1400-1600, 1600-1800, 1800-2000, 2000-2200, 2200-2400, 2400+]
+
+function computeD3RefCurve(buf, ny, nx, stride) {
+  const hists = Array.from({ length: D3_Z_BINS }, () => new Uint32Array(256));
+  const counts = new Uint32Array(D3_Z_BINS);
+  const total = ny * nx;
+  for (let i = 0; i < total; i++) {
+    const o = i * stride;
+    if (buf[o + 5] === 255) continue;
+    const z = buf[o] | (buf[o + 1] << 8);
+    if (z < D3_Z_MIN) continue;
+    let b = ((z - D3_Z_MIN) / D3_Z_STEP) | 0;
+    if (b >= D3_Z_BINS) b = D3_Z_BINS - 1;
+    hists[b][buf[o + 7]]++;
+    counts[b]++;
+  }
+  const fallback = [0.188, 0.200, 0.230, 0.258, 0.274, 0.274];
+  const curve = new Float64Array(D3_Z_BINS);
+  for (let b = 0; b < D3_Z_BINS; b++) {
+    const n = counts[b];
+    if (n < 100) {
+      curve[b] = b > 0 ? curve[b - 1] : fallback[b];
+      continue;
+    }
+    const half = n >> 1;
+    let acc = 0;
+    const h = hists[b];
+    for (let v = 0; v < 256; v++) {
+      acc += h[v];
+      if (acc >= half) {
+        curve[b] = Math.max(0.05, Math.min(0.49, v / 500.0));
+        break;
+      }
+    }
+  }
+  return curve;
+}
+
+function d3RefProb(reg, zElev) {
+  const curve = reg.pD3Curve;
+  const f = (zElev - (D3_Z_MIN + D3_Z_STEP * 0.5)) / D3_Z_STEP;
+  if (f <= 0) return curve[0];
+  if (f >= D3_Z_BINS - 1) return curve[D3_Z_BINS - 1];
+  const i0 = f | 0;
+  const t = f - i0;
+  return curve[i0] + (curve[i0 + 1] - curve[i0]) * t;
+}
+
+// Load all regional binary terrain+NivoDiff grids (+ optional ~60 m slope/aspect grids) into memory
+const REGIONS = Array.isArray(META.regions)
+  ? META.regions.map((r) => {
+      const [latMin, latMax, lonMin, lonMax] = r.bounds;
+      const stride = r.stride || META.stride || 12;
+      const buf = fs.readFileSync(path.join(DATA_DIR, r.file));
+      const hasPool = Number.isFinite(r.fy) && Number.isFinite(r.fx) && r.fy > 0 && r.fx > 0;
+      const rScale = hasPool ? COP30_PPD / r.fy : (r.ny - 1) / (latMax - latMin);
+      const cScale = hasPool ? COP30_PPD / r.fx : (r.nx - 1) / (lonMax - lonMin);
+      const rOff = hasPool ? (r.fy - 1) / (2 * r.fy) : 0;
+      const cOff = hasPool ? (r.fx - 1) / (2 * r.fx) : 0;
+
+      let hrBuf = null;
+      let hrNy = 0, hrNx = 0, hrRScale = 0, hrCScale = 0, hrROff = 0, hrCOff = 0;
+      if (r.hr_file && fs.existsSync(path.join(DATA_DIR, r.hr_file))) {
+        hrBuf = fs.readFileSync(path.join(DATA_DIR, r.hr_file));
+        hrNy = r.hr_ny;
+        hrNx = r.hr_nx;
+        hrRScale = COP30_PPD / r.hr_fy;
+        hrCScale = COP30_PPD / r.hr_fx;
+        hrROff = (r.hr_fy - 1) / (2 * r.hr_fy);
+        hrCOff = (r.hr_fx - 1) / (2 * r.hr_fx);
+      }
+
+      return {
+        key: r.key,
+        ny: r.ny,
+        nx: r.nx,
+        stride,
+        latMin,
+        latMax,
+        lonMin,
+        lonMax,
+        rScale,
+        cScale,
+        rOff,
+        cOff,
+        buf,
+        pD3Curve: computeD3RefCurve(buf, r.ny, r.nx, stride),
+        hrBuf,
+        hrNy,
+        hrNx,
+        hrRScale,
+        hrCScale,
+        hrROff,
+        hrCOff,
+      };
+    })
+  : [
+      (() => {
+        const stride = META.stride || 12;
+        const buf = fs.readFileSync(path.join(DATA_DIR, "alpes_nord_grid.bin"));
+        return {
+          key: "alpes_nord",
+          ny: META.ny,
+          nx: META.nx,
+          stride,
+          latMin: META.bounds[0],
+          latMax: META.bounds[1],
+          lonMin: META.bounds[2],
+          lonMax: META.bounds[3],
+          rScale: (META.ny - 1) / (META.bounds[1] - META.bounds[0]),
+          cScale: (META.nx - 1) / (META.bounds[3] - META.bounds[2]),
+          rOff: 0,
+          cOff: 0,
+          buf,
+          pD3Curve: computeD3RefCurve(buf, META.ny, META.nx, stride),
+          hrBuf: null,
+          hrNy: 0,
+          hrNx: 0,
+          hrRScale: 0,
+          hrCScale: 0,
+          hrROff: 0,
+          hrCOff: 0,
+        };
+      })(),
+    ];
+
+const ASPECTS_8 = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+const D3_NORTH_SET = new Set(["N", "NE", "NW"]);
+const MUNTER_PD = { 1: 2, 2: 4, 3: 8, 4: 16, 5: 32 };
+const BERA_REF_PROB = { 1: 0.060, 2: 0.088, 3: 0.155, 4: 0.235, 5: 0.350 };
+
+// Precomputed unit-circle LUT for aspect bytes (stored as deg / 2 in 0..180)
+const SIN_A2 = new Float32Array(256);
+const COS_A2 = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const rad = ((i * 2) * Math.PI) / 180;
+  SIN_A2[i] = Math.sin(rad);
+  COS_A2[i] = Math.cos(rad);
+}
+
+// Automatic daily 16:00 Europe/Paris BRA + live AROME manager (zero external cron cost)
+const bra = createBraManager(META);
+
+// Precompute a 1x1 transparent PNG for out-of-bounds tiles
+const EMPTY_TILE_PNG = (() => {
+  const png = new PNG({ width: 1, height: 1 });
+  png.data[0] = 0; png.data[1] = 0; png.data[2] = 0; png.data[3] = 0;
+  return PNG.sync.write(png);
+})();
+
+function findRegion(lat, lon) {
+  for (let i = 0; i < REGIONS.length; i++) {
+    const reg = REGIONS[i];
+    if (lat >= reg.latMin && lat <= reg.latMax && lon >= reg.lonMin && lon <= reg.lonMax) {
+      return reg;
+    }
+  }
+  return null;
+}
+
+function bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, aspOff = 3) {
+  const a00 = buf[o00 + aspOff], a10 = buf[o10 + aspOff], a01 = buf[o01 + aspOff], a11 = buf[o11 + aspOff];
+  const sx = SIN_A2[a00] * w00 + SIN_A2[a10] * w10 + SIN_A2[a01] * w01 + SIN_A2[a11] * w11;
+  const cx = COS_A2[a00] * w00 + COS_A2[a10] * w10 + COS_A2[a01] * w01 + COS_A2[a11] * w11;
+  if (sx * sx + cx * cx < 1e-4) return (buf[oNear + aspOff] * 2) % 360;
+  const deg = (Math.atan2(sx, cx) * 180) / Math.PI;
+  return deg < 0 ? deg + 360 : deg;
+}
+
+function azToAsp8(deg) {
+  return ASPECTS_8[Math.floor((((deg % 360) + 360) % 360 + 22.5) / 45) % 8];
+}
+
+// Smooth [0, 1] membership in the 8-sector BRA rose (1.0 at critical sector centers,
+// 0.0 at non-critical sector centers, linearly blended across the 45 deg transition).
+function aspectCritWeight(deg, critSet) {
+  const f = ((((deg % 360) + 360) % 360) / 45.0);
+  const i0 = f | 0;
+  const i1 = (i0 + 1) & 7;
+  const t = f - i0;
+  const v0 = critSet.has(ASPECTS_8[i0 & 7]) ? 1 : 0;
+  const v1 = critSet.has(ASPECTS_8[i1]) ? 1 : 0;
+  return v0 + (v1 - v0) * t;
+}
+
+// Continuous log-linear Munter aspect reduction factor (1.0 inside rose, 2.0 outside)
+function continuousAspectFR(critW) {
+  return Math.pow(2, 1.0 - critW);
+}
+
+// Continuous log-linear Werner Munter slope reduction factor:
+// passes exactly through Munter anchors (25° -> 8, 30° -> 4, 35° -> 2, >=40° -> 1)
+function continuousSlopeFR(sl) {
+  if (sl >= 40.0) return 1.0;
+  if (sl <= 25.0) return 8.0;
+  return Math.pow(2, (40.0 - sl) / 5.0);
+}
+
+// Forest canopy anchoring reduction factor (Bebi et al., 2009 / WSL guidelines):
+// 1.0 on open slopes (<= 20% tree cover), smoothly rising to 2.0 in dense forest (>= 65%).
+function forestReductionFR(forestPct) {
+  if (forestPct <= 20.0) return 1.0;
+  if (forestPct >= 65.0) return 2.0;
+  return 1.0 + (forestPct - 20.0) / 45.0;
+}
+
+function tile2lon(x, z) {
+  return (x / Math.pow(2, z)) * 360 - 180;
+}
+
+function tile2lat(y, z) {
+  const n = Math.PI - (2 * Math.PI * y) / Math.pow(2, z);
+  return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+}
+
+function priorShiftProb(pSource) {
+  const p = Math.max(1e-4, Math.min(1 - 1e-4, pSource));
+  const oddsS = p / (1 - p);
+  const ratio = (0.0185 / (1 - 0.0185)) / (0.114 / (1 - 0.114));
+  const oddsT = oddsS * ratio;
+  return oddsT / (1 + oddsT);
+}
+
+function computePixelLiveRisk(pBase, dBase, critWBase, dLive, critWLive, asp, sx, baseM, liveM) {
+  const lvlBase = Math.max(1, Math.min(5, Math.round(dBase)));
+  const lvlLive = Math.max(1, Math.min(5, Math.round(dLive)));
+  const pRefBase = BERA_REF_PROB[lvlBase] || 0.114;
+  const pRefLive = BERA_REF_PROB[lvlLive] || 0.114;
+  const pc = pBase < 1e-4 ? 1e-4 : pBase > 0.999 ? 0.999 : pBase;
+
+  const mPhys = (pc / (1 - pc)) / (pRefBase / (1 - pRefBase));
+
+  const dCrit = critWLive - critWBase;
+  const mAspect = dCrit === 0 ? 1.0 : Math.pow(1.18, dCrit);
+
+  let mMeteo = 1.0;
+  const dSnow = Math.max(0, (liveM.snow72 || 0) - (baseM.snow72 || 0));
+  if (dSnow > 0.5) {
+    const lee = -Math.cos(((asp - (liveM.wind_dir ?? baseM.wind_dir ?? 270)) * Math.PI) / 180);
+    const sxBoost = sx > 0 ? 1.25 : 0.85;
+    const windBoost = (liveM.vw || 0) >= 8 ? 1.20 : 1.0;
+    const deltaLog = Math.min(0.45, 0.008 * dSnow * Math.max(0, lee + 0.25) * sxBoost * windBoost);
+    mMeteo = Math.exp(deltaLog);
+  }
+
+  let mLocal = mPhys * mAspect * mMeteo;
+  if (mLocal < 0.45) mLocal = 0.45;
+  else if (mLocal > 2.5) mLocal = 2.5;
+
+  const dLocalRaw = lvlLive + Math.log2(mLocal);
+  const dLocal = dLocalRaw < 1.0 ? 1.0 : dLocalRaw > 5.0 ? 5.0 : dLocalRaw;
+
+  const oddsLive = (pRefLive / (1 - pRefLive)) * mLocal;
+  const pLive = oddsLive / (1 + oddsLive);
+  return { dLocal, dLocalRaw, mLocal, pLive };
+}
+
+function formatSubLevel(dLocalRaw) {
+  const baseInt = Math.max(1, Math.min(5, Math.round(dLocalRaw)));
+  const diff = dLocalRaw - baseInt;
+  return `${baseInt}${diff > 0.18 ? "+" : diff < -0.18 ? "-" : "="}`;
+}
+
+function localDangerRGB(dLocal) {
+  const t = Math.max(0, Math.min(1, (dLocal - 1.4) / 2.1));
+  let r, g, b;
+  if (t < 0.36) {
+    const u = t / 0.36;
+    r = 34 + u * 200; g = 197 - u * 18; b = 94 - u * 86;
+  } else if (t < 0.72) {
+    const u = (t - 0.36) / 0.36;
+    r = 234 + u * 15; g = 179 - u * 64; b = 8 + u * 14;
+  } else {
+    const u = (t - 0.72) / 0.28;
+    r = 249 - u * 29; g = 115 - u * 77; b = 22 + u * 16;
+  }
+  return [r | 0, g | 0, b | 0];
+}
+
+function samplePoint(lat, lon, scen, group, tracked) {
+  const reg = findRegion(lat, lon);
+  if (!reg) return null;
+
+  const { ny, nx, stride, buf } = reg;
+  const rRaw = (reg.latMax - lat) * reg.rScale - reg.rOff;
+  const cRaw = (lon - reg.lonMin) * reg.cScale - reg.cOff;
+  const r = Math.max(0, Math.min(ny - 1, rRaw));
+  const c = Math.max(0, Math.min(nx - 1, cRaw));
+  const r0 = Math.floor(r), c0 = Math.floor(c);
+  const r1 = Math.min(ny - 1, r0 + 1), c1 = Math.min(nx - 1, c0 + 1);
+  const fr = r - r0, fc = c - c0;
+
+  const oNear = (Math.round(r) * nx + Math.round(c)) * stride;
+  const rawMIdx = buf[oNear + 5];
+  if (rawMIdx === 255 || rawMIdx >= bra.state.liveMassifs.length) {
+    return null;
+  }
+
+  const o00 = (r0 * nx + c0) * stride;
+  const o10 = (r1 * nx + c0) * stride;
+  const o01 = (r0 * nx + c1) * stride;
+  const o11 = (r1 * nx + c1) * stride;
+
+  const w00 = (1 - fr) * (1 - fc);
+  const w10 = fr * (1 - fc);
+  const w01 = (1 - fr) * fc;
+  const w11 = fr * fc;
+
+  const bilerpU8 = (off) =>
+    buf[o00 + off] * w00 +
+    buf[o10 + off] * w10 +
+    buf[o01 + off] * w01 +
+    buf[o11 + off] * w11;
+
+  const z00 = buf[o00] | (buf[o00 + 1] << 8);
+  const z10 = buf[o10] | (buf[o10 + 1] << 8);
+  const z01 = buf[o01] | (buf[o01 + 1] << 8);
+  const z11 = buf[o11] | (buf[o11 + 1] << 8);
+  const z = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
+
+  let sl, asp;
+  if (reg.hrBuf) {
+    const hr = Math.max(0, Math.min(reg.hrNy - 1, (reg.latMax - lat) * reg.hrRScale - reg.hrROff));
+    const hc = Math.max(0, Math.min(reg.hrNx - 1, (lon - reg.lonMin) * reg.hrCScale - reg.hrCOff));
+    const hr0 = Math.floor(hr), hc0 = Math.floor(hc);
+    const hr1 = Math.min(reg.hrNy - 1, hr0 + 1), hc1 = Math.min(reg.hrNx - 1, hc0 + 1);
+    const hfr = hr - hr0, hfc = hc - hc0;
+    const hw00 = (1 - hfr) * (1 - hfc);
+    const hw10 = hfr * (1 - hfc);
+    const hw01 = (1 - hfr) * hfc;
+    const hw11 = hfr * hfc;
+    const ho00 = (hr0 * reg.hrNx + hc0) * 2;
+    const ho10 = (hr1 * reg.hrNx + hc0) * 2;
+    const ho01 = (hr0 * reg.hrNx + hc1) * 2;
+    const ho11 = (hr1 * reg.hrNx + hc1) * 2;
+    const hoNear = (Math.round(hr) * reg.hrNx + Math.round(hc)) * 2;
+    const hb = reg.hrBuf;
+    sl = hb[ho00] * hw00 + hb[ho10] * hw10 + hb[ho01] * hw01 + hb[ho11] * hw11;
+    asp = bilerpAspect(hb, ho00, ho10, ho01, ho11, hoNear, hw00, hw10, hw01, hw11, 1);
+  } else {
+    sl = bilerpU8(2);
+    asp = bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, 3);
+  }
+  const asp8 = azToAsp8(asp);
+  const sx = bilerpU8(4) - 40;
+  const baseM = bra.state.baseMassifs[rawMIdx];
+  const liveM = bra.state.liveMassifs[rawMIdx];
+
+  const isD3 = scen === "d3";
+  const p9 = bilerpU8(isD3 ? 7 : 6) / 500.0;
+  const ssk = bilerpU8(8) / 50.0;
+  const ac = bilerpU8(9) / 100.0;
+  const forestPct = stride >= 12 ? bilerpU8(10) : 0;
+  const runoutAlpha = stride >= 12 ? bilerpU8(11) : 0;
+
+  let danger, critW, dLocal, dLocalRaw, mLocal, pLive;
+  if (isD3) {
+    danger = 3;
+    const lee = -Math.cos(((asp - (liveM.wind_dir ?? baseM.wind_dir ?? 270)) * Math.PI) / 180);
+    const leeW = Math.max(0, Math.min(1, (lee + 0.35) / 0.40));
+    const northW = aspectCritWeight(asp, D3_NORTH_SET);
+    critW = Math.max(leeW, northW);
+    const pRef = d3RefProb(reg, z);
+    const pc = Math.max(1e-4, Math.min(1 - 1e-4, p9));
+    mLocal = Math.max(0.45, Math.min(2.50, (pc / (1 - pc)) / (pRef / (1 - pRef))));
+    dLocalRaw = danger + Math.log2(mLocal);
+    dLocal = Math.max(1.0, Math.min(5.0, dLocalRaw));
+    const pRefLive = BERA_REF_PROB[3];
+    const oddsLive = (pRefLive / (1 - pRefLive)) * mLocal;
+    pLive = oddsLive / (1 + oddsLive);
+  } else {
+    const dBase = dangerForElevation(baseM, z);
+    const critWBase = aspectCritWeight(asp, bra.state.baseCritSets[rawMIdx]);
+    danger = dangerForElevation(liveM, z);
+    critW = aspectCritWeight(asp, bra.state.liveCritSets[rawMIdx]);
+    const res = computePixelLiveRisk(p9, dBase, critWBase, danger, critW, asp, sx, baseM, liveM);
+    dLocal = res.dLocal;
+    dLocalRaw = res.dLocalRaw;
+    mLocal = res.mLocal;
+    pLive = res.pLive;
+  }
+  const inCrit = critW >= 0.5;
+
+  const snowlineRaw = snowlineForAspect(liveM, asp);
+  const snowlineEff = snowlineRaw > 0 ? (isD3 ? Math.max(900, snowlineRaw - 250) : snowlineRaw) : 0;
+  const isSnowFree = snowlineEff > 0 && z < snowlineEff;
+  const runoutThresh = danger >= 3 ? 26 : 28;
+  const isRunoutExposed = !isSnowFree && sl < 30 && runoutAlpha >= runoutThresh && danger >= 2;
+
+  const subLevel = formatSubLevel(dLocalRaw);
+  const pBayes = priorShiftProb(pLive);
+  const pd = MUNTER_PD[danger] || 4;
+  const frSlope = continuousSlopeFR(sl);
+  const frAspect = continuousAspectFR(critW);
+  const frGroup = group === "small_spaced" ? 2 : group === "unspaced" ? 0.5 : 1;
+  const frTrack = tracked && (danger === 2 || danger === 3) ? 1.5 : 1;
+  const frForest = forestReductionFR(forestPct);
+  const frTotal = frSlope * frAspect * frGroup * frTrack * frForest;
+  const rrMunter = pd / frTotal;
+  const rrNivo = rrMunter * mLocal;
+
+  return {
+    lat: Number(lat.toFixed(5)),
+    lon: Number(lon.toFixed(5)),
+    region: reg.key,
+    massif: liveM.name,
+    massif_key: liveM.key,
+    mountain: liveM.mountain || "",
+    bera_date: liveM.date,
+    bera_validite: liveM.date_validite || "",
+    bera_accidentel: liveM.accidentel || "",
+    bera_titre: liveM.titre || "",
+    bera_comment: liveM.commentaire || "",
+    bera_alt: isD3 ? null : liveM.alt,
+    bera_r1: isD3 ? 3 : liveM.r1,
+    bera_r2: isD3 ? 3 : liveM.r2,
+    bera_aspects: isD3 ? null : liveM.aspects,
+    snowline_n: liveM.snowline_n || 0,
+    snowline_s: liveM.snowline_s || 0,
+    snowline_m: Math.round(snowlineEff),
+    isSnowFree,
+    forestPct: Math.round(forestPct),
+    frForest: Number(frForest.toFixed(2)),
+    runoutAlpha: Math.round(runoutAlpha),
+    isRunoutExposed,
+    bra_version: bra.state.version,
+    z: Math.round(z),
+    slope: Math.round(sl),
+    aspect: Math.round(asp),
+    aspect8: asp8,
+    sx: Math.round(sx),
+    danger,
+    inCrit,
+    critWeight: Number(critW.toFixed(2)),
+    dLocal: Number(dLocal.toFixed(2)),
+    dLocalRaw: Number(dLocalRaw.toFixed(2)),
+    subLevel,
+    mLocal: Number(mLocal.toFixed(2)),
+    pBayes: Number(pBayes.toFixed(4)),
+    ssk: Number(ssk.toFixed(2)),
+    ac: Number(ac.toFixed(2)),
+    pd,
+    frSlope: Number(frSlope.toFixed(2)),
+    frAspect: Number(frAspect.toFixed(2)),
+    frGroup,
+    frTrack,
+    frTotal: Number(frTotal.toFixed(2)),
+    rrMunter: Number(rrMunter.toFixed(2)),
+    rrNivo: Number(rrNivo.toFixed(2)),
+  };
+}
+
+app.get("/api/meta", async (_req, res) => {
+  if (bra.state.lastSuccessMs === 0) {
+    await Promise.race([
+      bra.refreshNow({ force: false }).catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  } else {
+    bra.maybeTriggerBackgroundRefresh();
+  }
+  const braSync = bra.getSyncSummary();
+  res.set("Cache-Control", "no-store");
+  res.json({
+    ...META,
+    target_date: braSync.latestBulletinDate || META.target_date,
+    massifs: bra.state.liveMassifs,
+    braSync,
+  });
+});
+
+app.get("/api/bra/status", (_req, res) => {
+  bra.maybeTriggerBackgroundRefresh();
+  res.set("Cache-Control", "no-store");
+  res.json({
+    braSync: bra.getSyncSummary(),
+    massifs: bra.state.liveMassifs.map((m) => ({
+      key: m.key,
+      name: m.name,
+      mountain: m.mountain || "",
+      date: m.date,
+      validite: m.date_validite || "",
+      r1: m.r1,
+      r2: m.r2,
+      rmax: m.rmax,
+      alt: m.alt,
+      snowline_n: m.snowline_n || 0,
+      snowline_s: m.snowline_s || 0,
+      aspects: m.aspects,
+      accidentel: m.accidentel || "",
+      snow72: m.snow72,
+      vw: m.vw,
+      wind_dir: m.wind_dir,
+    })),
+  });
+});
+
+app.post("/api/bra/refresh", async (_req, res) => {
+  const braSync = await bra.refreshNow({ force: true });
+  res.set("Cache-Control", "no-store");
+  res.json({
+    braSync,
+    massifs: bra.state.liveMassifs,
+  });
+});
+
+app.get("/api/inspect", (req, res) => {
+  bra.maybeTriggerBackgroundRefresh();
+  const lat = parseFloat(req.query.lat);
+  const lon = parseFloat(req.query.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+    return res.status(400).json({ error: "lat and lon required" });
+  }
+  const scen = req.query.scen === "d3" ? "d3" : "live";
+  const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.query.group)
+    ? req.query.group
+    : "small_spaced";
+  const tracked = req.query.tracked === "1" || req.query.tracked === "true";
+
+  const info = samplePoint(lat, lon, scen, group, tracked);
+  if (!info) {
+    return res.json({ outOfBounds: true, bounds: META.bounds });
+  }
+  res.set("Cache-Control", "no-store");
+  return res.json(info);
+});
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+app.post("/api/route", (req, res) => {
+  bra.maybeTriggerBackgroundRefresh();
+  const rawPts = Array.isArray(req.body?.points) ? req.body.points : [];
+  if (rawPts.length < 2 || rawPts.length > 400) {
+    return res.status(400).json({ error: "Provide between 2 and 400 waypoints" });
+  }
+  const pts = [];
+  for (let i = 0; i < rawPts.length; i++) {
+    const p = rawPts[i];
+    if (!Array.isArray(p) || p.length < 2) {
+      return res.status(400).json({ error: `Invalid waypoint at index ${i}` });
+    }
+    const la = Number(p[0]);
+    const lo = Number(p[1]);
+    if (!Number.isFinite(la) || !Number.isFinite(lo) || la < -90 || la > 90 || lo < -180 || lo > 180) {
+      return res.status(400).json({ error: `Out-of-range coordinate at index ${i}` });
+    }
+    pts.push([la, lo]);
+  }
+  const scen = req.body.scen === "d3" ? "d3" : "live";
+  const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.body.group)
+    ? req.body.group
+    : "small_spaced";
+  const tracked = Boolean(req.body.tracked);
+
+  let crux = null;
+  let bestScore = -1;
+  let fallbackCrux = null;
+  let distKm = 0;
+  let dplusM = 0;
+  let maxSlope = 0;
+  let prevElev = null;
+  let runoutHits = 0;
+  const subSteps = pts.length > 60 ? 3 : 10;
+  const waypointElevs = new Array(pts.length).fill(null);
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [latA, lonA] = pts[i];
+    const [latB, lonB] = pts[i + 1];
+    distKm += haversineKm(latA, lonA, latB, lonB);
+    for (let s = 0; s <= subSteps; s++) {
+      if (i > 0 && s === 0) continue;
+      const t = s / subSteps;
+      const info = samplePoint(latA + (latB - latA) * t, lonA + (lonB - lonA) * t, scen, group, tracked);
+      if (!info) continue;
+      if (s === 0) waypointElevs[i] = info.z;
+      if (s === subSteps) waypointElevs[i + 1] = info.z;
+      if (prevElev !== null && info.z > prevElev + 2) dplusM += info.z - prevElev;
+      prevElev = info.z;
+      if (!fallbackCrux) fallbackCrux = info;
+      if (info.isSnowFree) continue;
+      if (info.slope > maxSlope) maxSlope = info.slope;
+      if (info.isRunoutExposed) runoutHits++;
+      const gate = 1.0 / (1.0 + Math.exp(-(info.slope - 28.5) / 2.2));
+      const runoutBonus = info.isRunoutExposed ? 0.35 : 0;
+      const score = info.rrNivo * gate * (1 + Math.max(0, info.slope - 28) * 0.04) + runoutBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        crux = info;
+      }
+    }
+  }
+  const chosen = crux || fallbackCrux;
+  if (!chosen) return res.json({ outOfBounds: true });
+  return res.json({
+    crux: chosen,
+    waypointCount: pts.length,
+    waypointElevs,
+    distKm: Number(distKm.toFixed(1)),
+    dplusM: Math.round(dplusM),
+    maxSlope: Math.round(maxSlope),
+    runoutHits,
+  });
+});
+
+// On-demand Slippy Map PNG tile renderer (256x256 RGBA) across ALL French massifs (z=6..17)!
+app.get("/api/tile/:z/:x/:y.png", (req, res) => {
+  bra.maybeTriggerBackgroundRefresh();
+  const z = parseInt(req.params.z, 10);
+  const x = parseInt(req.params.x, 10);
+  const y = parseInt(req.params.y, 10);
+  if (!Number.isFinite(z) || !Number.isFinite(x) || !Number.isFinite(y) || z < 6 || z > 17) {
+    res.set("Content-Type", "image/png");
+    return res.send(EMPTY_TILE_PNG);
+  }
+
+  const lonW = tile2lon(x, z);
+  const lonE = tile2lon(x + 1, z);
+  const latN = tile2lat(y, z);
+  const latS = tile2lat(y + 1, z);
+
+  const activeRegions = REGIONS.filter(
+    (reg) => !(latN < reg.latMin || latS > reg.latMax || lonE < reg.lonMin || lonW > reg.lonMax)
+  );
+  if (activeRegions.length === 0) {
+    res.set({ "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" });
+    return res.send(EMPTY_TILE_PNG);
+  }
+
+  const layer = req.query.layer === "combined" ? "combined" : "nivodiff";
+  const isD3 = req.query.scen === "d3";
+  const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.query.group)
+    ? req.query.group
+    : "small_spaced";
+  const tracked = req.query.tracked === "1" || req.query.tracked === "true";
+  const showRunout = req.query.runout !== "0";
+
+  const frGroup = group === "small_spaced" ? 2 : group === "unspaced" ? 0.5 : 1;
+  const pOff = isD3 ? 7 : 6;
+
+  const baseMassifs = bra.state.baseMassifs;
+  const baseCritSets = bra.state.baseCritSets;
+  const liveMassifs = bra.state.liveMassifs;
+  const liveCritSets = bra.state.liveCritSets;
+  const nMassifs = liveMassifs.length;
+
+  const tileSize = 256;
+  const png = new PNG({ width: tileSize, height: tileSize });
+  const data = png.data;
+  const pow2z = Math.pow(2, z);
+
+  const lons = new Float64Array(tileSize);
+  for (let px = 0; px < tileSize; px++) {
+    lons[px] = ((x + (px + 0.5) / tileSize) / pow2z) * 360 - 180;
+  }
+
+  for (let ri = 0; ri < activeRegions.length; ri++) {
+    const reg = activeRegions[ri];
+    const {
+      ny, nx, stride, buf, latMax, lonMin, rScale, cScale, rOff, cOff,
+      hrBuf, hrNy, hrNx, hrRScale, hrCScale, hrROff, hrCOff,
+    } = reg;
+    const regHasRunout = showRunout && stride >= 12;
+
+    const cCoords = new Float32Array(tileSize);
+    const hcCoords = hrBuf ? new Float32Array(tileSize) : null;
+    for (let px = 0; px < tileSize; px++) {
+      cCoords[px] = (lons[px] - lonMin) * cScale - cOff;
+      if (hcCoords) hcCoords[px] = (lons[px] - lonMin) * hrCScale - hrCOff;
+    }
+
+    for (let py = 0; py < tileSize; py++) {
+      const nMerc = Math.PI - (2 * Math.PI * (y + (py + 0.5) / tileSize)) / pow2z;
+      const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(nMerc) - Math.exp(-nMerc)));
+      const rRaw = (latMax - lat) * rScale - rOff;
+      if (rRaw < -0.5 || rRaw > ny - 0.5) continue;
+      const r = rRaw < 0 ? 0 : rRaw > ny - 1 ? ny - 1 : rRaw;
+
+      const r0 = r | 0;
+      const r1 = r0 < ny - 1 ? r0 + 1 : r0;
+      const fr = r - r0;
+      const rr = Math.round(r);
+      const rowOff0 = r0 * nx;
+      const rowOff1 = r1 * nx;
+      const rowNear = rr * nx;
+      const pyOff = py * tileSize;
+
+      let hr0 = 0, hr1 = 0, hfr = 0, hRow0 = 0, hRow1 = 0, hRowNear = 0;
+      if (hrBuf) {
+        const hrRaw = (latMax - lat) * hrRScale - hrROff;
+        const hr = hrRaw < 0 ? 0 : hrRaw > hrNy - 1 ? hrNy - 1 : hrRaw;
+        hr0 = hr | 0;
+        hr1 = hr0 < hrNy - 1 ? hr0 + 1 : hr0;
+        hfr = hr - hr0;
+        hRow0 = hr0 * hrNx;
+        hRow1 = hr1 * hrNx;
+        hRowNear = Math.round(hr) * hrNx;
+      }
+
+      for (let px = 0; px < tileSize; px++) {
+        const cRaw = cCoords[px];
+        if (cRaw < -0.5 || cRaw > nx - 0.5) continue;
+        const c = cRaw < 0 ? 0 : cRaw > nx - 1 ? nx - 1 : cRaw;
+
+        const oNear = (rowNear + Math.round(c)) * stride;
+        const mIdx = buf[oNear + 5];
+        if (mIdx === 255 || mIdx >= nMassifs) continue;
+
+        const c0 = c | 0;
+        const c1 = c0 < nx - 1 ? c0 + 1 : c0;
+        const fc = c - c0;
+
+        const o00 = (rowOff0 + c0) * stride;
+        const o10 = (rowOff1 + c0) * stride;
+        const o01 = (rowOff0 + c1) * stride;
+        const o11 = (rowOff1 + c1) * stride;
+
+        const w00 = (1 - fr) * (1 - fc);
+        const w10 = fr * (1 - fc);
+        const w01 = (1 - fr) * fc;
+        const w11 = fr * fc;
+
+        const runoutAlpha = regHasRunout
+          ? buf[o00 + 11] * w00 + buf[o10 + 11] * w10 + buf[o01 + 11] * w01 + buf[o11 + 11] * w11
+          : 0;
+
+        let sl, asp;
+        if (hrBuf) {
+          const hcRaw = hcCoords[px];
+          const hc = hcRaw < 0 ? 0 : hcRaw > hrNx - 1 ? hrNx - 1 : hcRaw;
+          const hc0 = hc | 0;
+          const hc1 = hc0 < hrNx - 1 ? hc0 + 1 : hc0;
+          const hfc = hc - hc0;
+          const hw00 = (1 - hfr) * (1 - hfc);
+          const hw10 = hfr * (1 - hfc);
+          const hw01 = (1 - hfr) * hfc;
+          const hw11 = hfr * hfc;
+          const ho00 = (hRow0 + hc0) * 2;
+          const ho10 = (hRow1 + hc0) * 2;
+          const ho01 = (hRow0 + hc1) * 2;
+          const ho11 = (hRow1 + hc1) * 2;
+          sl = hrBuf[ho00] * hw00 + hrBuf[ho10] * hw10 + hrBuf[ho01] * hw01 + hrBuf[ho11] * hw11;
+          if (sl < 30.0 && (!regHasRunout || runoutAlpha < 26.0)) continue;
+          const hoNear = (hRowNear + Math.round(hc)) * 2;
+          asp = bilerpAspect(hrBuf, ho00, ho10, ho01, ho11, hoNear, hw00, hw10, hw01, hw11, 1);
+        } else {
+          sl = buf[o00 + 2] * w00 + buf[o10 + 2] * w10 + buf[o01 + 2] * w01 + buf[o11 + 2] * w11;
+          if (sl < 30.0 && (!regHasRunout || runoutAlpha < 26.0)) continue;
+          asp = bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, 3);
+        }
+
+        const z00 = buf[o00] | (buf[o00 + 1] << 8);
+        const z10 = buf[o10] | (buf[o10 + 1] << 8);
+        const z01 = buf[o01] | (buf[o01 + 1] << 8);
+        const z11 = buf[o11] | (buf[o11 + 1] << 8);
+        const zElev = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
+
+        const sx = (buf[o00 + 4] * w00 + buf[o10 + 4] * w10 + buf[o01 + 4] * w01 + buf[o11 + 4] * w11) - 40;
+        const baseM = baseMassifs[mIdx];
+        const liveM = liveMassifs[mIdx];
+
+        const snowlineRaw = snowlineForAspect(liveM, asp);
+        const snowlineEff = snowlineRaw > 0 ? (isD3 ? Math.max(900, snowlineRaw - 250) : snowlineRaw) : 0;
+        if (snowlineEff > 0 && zElev < snowlineEff) continue;
+
+        const dBeraQuick = isD3 ? 3 : dangerForElevation(liveM, zElev);
+
+        if (sl < 30.0) {
+          const runoutThresh = dBeraQuick >= 3 ? 26.0 : 28.0;
+          if (dBeraQuick >= 2 && runoutAlpha >= runoutThresh && ((px + py) & 7) < 2) {
+            const idx4 = (pyOff + px) << 2;
+            data[idx4] = 56;
+            data[idx4 + 1] = 189;
+            data[idx4 + 2] = 248;
+            data[idx4 + 3] = dBeraQuick >= 3 ? 165 : 125;
+          }
+          continue;
+        }
+
+        const p9 = (buf[o00 + pOff] * w00 + buf[o10 + pOff] * w10 + buf[o01 + pOff] * w01 + buf[o11 + pOff] * w11) / 500.0;
+        const forestPct = stride >= 12
+          ? buf[o00 + 10] * w00 + buf[o10 + 10] * w10 + buf[o01 + 10] * w01 + buf[o11 + 10] * w11
+          : 0;
+
+        let dBera, critW, mLocal, dLocal;
+        if (isD3) {
+          dBera = 3;
+          const lee = -Math.cos(((asp - (liveM.wind_dir ?? baseM.wind_dir ?? 270)) * Math.PI) / 180);
+          const leeW = Math.max(0, Math.min(1, (lee + 0.35) / 0.40));
+          const northW = aspectCritWeight(asp, D3_NORTH_SET);
+          critW = Math.max(leeW, northW);
+          const pRef = d3RefProb(reg, zElev);
+          const pc = p9 < 1e-4 ? 1e-4 : p9 > 0.999 ? 0.999 : p9;
+          mLocal = (pc / (1 - pc)) / (pRef / (1 - pRef));
+          if (mLocal < 0.45) mLocal = 0.45;
+          else if (mLocal > 2.5) mLocal = 2.5;
+          dLocal = dBera + Math.log2(mLocal);
+          if (dLocal < 1.0) dLocal = 1.0;
+          else if (dLocal > 5.0) dLocal = 5.0;
+        } else {
+          const dBase = dangerForElevation(baseM, zElev);
+          const critWBase = aspectCritWeight(asp, baseCritSets[mIdx]);
+          dBera = dBeraQuick;
+          critW = aspectCritWeight(asp, liveCritSets[mIdx]);
+          const res = computePixelLiveRisk(p9, dBase, critWBase, dBera, critW, asp, sx, baseM, liveM);
+          mLocal = res.mLocal;
+          dLocal = res.dLocal;
+        }
+
+        let cr = 0, cg = 0, cb = 0, ca = 0;
+
+        if (layer === "nivodiff") {
+          const pd = MUNTER_PD[dBera] || 4;
+          const frSlope = continuousSlopeFR(sl);
+          const frAspect = continuousAspectFR(critW);
+          const frTrack = tracked && (dBera === 2 || dBera === 3) ? 1.5 : 1;
+          const frForest = forestReductionFR(forestPct);
+          const rrNivo = (pd / (frSlope * frAspect * frGroup * frTrack * frForest)) * mLocal;
+
+          if (rrNivo > 2.5) {
+            cr = 147; cg = 51; cb = 234; ca = 205;
+          } else if (rrNivo > 1.5) {
+            cr = 239; cg = 68; cb = 68; ca = 185;
+          } else if (rrNivo > 1.0) {
+            cr = 249; cg = 115; cb = 22; ca = 160;
+          }
+        } else {
+          const rgb = localDangerRGB(dLocal);
+          cr = rgb[0]; cg = rgb[1]; cb = rgb[2];
+          ca = sl >= 35 ? 185 : 135;
+        }
+
+        if (ca > 0) {
+          const idx4 = (pyOff + px) << 2;
+          data[idx4] = cr;
+          data[idx4 + 1] = cg;
+          data[idx4 + 2] = cb;
+          data[idx4 + 3] = ca;
+        }
+      }
+    }
+  }
+
+  const outBuf = PNG.sync.write(png, { filterType: 0 });
+  const cacheMaxAge = req.query.v ? 3600 : 300;
+  res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${cacheMaxAge}` });
+  return res.send(outBuf);
+});
+
+app.use(express.static(path.join(__dirname, "public")));
+
+const port = Number(process.env.PORT || 8080);
+const host = process.env.K_SERVICE ? "0.0.0.0" : "127.0.0.1";
+if (require.main === module) {
+  app.listen(port, host, () => {
+    console.log(
+      `NivoDiff France (${REGIONS.length} regions, ${META.massifs.length} massifs) running at http://localhost:${port}`
+    );
+    bra.refreshNow({ force: false }).catch(() => {});
+  });
+}
+
+module.exports = {
+  app,
+  bra,
+  REGIONS,
+  samplePoint,
+  aspectCritWeight,
+  continuousAspectFR,
+  continuousSlopeFR,
+  forestReductionFR,
+  formatSubLevel,
+  computePixelLiveRisk,
+  bilerpAspect,
+  d3RefProb,
+};

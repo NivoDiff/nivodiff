@@ -1,0 +1,814 @@
+"""Generate high-resolution All-France 3-region binary grids (Alps, Pyrenees+Andorra, Corsica)
+covering ALL 36 official Météo-France BRA massifs for the live Cloud Run web app.
+
+Outputs under ``webapp/data/``:
+  - ``alpes_grid.bin``     (23 Alpine massifs, ~145 m, ~35 MB)
+  - ``pyrenees_grid.bin``  (11 Pyrenees + Andorra massifs, ~145 m, ~18 MB)
+  - ``corse_grid.bin``     (2 Corsica massifs, ~118 m, ~3.8 MB)
+  - ``france_meta.json``   (36 massif baselines, 3 region descriptors, national calibration stats)
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from datetime import date, timedelta
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import requests
+import tifffile
+
+from nivodiff.data.bera import fetch_bera_day, parse_bera_xml
+from nivodiff.data.massif_polygons import rasterize_massif_grid
+from nivodiff.data.massifs import ALL_FRANCE_MASSIFS, ASPECTS_8
+from nivodiff.data.native_stability import load_latest_live_stability
+from nivodiff.data.snowpack_io import SnowProfile
+from nivodiff.data.snowpack_runner import (
+    OPEN_METEO_HOURLY_VARS,
+    open_meteo_to_dataframe,
+    run_snowpack_season,
+)
+from nivodiff.data.terrain import azimuth_to_aspect_8, compute_lee_alignment
+from nivodiff.live.forecaster import (
+    ASPECT_TO_4,
+    load_hybrid_live_bundle,
+)
+from nivodiff.live.terrain_map import _load_latest_live_profiles
+from scripts.build_alpine_risk_maps import add_storm_slab
+from scripts.download_france_terrain import FRANCE_REGIONS, tile_filename
+
+ROOT = Path(__file__).resolve().parents[1]
+COP30_DIR = ROOT / "data" / "raw" / "terrain" / "cop30"
+TERRAIN_DIR = ROOT / "data" / "raw" / "terrain"
+LIVE_SP_DIR = ROOT / "data" / "processed" / "live_snowpack"
+OUT_DIR = ROOT / "webapp" / "data"
+
+ALL_MASSIF_KEYS: List[str] = list(ALL_FRANCE_MASSIFS.keys())
+
+REGION_MASSIFS: Dict[str, List[str]] = {
+    "alpes": [k for k, m in ALL_FRANCE_MASSIFS.items() if m.mountain in ("Alpes du Nord", "Alpes du Sud")],
+    "pyrenees": [k for k, m in ALL_FRANCE_MASSIFS.items() if m.mountain == "Pyrénées"],
+    "corse": [k for k, m in ALL_FRANCE_MASSIFS.items() if m.mountain == "Corse"],
+}
+
+
+def load_cop30_bbox_any(
+    lat_min: float, lat_max: float, lon_min: float, lon_max: float
+) -> Tuple[np.ndarray, float, float]:
+    """Assemble exact 30m Copernicus GLO-30 DEM mosaic supporting both E and W longitudes."""
+    lat_tiles = list(range(int(math.floor(lat_min)), int(math.floor(lat_max)) + 1))
+    lon_tiles = list(range(int(math.floor(lon_min)), int(math.floor(lon_max)) + 1))
+
+    rows_blocks = []
+    for lt in sorted(lat_tiles, reverse=True):
+        cols_blocks = []
+        for ln in sorted(lon_tiles):
+            p = COP30_DIR / tile_filename(lt, ln)
+            if p.exists():
+                arr = np.asarray(tifffile.imread(p), dtype=np.float32)
+            else:
+                arr = np.zeros((3600, 3600), dtype=np.float32)
+            cols_blocks.append(arr)
+        rows_blocks.append(np.hstack(cols_blocks))
+    mosaic = np.vstack(rows_blocks)
+
+    top_lat = max(lat_tiles) + 1.0
+    left_lon = float(min(lon_tiles))
+    ppd = 3600.0
+
+    r0 = max(0, int(round((top_lat - lat_max) * ppd)))
+    r1 = min(mosaic.shape[0], int(round((top_lat - lat_min) * ppd)))
+    c0 = max(0, int(round((lon_min - left_lon) * ppd)))
+    c1 = min(mosaic.shape[1], int(round((lon_max - left_lon) * ppd)))
+    crop = mosaic[r0:r1, c0:c1]
+
+    lat_mid = 0.5 * (lat_min + lat_max)
+    dy_m = 111_320.0 / ppd
+    dx_m = 111_320.0 * math.cos(math.radians(lat_mid)) / ppd
+    return crop, dy_m, dx_m
+
+
+def _bilinear_resize(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
+    h, w = arr.shape
+    ry = np.linspace(0, h - 1, out_h)
+    cx = np.linspace(0, w - 1, out_w)
+    r0 = np.floor(ry).astype(int)
+    r1 = np.minimum(h - 1, r0 + 1)
+    c0 = np.floor(cx).astype(int)
+    c1 = np.minimum(w - 1, c0 + 1)
+    fr = (ry - r0)[:, None]
+    fc = (cx - c0)[None, :]
+    return (
+        arr[np.ix_(r0, c0)] * (1 - fr) * (1 - fc)
+        + arr[np.ix_(r1, c0)] * fr * (1 - fc)
+        + arr[np.ix_(r0, c1)] * (1 - fr) * fc
+        + arr[np.ix_(r1, c1)] * fr * fc
+    ).astype(np.float32)
+
+
+def fetch_latest_bra_all36(target_day: date) -> Dict[str, Dict[str, Any]]:
+    """Fetch most recent official BRA XML for all 36 French massifs (up to 7 days lookback)."""
+    cache_dir = ROOT / "data" / "raw" / "bera"
+    remaining = set(ALL_MASSIF_KEYS)
+    found: Dict[str, Dict[str, Any]] = {}
+
+    for delta in range(0, 8):
+        if not remaining:
+            break
+        d = target_day - timedelta(days=delta)
+        try:
+            paths = fetch_bera_day(d, massif_names=sorted(remaining), cache_dir=cache_dir, timeout=20.0)
+        except Exception:
+            continue
+        for p in paths:
+            try:
+                rec = parse_bera_xml(p.read_bytes())
+                mk = rec.massif_key
+                if mk in remaining:
+                    found[mk] = {
+                        "r1": int(rec.risque_1 or rec.risque_maxi or 2),
+                        "r2": int(rec.risque_2 or rec.risque_maxi or 2),
+                        "rmax": int(rec.risque_maxi or 2),
+                        "alt": int(rec.altitude_limit or 2000),
+                        "loc1": rec.loc_1 or "",
+                        "loc2": rec.loc_2 or "",
+                        "date": (rec.date_bulletin or "")[:10] or d.isoformat(),
+                        "date_validite": rec.date_validite or "",
+                        "aspects": sorted([a for a, v in rec.aspects.items() if v]) or list(ASPECTS_8),
+                        "snowline_n": int(rec.limite_neige_nord or 0),
+                        "snowline_s": int(rec.limite_neige_sud or 0),
+                        "accidentel": rec.texte_accidentel or "",
+                    }
+                    remaining.remove(mk)
+            except Exception:
+                continue
+
+    print(f"  Latest live BRA fetched for {len(found)}/36 massifs (missing={sorted(remaining)})", flush=True)
+    return found
+
+
+def fetch_live_arome_all36() -> Dict[str, Dict[str, float]]:
+    """Fetch 72h live AROME/ARPEGE wind & snowfall summary for all 36 massifs (2 batched calls)."""
+    out: Dict[str, Dict[str, float]] = {}
+    url_base = "https://api.open-meteo.com/v1/meteofrance"
+    for s in range(0, len(ALL_MASSIF_KEYS), 18):
+        chunk = ALL_MASSIF_KEYS[s : s + 18]
+        lats = ",".join(f"{ALL_FRANCE_MASSIFS[k].lat_center:.4f}" for k in chunk)
+        lons = ",".join(f"{ALL_FRANCE_MASSIFS[k].lon_center:.4f}" for k in chunk)
+        elevs = ",".join("2500" for _ in chunk)
+        try:
+            r = requests.get(
+                url_base,
+                params={
+                    "latitude": lats,
+                    "longitude": lons,
+                    "elevation": elevs,
+                    "hourly": "temperature_2m,precipitation,snowfall,wind_speed_10m,wind_direction_10m",
+                    "past_days": 3,
+                    "forecast_days": 1,
+                    "wind_speed_unit": "ms",
+                    "timezone": "UTC",
+                },
+                timeout=20,
+            )
+            r.raise_for_status()
+            raw = r.json()
+            items = raw if isinstance(raw, list) else [raw]
+            for mk, item in zip(chunk, items):
+                h = item.get("hourly") or {}
+                ta = np.asarray(h.get("temperature_2m") or [0.0], dtype=np.float64)
+                pr = np.asarray(h.get("precipitation") or [0.0], dtype=np.float64)
+                sf = np.asarray(h.get("snowfall") or [0.0], dtype=np.float64)
+                vw = np.asarray(h.get("wind_speed_10m") or [0.0], dtype=np.float64)
+                wd = np.asarray(h.get("wind_direction_10m") or [270.0], dtype=np.float64)
+                # Last 72h
+                n_h = min(72, len(ta))
+                ta, pr, sf, vw, wd = ta[-n_h:], pr[-n_h:], sf[-n_h:], vw[-n_h:], wd[-n_h:]
+                snow_h = np.where(sf > 0, sf * 10.0, np.where(ta <= 1.0, pr, 0.0))
+                snow24 = float(np.sum(snow_h[-24:]))
+                snow72 = float(np.sum(snow_h))
+                vw_mean = float(np.mean(vw))
+                vw_max = float(np.max(vw))
+                w3 = np.power(np.clip(vw, 0.0, None), 3.0)
+                rad = np.deg2rad(wd)
+                wx, wy = float(np.sum(w3 * np.sin(rad))), float(np.sum(w3 * np.cos(rad)))
+                wdir = float((math.degrees(math.atan2(wx, wy)) + 360.0) % 360.0) if (wx or wy) else 270.0
+                out[mk] = {
+                    "snow24_mm": round(snow24, 1),
+                    "snow72_mm": round(snow72, 1),
+                    "vw72_mean": round(vw_mean, 1),
+                    "vw72_max": round(vw_max, 1),
+                    "wind_drift_idx": round(snow72 * vw_mean / 10.0, 2),
+                    "wind72_dir_from_deg": round(wdir, 0),
+                    "ta24_mean": round(float(np.mean(ta[-24:])), 1),
+                }
+        except Exception as exc:
+            print(f"  WARNING live AROME chunk failed: {exc}", flush=True)
+    if len(out) < len(ALL_MASSIF_KEYS):
+        snap_path = ROOT / "data" / "raw" / "live_meteo" / "cloudrun_meta_snapshot.json"
+        if snap_path.exists():
+            try:
+                snap = json.loads(snap_path.read_text(encoding="utf-8"))
+                by_key = {m["key"]: m for m in snap.get("massifs", []) if isinstance(m, dict) and "key" in m}
+                filled = 0
+                for mk in ALL_MASSIF_KEYS:
+                    if mk in out or mk not in by_key:
+                        continue
+                    m = by_key[mk]
+                    vw_m = float(m.get("vw") or 3.0)
+                    sn72 = float(m.get("snow72") or 0.0)
+                    wdir = float(m.get("wind_dir") or 270.0)
+                    ta24 = -2.0
+                    vw_max = round(vw_m * 1.8, 1)
+                    sn24 = round(sn72 / 3.0, 1)
+                    np_path = ROOT / "data" / "raw" / "live_meteo" / f"{mk}_2500m_live_np.json"
+                    if np_path.exists():
+                        try:
+                            h = json.loads(np_path.read_text(encoding="utf-8"))
+                            ta_arr = np.asarray(h.get("temperature_2m") or [], dtype=np.float64)
+                            if len(ta_arr) >= 24:
+                                ta24 = round(float(np.mean(ta_arr[-24:])), 1)
+                            vw_arr = np.asarray(h.get("wind_speed_10m") or [], dtype=np.float64)
+                            if len(vw_arr) >= 24:
+                                vw_max = round(max(vw_m, float(np.max(vw_arr[-72:]))), 1)
+                        except Exception:
+                            pass
+                    out[mk] = {
+                        "snow24_mm": sn24,
+                        "snow72_mm": round(sn72, 1),
+                        "vw72_mean": round(vw_m, 1),
+                        "vw72_max": vw_max,
+                        "wind_drift_idx": round(sn72 * vw_m / 10.0, 2),
+                        "wind72_dir_from_deg": round(wdir, 0),
+                        "ta24_mean": ta24,
+                    }
+                    filled += 1
+                print(f"  Filled {filled} missing massifs from local {snap_path.name}", flush=True)
+            except Exception as exc:
+                print(f"  WARNING snapshot fallback failed: {exc}", flush=True)
+    print(f"  Live 72h AROME available for {len(out)}/36 massifs", flush=True)
+    return out
+
+
+def fetch_live_forecast_forcing(massif_key: str, elevation_m: int, cache_dir: Path) -> dict:
+    """Fetch Oct 1..latest-available hourly forcing from NASA POWER (zero rate limit) and downscale."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dest = cache_dir / f"{massif_key}_{elevation_m}m_live_np.json"
+    if dest.exists() and dest.stat().st_size > 5000:
+        return json.loads(dest.read_text(encoding="utf-8"))
+
+    raw_dest = cache_dir / f"{massif_key}_raw_np.json"
+    cfg = ALL_FRANCE_MASSIFS[massif_key]
+    if raw_dest.exists() and raw_dest.stat().st_size > 5000:
+        js = json.loads(raw_dest.read_text(encoding="utf-8"))
+    else:
+        today = date.today()
+        y0 = today.year if today.month >= 10 else today.year - 1
+        d_end = (today - timedelta(days=2)).strftime("%Y%m%d")
+        r = requests.get(
+            "https://power.larc.nasa.gov/api/temporal/hourly/point",
+            params={
+                "parameters": "T2M,RH2M,PRECTOTCORR,WS10M,WD10M,ALLSKY_SFC_SW_DWN,CLOUD_AMT,PS",
+                "community": "RE",
+                "longitude": round(cfg.lon_center, 5),
+                "latitude": round(cfg.lat_center, 5),
+                "start": f"{y0}0930",
+                "end": d_end,
+                "format": "JSON",
+                "time-standard": "UTC",
+            },
+            timeout=30,
+        )
+        r.raise_for_status()
+        js = r.json()
+        raw_dest.write_text(json.dumps(js), encoding="utf-8")
+
+    z_src = float(js["geometry"]["coordinates"][2])
+    par = js["properties"]["parameter"]
+    keys = sorted(k for k in par["T2M"] if float(par["T2M"][k]) > -900.0)
+    dz = float(elevation_m) - z_src
+    pr_fac = 1.0 + 0.35 * max(0.0, dz / 1000.0)
+    ws_fac = 1.0 + 0.15 * max(0.0, dz / 1000.0)
+    ps_fac = 10.0 * math.exp(-dz / 8000.0)
+
+    def _c(name: str, k: str, d: float) -> float:
+        v = float(par[name].get(k, -999.0))
+        return d if (not math.isfinite(v) or v <= -900.0) else v
+
+    payload = {
+        "latitude": cfg.lat_center,
+        "longitude": cfg.lon_center,
+        "elevation": float(elevation_m),
+        "hourly": {
+            "time": [f"{k[0:4]}-{k[4:6]}-{k[6:8]}T{k[8:10]}:00" for k in keys],
+            "temperature_2m": [round(_c("T2M", k, 0.0) - 0.0060 * dz, 2) for k in keys],
+            "relative_humidity_2m": [round(max(5.0, min(100.0, _c("RH2M", k, 70.0))), 1) for k in keys],
+            "precipitation": [round(max(0.0, _c("PRECTOTCORR", k, 0.0)) * pr_fac, 3) for k in keys],
+            "wind_speed_10m": [round(max(0.1, _c("WS10M", k, 2.0)) * ws_fac, 2) for k in keys],
+            "wind_direction_10m": [round(_c("WD10M", k, 270.0) % 360.0, 1) for k in keys],
+            "shortwave_radiation": [round(max(0.0, _c("ALLSKY_SFC_SW_DWN", k, 0.0)), 1) for k in keys],
+            "cloud_cover": [round(max(0.0, min(100.0, _c("CLOUD_AMT", k, 50.0))), 1) for k in keys],
+            "surface_pressure": [round(max(50.0, _c("PS", k, 85.0)) * ps_fac, 1) for k in keys],
+        },
+    }
+    dest.write_text(json.dumps(payload), encoding="utf-8")
+    return payload
+
+
+def _run_live_sp_one(args: Tuple[str, int, str, str]) -> Tuple[str, int, bool]:
+    mk, elev, start_d, end_d = args
+    try:
+        payload = fetch_live_forecast_forcing(mk, elev, ROOT / "data" / "raw" / "live_meteo")
+        df = open_meteo_to_dataframe(payload)
+        actual_end = min(end_d, str(df["timestamp"].iloc[-1])[:10])
+        run_snowpack_season(
+            massif_key=mk,
+            elevation_m=elev,
+            season_label="2026_2027_live",
+            start_date=start_d,
+            end_date=actual_end,
+            meteo_df=df,
+            work_root=LIVE_SP_DIR,
+            atmospheric_stability="MO_MICHLMAYR",
+            calculation_step_length=30.0,
+            height_new_elem=0.03,
+        )
+        return mk, elev, True
+    except Exception as exc:
+        print(f"    WARNING live SNOWPACK failed for {mk} {elev}m: {exc}", flush=True)
+        return mk, elev, False
+
+
+def ensure_live_snowpack_all36(target_day: date) -> Dict[str, Dict[Tuple[int, str], SnowProfile]]:
+    """Ensure every French massif has live winter snowpack profiles (reusing existing ones!)."""
+    y0 = target_day.year if target_day.month >= 10 else target_day.year - 1
+    start_d = f"{y0}-10-01"
+    end_d = (target_day - timedelta(days=2)).isoformat()
+    all_profs: Dict[str, Dict[Tuple[int, str], SnowProfile]] = {}
+    missing_jobs: List[Tuple[str, int, str, str]] = []
+    missing_massifs: List[str] = []
+
+    for mk in ALL_MASSIF_KEYS:
+        pmap = _load_latest_live_profiles(LIVE_SP_DIR, mk)
+        if len(pmap) >= 8:
+            all_profs[mk] = pmap
+        else:
+            missing_massifs.append(mk)
+            for elev in (2100, 2500):
+                missing_jobs.append((mk, elev, start_d, end_d))
+
+    if missing_jobs:
+        print(f"  Running live 2026-2027 SNOWPACK for {len(missing_jobs)} missing (massif, elev) stations...", flush=True)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(lambda mk: fetch_live_forecast_forcing(mk, 2100, ROOT / "data" / "raw" / "live_meteo"), missing_massifs))
+        for mk in missing_massifs:
+            fetch_live_forecast_forcing(mk, 2500, ROOT / "data" / "raw" / "live_meteo")
+        with ProcessPoolExecutor(max_workers=4) as pool:
+            done_sp = 0
+            for mk, elev, ok in pool.map(_run_live_sp_one, missing_jobs):
+                done_sp += 1
+                if done_sp % 15 == 0 or done_sp == len(missing_jobs):
+                    print(f"    [live SNOWPACK] {done_sp}/{len(missing_jobs)} done", flush=True)
+        for mk in ALL_MASSIF_KEYS:
+            if mk not in all_profs:
+                all_profs[mk] = _load_latest_live_profiles(LIVE_SP_DIR, mk)
+
+    # Nearest-massif fallback if any low-elevation/oceanic massif produced 0 snow layers early season
+    non_empty = [k for k, p in all_profs.items() if p]
+    for mk in ALL_MASSIF_KEYS:
+        if not all_profs.get(mk) and non_empty:
+            c0 = ALL_FRANCE_MASSIFS[mk]
+            nearest = min(
+                non_empty,
+                key=lambda k2: (ALL_FRANCE_MASSIFS[k2].lat_center - c0.lat_center) ** 2
+                + (ALL_FRANCE_MASSIFS[k2].lon_center - c0.lon_center) ** 2,
+            )
+            all_profs[mk] = all_profs[nearest]
+            print(f"  Fallback live profile for snow-free {mk} -> {nearest}", flush=True)
+    return all_profs
+
+
+def build_region_grid(
+    region_name: str,
+    cfg: Dict[str, Any],
+    m_meta: Dict[str, Dict[str, Any]],
+    all_profs: Dict[str, Dict[Tuple[int, str], SnowProfile]],
+    all_stab: Dict[str, Dict[Tuple[int, str], np.ndarray]],
+    bundle: Any,
+    force_rebuild: bool = False,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    lat_min, lat_max, lon_min, lon_max = cfg["bounds"]
+    fy, fx = cfg["fy"], cfg["fx"]
+    ny_exp = int(round((lat_max - lat_min) * 3600.0)) // fy
+    nx_exp = int(round((lon_max - lon_min) * 3600.0)) // fx
+    bin_name = f"{region_name}_grid.bin"
+    bin_path = OUT_DIR / bin_name
+    if (not force_rebuild) and bin_path.exists() and bin_path.stat().st_size == ny_exp * nx_exp * 12:
+        lat_mid = 0.5 * (lat_min + lat_max)
+        step_m = 0.5 * (111_320.0 / 3600.0 * fy + 111_320.0 * math.cos(math.radians(lat_mid)) / 3600.0 * fx)
+        print(f"  Reusing cached {bin_name} ({ny_exp}x{nx_exp}, {bin_path.stat().st_size/1e6:.2f} MB)", flush=True)
+        return {
+            "key": region_name,
+            "file": bin_name,
+            "ny": int(ny_exp),
+            "nx": int(nx_exp),
+            "stride": 12,
+            "bounds": [lat_min, lat_max, lon_min, lon_max],
+            "step_m": round(step_m, 1),
+        }
+    print(f"\n=== Building region '{region_name}' {cfg['bounds']} (pool {fy}x{fx}) ===", flush=True)
+
+    z30, dy_m, dx_m = load_cop30_bbox_any(lat_min, lat_max, lon_min, lon_max)
+    z_f64 = z30.astype(np.float64)
+    dz_drow, dz_dcol = np.gradient(z_f64, dy_m, dx_m)
+    zx, zy = dz_dcol, -dz_drow
+    zxx = np.gradient(zx, dx_m, axis=1)
+    zyy = -np.gradient(zy, dy_m, axis=0)
+
+    sl30 = np.degrees(np.arctan(np.sqrt(zx * zx + zy * zy))).astype(np.float32)
+    asp30 = ((np.degrees(np.arctan2(-zx, -zy)) + 360.0) % 360.0).astype(np.float32)
+    curv30 = (-(zxx + zyy)).astype(np.float32)
+
+    ny = z30.shape[0] // fy
+    nx = z30.shape[1] // fx
+    H_cut, W_cut = ny * fy, nx * fx
+
+    z_blk = z30[:H_cut, :W_cut].reshape(ny, fy, nx, fx)
+    sl_blk = sl30[:H_cut, :W_cut].reshape(ny, fy, nx, fx)
+    asp_blk = asp30[:H_cut, :W_cut].reshape(ny, fy, nx, fx)
+    curv_blk = curv30[:H_cut, :W_cut].reshape(ny, fy, nx, fx)
+
+    z_hi = z_blk.mean(axis=(1, 3)).astype(np.float32)
+    tri_hi = z_blk.std(axis=(1, 3)).astype(np.float32)
+    sl_hi = sl_blk.mean(axis=(1, 3)).astype(np.float32)
+    rad_blk = np.deg2rad(asp_blk)
+    asp_hi = ((np.degrees(np.arctan2(np.sin(rad_blk).mean(axis=(1, 3)), np.cos(rad_blk).mean(axis=(1, 3)))) + 360.0) % 360.0).astype(np.float32)
+    curv_hi = curv_blk.mean(axis=(1, 3)).astype(np.float32)
+
+    # Real 10m ESA WorldCover forest canopy fraction (0..1)
+    wc_path = TERRAIN_DIR / f"worldcover_{region_name}_forest_{ny}x{nx}.npy"
+    if wc_path.exists():
+        forest_hi = np.load(wc_path).astype(np.float32)
+        if forest_hi.shape != (ny, nx):
+            forest_hi = _bilinear_resize(forest_hi, ny, nx)
+    else:
+        forest_hi = np.zeros((ny, nx), dtype=np.float32)
+
+    # Exact official Météo-France / EAWS massif polygon rasterization (255 = outside France BRA!)
+    midx_hi = rasterize_massif_grid(
+        lat_min=lat_min,
+        lat_max=lat_max,
+        lon_min=lon_min,
+        lon_max=lon_max,
+        ny=ny,
+        nx=nx,
+        massif_keys=ALL_MASSIF_KEYS,
+        era="current",
+        fill_value=255,
+    )
+    inside_frac = float((midx_hi < 255).mean())
+
+    # Calibrated aspect-aligned overhead avalanche runout cones
+    # Starting zone: open (forest < 45%), steep (max 30m slope >= 35 deg), z >= 1200 m,
+    # facing down toward target cell (cos(asp_start - down_az) >= 0.65) with dz >= 70 m
+    z_max_hi = z_blk.max(axis=(1, 3)).astype(np.float32)
+    sl_max_hi = sl_blk.max(axis=(1, 3)).astype(np.float32)
+    is_start_hi = (sl_max_hi >= 35.0) & (z_max_hi >= 1200.0) & (forest_hi < 0.45)
+    asp_rad_hi = np.deg2rad(asp_hi)
+    asp_sin = np.sin(asp_rad_hi)
+    asp_cos = np.cos(asp_rad_hi)
+
+    step_y = dy_m * fy
+    step_x = dx_m * fx
+    max_k = max(5, int(round(810.0 / (0.5 * (step_y + step_x)))))
+    runout_alpha_hi = np.zeros((ny, nx), dtype=np.float32)
+    rows_r = np.arange(ny, dtype=np.float64)[:, None]
+    cols_r = np.arange(nx, dtype=np.float64)[None, :]
+    for az_deg in range(0, 360, 22):
+        az = math.radians(az_deg)
+        dc_u, dr_u = math.sin(az), -math.cos(az)
+        down_az = math.radians((az_deg + 180.0) % 360.0)
+        ds, dc = math.sin(down_az), math.cos(down_az)
+        for k in range(1, max_k + 1):
+            dist_m = math.hypot(k * dc_u * step_x, k * dr_u * step_y)
+            rr = np.clip(np.rint(rows_r + dr_u * k).astype(int), 0, ny - 1)
+            cc = np.clip(np.rint(cols_r + dc_u * k).astype(int), 0, nx - 1)
+            dz = z_max_hi[rr, cc] - z_hi
+            facing = asp_sin[rr, cc] * ds + asp_cos[rr, cc] * dc
+            valid_up = is_start_hi[rr, cc] & (dz >= 70.0) & (facing >= 0.65)
+            if np.any(valid_up):
+                ang = np.degrees(np.arctan2(dz, max(dist_m, 1.0))).astype(np.float32)
+                runout_alpha_hi = np.where(valid_up & (ang > runout_alpha_hi), ang, runout_alpha_hi)
+
+    # Local TPI & directional Winstral Sx on hi-res grid
+    zp = np.pad(z_hi.astype(np.float64), 2, mode="edge")
+    tpi_hi = (z_hi - np.mean([zp[dr : dr + ny, dc : dc + nx] for dr in range(5) for dc in range(5)], axis=0)).astype(np.float32)
+
+    reg_mkeys = REGION_MASSIFS[region_name]
+    ref_wdir = float(np.mean([m_meta[k]["meteo"]["wind72_dir_from_deg"] for k in reg_mkeys]))
+    sx_secs = []
+    for off in (-15.0, 0.0, 15.0):
+        az = math.radians((ref_wdir + off) % 360.0)
+        dc_u, dr_u = math.sin(az), -math.cos(az)
+        max_a = np.full((ny, nx), -45.0, dtype=np.float64)
+        for k in range(1, 8):
+            dist_m = math.hypot(k * dc_u * step_x, k * dr_u * step_y)
+            rr = np.clip(np.rint(rows_r + dr_u * k).astype(int), 0, ny - 1)
+            cc = np.clip(np.rint(cols_r + dc_u * k).astype(int), 0, nx - 1)
+            ang = np.degrees(np.arctan2(z_hi[rr, cc] - z_hi, max(dist_m, 1.0)))
+            max_a = np.maximum(max_a, ang)
+        sx_secs.append(max_a)
+    sx_hi = np.mean(sx_secs, axis=0).astype(np.float32)
+
+    # Evaluate calibrated national NivoDiff on ~1.2 km coarse grid (only inside French BRA massifs!)
+    cy = max(60, min(220, ny // 8))
+    cx = max(50, min(260, nx // 8))
+    ry_c = np.linspace(0, ny - 1, cy).astype(int)
+    cx_c = np.linspace(0, nx - 1, cx).astype(int)
+    z_c = z_hi[np.ix_(ry_c, cx_c)].reshape(-1)
+    sl_c = sl_hi[np.ix_(ry_c, cx_c)].reshape(-1)
+    asp_c = asp_hi[np.ix_(ry_c, cx_c)].reshape(-1)
+    curv_c = curv_hi[np.ix_(ry_c, cx_c)].reshape(-1)
+    tpi_c = tpi_hi[np.ix_(ry_c, cx_c)].reshape(-1)
+    tri_c = tri_hi[np.ix_(ry_c, cx_c)].reshape(-1)
+    sx_c = sx_hi[np.ix_(ry_c, cx_c)].reshape(-1)
+    midx_c = midx_hi[np.ix_(ry_c, cx_c)].reshape(-1)
+    slopes_eff_c = np.clip(0.5 * 38.0 + 0.5 * sl_c, 32.0, 42.0).astype(np.float32)
+    n_c = cy * cx
+    valid_c = np.flatnonzero(midx_c < len(ALL_MASSIF_KEYS))
+
+    print(
+        f"  Grid {ny}x{nx} ({0.5*(step_y+step_x):.0f}m), inside BRA={100*inside_frac:.1f}%, "
+        f"forest>=50%={100*(forest_hi>=0.5).mean():.1f}%, runout>=26deg={100*(runout_alpha_hi>=26).mean():.1f}%, "
+        f"evaluating {len(valid_c)}/{n_c} coarse points...",
+        flush=True,
+    )
+
+    def _eval_coarse(is_d3: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        p9 = np.full(n_c, 0.088, dtype=np.float32)
+        ssk = np.full(n_c, 1.5, dtype=np.float32)
+        ac = np.full(n_c, 0.45, dtype=np.float32)
+        chunk = 2048
+        for s0 in range(0, len(valid_c), chunk):
+            sub_idx = valid_c[s0 : s0 + chunk]
+            ml = len(sub_idx)
+            profs_k: List[SnowProfile] = []
+            X_tw = np.zeros((ml, 15), dtype=np.float32)
+            X_bera = np.zeros((ml, 5), dtype=np.float32)
+            X_nat = np.full((ml, 5), np.nan, dtype=np.float32)
+            drift_k = np.zeros(ml, dtype=np.float32)
+            sn72_k = np.zeros(ml, dtype=np.float32)
+            lee_k = np.zeros(ml, dtype=np.float32)
+            d3_nat_shift = np.array([0.3567, 0.3567, 0.3567, 0.3567, 0.1625], dtype=np.float32)
+            for j, i in enumerate(sub_idx):
+                mk = ALL_MASSIF_KEYS[int(midx_c[i])]
+                mm = m_meta[mk]
+                mi = mm["meteo"]
+                zi = float(z_c[i])
+                se = 2100 if zi < 2300.0 else 2500
+                wdir = float(mi["wind72_dir_from_deg"])
+                asp8 = azimuth_to_aspect_8(float(asp_c[i]))
+                lee_i = compute_lee_alignment(float(asp_c[i]), wdir)
+                pmap = all_profs[mk]
+                base_p = pmap.get((se, ASPECT_TO_4[asp8]), next(iter(pmap.values())))
+                smap = all_stab.get(mk, {})
+                base_nat = smap.get((se, ASPECT_TO_4[asp8]))
+                if base_nat is None and smap:
+                    base_nat = next(iter(smap.values()))
+                if is_d3:
+                    profs_k.append(add_storm_slab(base_p, lee_i, float(sx_c[i])))
+                    sn24_i, sn72_i, vwmax_i, drift_i, ta_i = 18.0, 42.0, 14.0, 32.0, -5.0
+                    d_lvl = 3
+                    rmax_lvl = 3
+                    in_c = 1 if (lee_i > -0.15 or asp8 in {"N", "NE", "NW"}) else 0
+                    if base_nat is not None:
+                        X_nat[j] = base_nat + d3_nat_shift
+                else:
+                    profs_k.append(base_p)
+                    sn24_i = float(mi["snow24_mm"])
+                    sn72_i = max(float(mi["snow72_mm"]), 0.0)
+                    vwmax_i = float(mi["vw72_max"])
+                    drift_i = max(float(mi["wind_drift_idx"]), 0.0)
+                    ta_i = float(mi["ta24_mean"])
+                    d_lvl = mm["r1"] if zi < mm["alt"] else mm["r2"]
+                    rmax_lvl = mm["rmax"]
+                    in_c = 1 if asp8 in mm["crit"] else 0
+                    if base_nat is not None:
+                        X_nat[j] = base_nat
+                lee_k[j], drift_k[j], sn72_k[j] = lee_i, drift_i, sn72_i
+                X_tw[j] = [
+                    float(sl_c[i]), float(curv_c[i]), float(tpi_c[i]), float(tri_c[i]), zi,
+                    math.cos(math.radians(float(asp_c[i]))), math.sin(math.radians(float(asp_c[i]))),
+                    sn24_i, sn72_i, vwmax_i, drift_i, ta_i, lee_i, float(sx_c[i]), drift_i * max(lee_i, 0.0),
+                ]
+                X_bera[j] = [float(d_lvl), float(in_c), float(d_lvl * in_c), float(rmax_lvl), float(rmax_lvl - d_lvl)]
+            out = bundle.predict_grid(
+                profiles=profs_k,
+                slopes=slopes_eff_c[sub_idx],
+                X_tw_raw=X_tw,
+                wind_drift_raw=drift_k,
+                lee=lee_k,
+                sx=sx_c[sub_idx],
+                snow72_raw=sn72_k,
+                X_bera_raw=X_bera,
+                X_native_raw=X_nat,
+            )
+            p9[sub_idx] = out["p_b9_emp"]
+            trig = out["pred_b4"].trigger
+            dom = trig.dominant_layer_idx.detach().cpu().numpy()
+            ridx = np.arange(ml)
+            ssk[sub_idx] = trig.skier_stability_mean.detach().cpu().numpy()[ridx, dom]
+            ac[sub_idx] = trig.critical_crack_length.detach().cpu().numpy()[ridx, dom]
+        return (
+            _bilinear_resize(p9.reshape(cy, cx), ny, nx),
+            _bilinear_resize(ssk.reshape(cy, cx), ny, nx),
+            _bilinear_resize(ac.reshape(cy, cx), ny, nx),
+        )
+
+    p9_live_hi, ssk_live_hi, ac_live_hi = _eval_coarse(False)
+    p9_d3_hi, _, _ = _eval_coarse(True)
+
+    n_hi = ny * nx
+    buf = np.empty((n_hi, 12), dtype=np.uint8)
+    z_u16 = np.clip(np.rint(z_hi.reshape(-1)), 0, 65535).astype("<u2")
+    buf[:, 0] = (z_u16 & 0xFF).astype(np.uint8)
+    buf[:, 1] = ((z_u16 >> 8) & 0xFF).astype(np.uint8)
+    buf[:, 2] = np.clip(np.rint(sl_hi.reshape(-1)), 0, 90).astype(np.uint8)
+    buf[:, 3] = np.clip(np.rint(asp_hi.reshape(-1) / 2.0), 0, 180).astype(np.uint8)
+    buf[:, 4] = np.clip(np.rint(sx_hi.reshape(-1) + 40.0), 0, 80).astype(np.uint8)
+    buf[:, 5] = midx_hi.reshape(-1)
+    buf[:, 6] = np.clip(np.rint(p9_live_hi.reshape(-1) * 500.0), 0, 255).astype(np.uint8)
+    buf[:, 7] = np.clip(np.rint(p9_d3_hi.reshape(-1) * 500.0), 0, 255).astype(np.uint8)
+    buf[:, 8] = np.clip(np.rint(ssk_live_hi.reshape(-1) * 50.0), 0, 255).astype(np.uint8)
+    buf[:, 9] = np.clip(np.rint(ac_live_hi.reshape(-1) * 100.0), 0, 255).astype(np.uint8)
+    buf[:, 10] = np.clip(np.rint(forest_hi.reshape(-1) * 100.0), 0, 100).astype(np.uint8)
+    buf[:, 11] = np.clip(np.rint(runout_alpha_hi.reshape(-1)), 0, 60).astype(np.uint8)
+
+    bin_name = f"{region_name}_grid.bin"
+    bin_path = OUT_DIR / bin_name
+    bin_path.write_bytes(buf.tobytes())
+    print(f"  Saved {bin_path.name} ({bin_path.stat().st_size / 1e6:.2f} MB) in {time.perf_counter()-t0:.1f}s", flush=True)
+
+    return {
+        "key": region_name,
+        "file": bin_name,
+        "ny": int(ny),
+        "nx": int(nx),
+        "stride": 12,
+        "bounds": [lat_min, lat_max, lon_min, lon_max],
+        "step_m": round(0.5 * (step_y + step_x), 1),
+    }
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--force", action="store_true", help="Rebuild all regional *_grid.bin even if cached.")
+    args = parser.parse_args()
+
+    t_all = time.perf_counter()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    target_day = date.today()
+
+    meta_path = OUT_DIR / "france_meta.json"
+    prev_regions: Dict[str, Dict[str, Any]] = {}
+    if meta_path.exists():
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            prev_regions = {r["key"]: r for r in prev_meta.get("regions", []) if isinstance(r, dict) and "key" in r}
+        except Exception:
+            prev_regions = {}
+
+    ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_calibrated.pt"
+    calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_report.json"
+    if not ckpt_path.exists():
+        ckpt_path = ROOT / "data" / "processed" / "nivodiff_9y_calibrated.pt"
+        calib_path = ROOT / "data" / "processed" / "empirical_calibration_report.json"
+
+    print(f"Using calibrated checkpoint: {ckpt_path.name}", flush=True)
+    bundle = load_hybrid_live_bundle(ckpt_path)
+    calib = json.loads(calib_path.read_text(encoding="utf-8"))
+
+    print("1/3 Fetching live BRA + 72h AROME + SNOWPACK for all 36 French massifs...", flush=True)
+    bra_all = fetch_latest_bra_all36(target_day)
+    arome_all = fetch_live_arome_all36()
+    all_profs = ensure_live_snowpack_all36(target_day)
+
+    all_stab: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
+        mk: load_latest_live_stability(LIVE_SP_DIR, mk) for mk in ALL_MASSIF_KEYS
+    }
+    non_empty_s = [k for k, v in all_stab.items() if v]
+    for mk in ALL_MASSIF_KEYS:
+        if not all_stab.get(mk) and non_empty_s:
+            c0 = ALL_FRANCE_MASSIFS[mk]
+            nearest = min(
+                non_empty_s,
+                key=lambda k: (ALL_FRANCE_MASSIFS[k].lat - c0.lat) ** 2 + (ALL_FRANCE_MASSIFS[k].lon - c0.lon) ** 2,
+            )
+            all_stab[mk] = all_stab[nearest]
+    print(f"  Loaded native SNOWPACK stability for {len(non_empty_s)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
+
+    m_meta: Dict[str, Dict[str, Any]] = {}
+    for mk in ALL_MASSIF_KEYS:
+        cfg = ALL_FRANCE_MASSIFS[mk]
+        b = bra_all.get(mk, {})
+        met = arome_all.get(
+            mk,
+            {
+                "snow24_mm": 0.0, "snow72_mm": 0.0, "vw72_mean": 3.0, "vw72_max": 5.0,
+                "wind_drift_idx": 0.0, "wind72_dir_from_deg": 270.0, "ta24_mean": -2.0,
+            },
+        )
+        aspects = b.get("aspects") or list(ASPECTS_8)
+        m_meta[mk] = {
+            "key": mk,
+            "name": cfg.name,
+            "mountain": cfg.mountain,
+            "bera_code": cfg.bera_code,
+            "lat": round(cfg.lat_center, 4),
+            "lon": round(cfg.lon_center, 4),
+            "r1": int(b.get("r1", 2)),
+            "r2": int(b.get("r2", 2)),
+            "rmax": int(b.get("rmax", 2)),
+            "alt": int(b.get("alt", 2000)),
+            "loc1": b.get("loc1", ""),
+            "loc2": b.get("loc2", ""),
+            "date": b.get("date", target_day.isoformat()),
+            "date_validite": b.get("date_validite", ""),
+            "aspects": aspects,
+            "crit": set(aspects),
+            "snowline_n": int(b.get("snowline_n", 0)),
+            "snowline_s": int(b.get("snowline_s", 0)),
+            "accidentel": b.get("accidentel", ""),
+            "meteo": met,
+        }
+
+    print("2/3 Building 3 regional binary terrain+NivoDiff grids (Alps, Pyrenees, Corsica)...", flush=True)
+    regions_meta = []
+    for rname, rcfg in FRANCE_REGIONS.items():
+        rm = build_region_grid(rname, rcfg, m_meta, all_profs, all_stab, bundle, force_rebuild=args.force)
+        rm["fy"] = int(rcfg["fy"])
+        rm["fx"] = int(rcfg["fx"])
+        prev = prev_regions.get(rname, {})
+        for k in ("hr_file", "hr_ny", "hr_nx", "hr_fy", "hr_fx", "hr_step_m"):
+            if k in prev:
+                rm[k] = prev[k]
+        regions_meta.append(rm)
+
+    print("3/3 Writing france_meta.json...", flush=True)
+    latest_date = max((m["date"] for m in m_meta.values()), default=target_day.isoformat())
+    meta = {
+        "stride": 12,
+        "target_date": latest_date,
+        "bounds": [41.68, 46.42, -1.32, 9.30],
+        "regions": regions_meta,
+        "massifs": [
+            {
+                "key": m["key"],
+                "name": m["name"],
+                "mountain": m["mountain"],
+                "bera_code": m["bera_code"],
+                "lat": m["lat"],
+                "lon": m["lon"],
+                "r1": m["r1"],
+                "r2": m["r2"],
+                "rmax": m["rmax"],
+                "alt": m["alt"],
+                "loc1": m["loc1"],
+                "loc2": m["loc2"],
+                "date": m["date"],
+                "date_validite": m["date_validite"],
+                "aspects": m["aspects"],
+                "wind_dir": round(float(m["meteo"]["wind72_dir_from_deg"]), 0),
+                "vw": round(float(m["meteo"]["vw72_mean"]), 1),
+                "snow72": round(float(m["meteo"]["snow72_mm"]), 1),
+                "snowline_n": m["snowline_n"],
+                "snowline_s": m["snowline_s"],
+                "accidentel": m["accidentel"],
+            }
+            for m in m_meta.values()
+        ],
+        "calib": {
+            "n": calib["n_eval"],
+            "ece_cal": calib["b9_calibrated_nested_oof"]["ece"],
+            "brier_cal": calib["b9_calibrated_nested_oof"]["brier"],
+            "bins": [
+                [round(100 * b["pred_mean"], 1), round(100 * b["obs_rate"], 1), b["n"]]
+                for b in calib["b9_calibrated_nested_oof"]["bins"]
+            ],
+        },
+    }
+    meta_path = OUT_DIR / "france_meta.json"
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    total_mb = sum((OUT_DIR / r["file"]).stat().st_size for r in regions_meta) / 1e6
+    print(f"DONE! Saved All-France 36-massif grids ({total_mb:.2f} MB total) + {meta_path.name} in {time.perf_counter()-t_all:.1f}s!", flush=True)
+
+
+if __name__ == "__main__":
+    main()
