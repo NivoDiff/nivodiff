@@ -5,9 +5,11 @@ const fs = require("fs");
 const path = require("path");
 const { PNG } = require("pngjs");
 const { createBraManager, dangerForElevation, snowlineForAspect } = require("./bra_updater");
+const { createStatsTracker } = require("./stats");
 
 const app = express();
 app.use(express.json({ limit: "256kb" }));
+const stats = createStatsTracker();
 
 const DATA_DIR = path.join(__dirname, "data");
 const FRANCE_META_PATH = path.join(DATA_DIR, "france_meta.json");
@@ -478,7 +480,8 @@ function samplePoint(lat, lon, scen, group, tracked) {
   };
 }
 
-app.get("/api/meta", async (_req, res) => {
+app.get("/api/meta", async (req, res) => {
+  stats.record("open", req);
   if (bra.state.lastSuccessMs === 0) {
     await Promise.race([
       bra.refreshNow({ force: false }).catch(() => {}),
@@ -533,6 +536,7 @@ app.post("/api/bra/refresh", async (_req, res) => {
 });
 
 app.get("/api/inspect", (req, res) => {
+  stats.record("inspect", req);
   bra.maybeTriggerBackgroundRefresh();
   const lat = parseFloat(req.query.lat);
   const lon = parseFloat(req.query.lon);
@@ -564,6 +568,7 @@ function haversineKm(lat1, lon1, lat2, lon2) {
 }
 
 app.post("/api/route", (req, res) => {
+  stats.record("route", req);
   bra.maybeTriggerBackgroundRefresh();
   const rawPts = Array.isArray(req.body?.points) ? req.body.points : [];
   if (rawPts.length < 2 || rawPts.length > 400) {
@@ -1055,22 +1060,39 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
   return res.send(outBuf);
 });
 
+app.use((req, _res, next) => {
+  if (req.method === "GET" && (req.path === "/" || req.path === "/index.html")) {
+    stats.record("page", req);
+  }
+  next();
+});
+
 app.use(express.static(path.join(__dirname, "public")));
 
 const port = Number(process.env.PORT || 8080);
 const host = process.env.K_SERVICE ? "0.0.0.0" : "127.0.0.1";
 if (require.main === module) {
-  app.listen(port, host, () => {
+  const server = app.listen(port, host, () => {
     console.log(
       `NivoDiff France (${REGIONS.length} regions, ${META.massifs.length} massifs) running at http://localhost:${port}`
     );
     bra.refreshNow({ force: false }).catch(() => {});
+    stats.start();
   });
+  const shutdown = () => {
+    stats.stop();
+    stats.flush().finally(() => {
+      server.close(() => process.exit(0));
+    });
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
 }
 
 module.exports = {
   app,
   bra,
+  stats,
   REGIONS,
   samplePoint,
   aspectCritWeight,

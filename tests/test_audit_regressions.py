@@ -402,6 +402,36 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
       assert.deepStrictEqual(rt[1], rt[3]);
       assert.strictEqual(isTraceClosedAtStart(rt), true);
 
+      // Anonymous stats tracker (zero raw IP, bot filter, referer sanitization, daily rotation)
+      const { createStatsTracker, isBot, sanitizeRefererKey, dailyVisitorHash } = require("./stats");
+      assert.strictEqual(isBot("curl/8.5.0"), true);
+      assert.strictEqual(isBot("GoogleHC/1.0"), true);
+      assert.strictEqual(isBot(""), true);
+      assert.strictEqual(isBot("Mozilla/5.0 (iPhone) Mobile/15E148"), false);
+      assert.strictEqual(sanitizeRefererKey("https://skitour.fr/forums/1"), "ref_skitour_fr");
+      assert.strictEqual(sanitizeRefererKey("https://www.camptocamp.org/outings"), "ref_camptocamp_org");
+      assert.strictEqual(sanitizeRefererKey("https://nivodiff.cloud.run/"), null);
+      assert.notStrictEqual(
+        dailyVisitorHash("2026-12-18", "1.2.3.4", "UA"),
+        dailyVisitorHash("2026-12-19", "1.2.3.4", "UA")
+      );
+      const st = createStatsTracker({ enabled: false });
+      const d = new Date("2026-12-18T13:15:00Z");
+      const reqMob = {
+        headers: {
+          "user-agent": "Mozilla/5.0 iPhone Mobile",
+          "x-forwarded-for": "203.0.113.9",
+          referer: "https://skitour.fr/forums/9",
+        },
+      };
+      assert.strictEqual(st.record("page", reqMob, d), true);
+      assert.strictEqual(st.record("open", reqMob, d), true);
+      assert.strictEqual(st.record("inspect", reqMob, d), true);
+      assert.strictEqual(st.record("route", reqMob, d), true);
+      const payloadStr = JSON.stringify(st._buildCommitPayload("2026-12-18", st._pending.get("2026-12-18")));
+      assert.ok(!payloadStr.includes("203.0.113.9"));
+      assert.ok(payloadStr.includes("ref_skitour_fr") && payloadStr.includes("h_13") && payloadStr.includes("mobile"));
+
       console.log("ALL_NODE_TESTS_OK");
     })().catch((err) => {
       console.error(err);
