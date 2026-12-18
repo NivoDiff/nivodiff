@@ -656,7 +656,7 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
     return res.send(EMPTY_TILE_PNG);
   }
 
-  const layer = req.query.layer === "combined" ? "combined" : "nivodiff";
+  const layer = "nivodiff";
   const isD3 = req.query.scen === "d3";
   const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.query.group)
     ? req.query.group
