@@ -56,11 +56,18 @@ class ThinSpotIntegrator(nn.Module):
         n_quadrature: int = 9,
         base_sigma: float = 0.25,
         learn_terrain_variability: bool = True,
+        use_ski_penetration: bool = False,
+        use_depth_window: bool = False,
+        learn_cohesion_gate: bool = False,
+        gamma_thin_init: float = 0.65,
     ) -> None:
         super().__init__()
         self.terrain_dim = terrain_dim
         self.n_quadrature = n_quadrature
         self.learn_terrain_variability = learn_terrain_variability and terrain_dim > 0
+        self.use_ski_penetration = use_ski_penetration
+        self.use_depth_window = use_depth_window
+        self.learn_cohesion_gate = learn_cohesion_gate
 
         # Precompute Gauss-Hermite nodes x_q and normalized weights w_q for Z ~ N(0, 1):
         #   E[g(Z)] = sum_q w_q * g(sqrt(2) * x_q),  w_q = weight_GH / sqrt(pi)
@@ -71,10 +78,6 @@ class ThinSpotIntegrator(nn.Module):
         self.register_buffer("z_weights", z_weights)  # [Q]
 
         # Learnable calibration scalars for smooth physical transition thresholds
-        # Anchored to well-known snow-science thresholds:
-        #   - S_sk critical threshold ~ 1.0 - 1.2 (log S_sk ~ 0.1)
-        #   - a_c critical threshold ~ 0.38 m (Richter 2019 / Reuter 2015)
-        #   - S_nat critical threshold ~ 1.0 (log S_nat ~ 0.0)
         self.alpha_init = nn.Parameter(torch.tensor(3.5))
         self.c_init = nn.Parameter(torch.tensor(0.10))
         self.alpha_prop = nn.Parameter(torch.tensor(3.2))
@@ -87,10 +90,16 @@ class ThinSpotIntegrator(nn.Module):
 
         # Base log-thickness spatial variability sigma (e.g., 0.25 -> ~25% slab depth CV)
         self.base_log_sigma = nn.Parameter(torch.tensor(float(np.log(base_sigma))))
-        # Overburden-sintering spatial coupling exponent gamma_thin (Lehning 2004 / Schweizer 2003):
-        # shallower thin spots (m < 1) experience stronger temperature gradients and less sintering,
-        # scaling local weak-layer strength as tau_p(m) = tau_p0 * m^gamma_thin.
-        self.gamma_thin = nn.Parameter(torch.tensor(0.65))
+        # Overburden-sintering spatial coupling exponent gamma_thin (set 0 when overburden sintering
+        # is already active in constitutive.py to avoid double-counting).
+        self.gamma_thin = nn.Parameter(torch.tensor(float(gamma_thin_init)))
+
+        if self.learn_cohesion_gate:
+            self.log_min_cohesive_e = nn.Parameter(torch.tensor(float(np.log(4.5e5))))
+            self.cohesion_sharpness = nn.Parameter(torch.tensor(1.5))
+        else:
+            self.log_min_cohesive_e = None
+            self.cohesion_sharpness = None
 
         if self.learn_terrain_variability:
             self.terrain_net = nn.Sequential(
@@ -164,11 +173,21 @@ class ThinSpotIntegrator(nn.Module):
             mask=batch.mask,
             slope_deg=slope_deg,
             thickness_scale=1.0,
+            use_ski_penetration=self.use_ski_penetration,
+            use_depth_window=self.use_depth_window,
         )
+        if self.log_min_cohesive_e is not None and self.cohesion_sharpness is not None:
+            min_e: float | torch.Tensor = torch.exp(torch.clamp(self.log_min_cohesive_e, min=8.0, max=17.0))
+            c_sharp: float | torch.Tensor = torch.clamp(self.cohesion_sharpness, min=0.1, max=6.0)
+        else:
+            min_e = 4.5e5
+            c_sharp = 2.0
         anticrack = compute_critical_crack_length(
             slab=slab_ambient,
             shear_strength=constit.shear_strength,
             wl_compliance=constit.wl_compliance,
+            min_cohesive_modulus=min_e,
+            cohesion_sharpness=c_sharp,
         )
 
         alpha_init = torch.clamp(self.alpha_init, min=0.5, max=12.0)
@@ -213,6 +232,7 @@ class ThinSpotIntegrator(nn.Module):
             mask=batch.mask.unsqueeze(1).expand(bsz, q_pts, n_layers),
             slope_deg=slope_deg.unsqueeze(1).expand(bsz, q_pts),
             thickness_scale=m_nodes.unsqueeze(-1),  # [B, Q, 1]
+            use_ski_penetration=self.use_ski_penetration,
         )
 
         log_ssk_q = torch.log(torch.clamp(slab_q.skier_stability, min=1.0e-4))

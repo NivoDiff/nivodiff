@@ -101,8 +101,9 @@ def compute_analytical_fracture_features(
     lee: np.ndarray,
     sx: np.ndarray,
     snow72_raw: np.ndarray,
+    use_richter_fwl: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Run zero-parameter analytical B3 v4 physics to extract strictly leak-free fracture features."""
+    """Run zero-parameter analytical physics to extract strictly leak-free fracture features."""
     m_b3 = DiffFractureSlabModel(
         terrain_dim=0,
         n_quadrature=5,
@@ -110,6 +111,7 @@ def compute_analytical_fracture_features(
         learnable_constitutive=False,
         use_wind_slab=True,
         use_overburden_sintering=True,
+        use_richter_fwl=use_richter_fwl,
     )
     m_b3.eval()
     batch = collate_profiles(profiles)
@@ -129,7 +131,7 @@ def compute_analytical_fracture_features(
 
 @dataclass
 class HybridLiveBundle:
-    """Bundled live forecaster models: B4 (diff physics), B8 (Hybrid), B9 (BERA + Hybrid),
+    """Bundled live forecaster models (differentiable physics + hybrid GBDTs),
     plus strictly monotonic OOF Platt calibrators mapping scores to empirical probabilities.
     """
 
@@ -139,6 +141,9 @@ class HybridLiveBundle:
     b8_gbdt: Optional[Any] = None
     b9_gbdt: Optional[Any] = None
     uses_native_stability: bool = False
+    uses_surface_kinematics: bool = False
+    uses_weac3: bool = False
+    uses_richter_in_analytical: bool = False
     b1_scaler: Optional[Any] = None
     b1_logreg: Optional[Any] = None
     b8_calibrator: Optional[Any] = None
@@ -158,8 +163,9 @@ class HybridLiveBundle:
         snow72_raw: np.ndarray,
         X_bera_raw: Optional[np.ndarray] = None,
         X_native_raw: Optional[np.ndarray] = None,
+        X_kin_raw: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
-        """Run B4, B8 (0% BERA), and B9 (BERA + Hybrid) + empirical probabilities on a slope grid."""
+        """Run differentiable physics + hybrid models + empirical probabilities on a slope grid."""
         batch = collate_profiles(profiles)
         tw_scaled = (X_tw_raw.astype(np.float32) - self.scaler_mean) / np.maximum(self.scaler_scale, 1e-6)
         with torch.no_grad():
@@ -184,6 +190,7 @@ class HybridLiveBundle:
                 lee=lee,
                 sx=sx,
                 snow72_raw=snow72_raw,
+                use_richter_fwl=self.uses_richter_in_analytical,
             )
             parts = [X_snow, X_tw_raw.astype(np.float32), X_phys_b3]
             if self.uses_native_stability:
@@ -191,6 +198,17 @@ class HybridLiveBundle:
                     parts.append(X_native_raw.astype(np.float32))
                 else:
                     parts.append(np.full((len(profiles), 5), np.nan, dtype=np.float32))
+            if self.uses_surface_kinematics:
+                if X_kin_raw is not None:
+                    parts.append(X_kin_raw.astype(np.float32))
+                else:
+                    from nivodiff.data.native_stability import compute_ski_penetration_from_profile
+                    kin_fb = np.full((len(profiles), 2), np.nan, dtype=np.float32)
+                    kin_fb[:, 1] = [compute_ski_penetration_from_profile(p) for p in profiles]
+                    parts.append(kin_fb)
+            if self.uses_weac3:
+                from nivodiff.physics.anticrack import compute_weac_mixed_mode_features
+                parts.append(compute_weac_mixed_mode_features(profiles, slopes))
             X_hyb = np.hstack(parts).astype(np.float32)
 
         if self.b8_gbdt is not None and X_hyb is not None:

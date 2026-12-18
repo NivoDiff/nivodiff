@@ -25,7 +25,11 @@ import tifffile
 from nivodiff.data.bera import fetch_bera_day, parse_bera_xml
 from nivodiff.data.massif_polygons import rasterize_massif_grid
 from nivodiff.data.massifs import ALL_FRANCE_MASSIFS, ASPECTS_8
-from nivodiff.data.native_stability import load_latest_live_stability
+from nivodiff.data.native_stability import (
+    compute_ski_penetration_from_profile,
+    load_latest_live_kinematics,
+    load_latest_live_stability,
+)
 from nivodiff.data.snowpack_io import SnowProfile
 from nivodiff.data.snowpack_runner import (
     OPEN_METEO_HOURLY_VARS,
@@ -400,6 +404,7 @@ def build_region_grid(
     all_stab: Dict[str, Dict[Tuple[int, str], np.ndarray]],
     bundle: Any,
     force_rebuild: bool = False,
+    all_kin: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     lat_min, lat_max, lon_min, lon_max = cfg["bounds"]
@@ -497,6 +502,8 @@ def build_region_grid(
 
     reg_mkeys = REGION_MASSIFS[region_name]
     ref_wdir = float(np.mean([m_meta[k]["meteo"]["wind72_dir_from_deg"] for k in reg_mkeys]))
+    rows_r = np.arange(ny, dtype=np.float64)[:, None]
+    cols_r = np.arange(nx, dtype=np.float64)[None, :]
     sx_secs = []
     for off in (-15.0, 0.0, 15.0):
         az = math.radians((ref_wdir + off) % 360.0)
@@ -547,6 +554,7 @@ def build_region_grid(
             X_tw = np.zeros((ml, 15), dtype=np.float32)
             X_bera = np.zeros((ml, 5), dtype=np.float32)
             X_nat = np.full((ml, 5), np.nan, dtype=np.float32)
+            X_kin = np.full((ml, 2), np.nan, dtype=np.float32)
             drift_k = np.zeros(ml, dtype=np.float32)
             sn72_k = np.zeros(ml, dtype=np.float32)
             lee_k = np.zeros(ml, dtype=np.float32)
@@ -566,14 +574,26 @@ def build_region_grid(
                 base_nat = smap.get((se, ASPECT_TO_4[asp8]))
                 if base_nat is None and smap:
                     base_nat = next(iter(smap.values()))
+                kmap = (all_kin or {}).get(mk, {})
+                base_kin = kmap.get((se, ASPECT_TO_4[asp8]))
+                if base_kin is None and kmap:
+                    base_kin = next(iter(kmap.values()))
                 if is_d3:
-                    profs_k.append(add_storm_slab(base_p, lee_i, float(sx_c[i])))
+                    prof_d3 = add_storm_slab(base_p, lee_i, float(sx_c[i]))
+                    profs_k.append(prof_d3)
                     sn24_i, sn72_i, vwmax_i, drift_i, ta_i = 18.0, 42.0, 14.0, 32.0, -5.0
                     d_lvl = 3
                     rmax_lvl = 3
                     in_c = 1 if (lee_i > -0.15 or asp8 in {"N", "NE", "NW"}) else 0
                     if base_nat is not None:
                         X_nat[j] = base_nat + d3_nat_shift
+                    pk_d3 = compute_ski_penetration_from_profile(prof_d3)
+                    visc_d3 = (
+                        float(np.clip(max(float(base_kin[0]) + 0.55, 1.05), 0.1, 1.8))
+                        if (base_kin is not None and np.isfinite(base_kin[0]))
+                        else 1.13
+                    )
+                    X_kin[j] = [visc_d3, pk_d3]
                 else:
                     profs_k.append(base_p)
                     sn24_i = float(mi["snow24_mm"])
@@ -586,6 +606,10 @@ def build_region_grid(
                     in_c = 1 if asp8 in mm["crit"] else 0
                     if base_nat is not None:
                         X_nat[j] = base_nat
+                    if base_kin is not None:
+                        X_kin[j] = base_kin
+                    else:
+                        X_kin[j] = [np.nan, compute_ski_penetration_from_profile(base_p)]
                 lee_k[j], drift_k[j], sn72_k[j] = lee_i, drift_i, sn72_i
                 X_tw[j] = [
                     float(sl_c[i]), float(curv_c[i]), float(tpi_c[i]), float(tri_c[i]), zi,
@@ -603,6 +627,7 @@ def build_region_grid(
                 snow72_raw=sn72_k,
                 X_bera_raw=X_bera,
                 X_native_raw=X_nat,
+                X_kin_raw=X_kin,
             )
             p9[sub_idx] = out["p_b9_emp"]
             trig = out["pred_b4"].trigger
@@ -741,8 +766,11 @@ def main() -> None:
         except Exception:
             prev_regions = {}
 
-    ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_calibrated.pt"
-    calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_report.json"
+    ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v3_calibrated.pt"
+    calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v3_report.json"
+    if not ckpt_path.exists():
+        ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_calibrated.pt"
+        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_report.json"
     if not ckpt_path.exists():
         ckpt_path = ROOT / "data" / "processed" / "nivodiff_9y_calibrated.pt"
         calib_path = ROOT / "data" / "processed" / "empirical_calibration_report.json"
@@ -765,10 +793,26 @@ def main() -> None:
             c0 = ALL_FRANCE_MASSIFS[mk]
             nearest = min(
                 non_empty_s,
-                key=lambda k: (ALL_FRANCE_MASSIFS[k].lat - c0.lat) ** 2 + (ALL_FRANCE_MASSIFS[k].lon - c0.lon) ** 2,
+                key=lambda k: (ALL_FRANCE_MASSIFS[k].lat_center - c0.lat_center) ** 2
+                + (ALL_FRANCE_MASSIFS[k].lon_center - c0.lon_center) ** 2,
             )
             all_stab[mk] = all_stab[nearest]
     print(f"  Loaded native SNOWPACK stability for {len(non_empty_s)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
+
+    all_kin: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
+        mk: load_latest_live_kinematics(LIVE_SP_DIR, mk) for mk in ALL_MASSIF_KEYS
+    }
+    non_empty_k = [k for k, v in all_kin.items() if v]
+    for mk in ALL_MASSIF_KEYS:
+        if not all_kin.get(mk) and non_empty_k:
+            c0 = ALL_FRANCE_MASSIFS[mk]
+            nearest = min(
+                non_empty_k,
+                key=lambda k: (ALL_FRANCE_MASSIFS[k].lat_center - c0.lat_center) ** 2
+                + (ALL_FRANCE_MASSIFS[k].lon_center - c0.lon_center) ** 2,
+            )
+            all_kin[mk] = all_kin[nearest]
+    print(f"  Loaded live SNOWPACK kinematics for {len(non_empty_k)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
 
     m_meta: Dict[str, Dict[str, Any]] = {}
     for mk in ALL_MASSIF_KEYS:
@@ -808,7 +852,9 @@ def main() -> None:
     print("2/3 Building 3 regional binary terrain+NivoDiff grids (Alps, Pyrenees, Corsica)...", flush=True)
     regions_meta = []
     for rname, rcfg in FRANCE_REGIONS.items():
-        rm = build_region_grid(rname, rcfg, m_meta, all_profs, all_stab, bundle, force_rebuild=args.force)
+        rm = build_region_grid(
+            rname, rcfg, m_meta, all_profs, all_stab, bundle, force_rebuild=args.force, all_kin=all_kin
+        )
         rm["fy"] = int(rcfg["fy"])
         rm["fx"] = int(rcfg["fx"])
         prev = prev_regions.get(rname, {})
@@ -819,8 +865,10 @@ def main() -> None:
 
     print("3/3 Writing france_meta.json...", flush=True)
     latest_date = max((m["date"] for m in m_meta.values()), default=target_day.isoformat())
+    cal_blk = calib.get("calibration_nested_2a_bra") or calib["b9_calibrated_nested_oof"]
     meta = {
         "stride": 12,
+        "model_version": calib.get("version", "NivoDiff v3"),
         "target_date": latest_date,
         "bounds": [41.68, 46.42, -1.32, 9.30],
         "regions": regions_meta,
@@ -852,11 +900,11 @@ def main() -> None:
         ],
         "calib": {
             "n": calib["n_eval"],
-            "ece_cal": calib["b9_calibrated_nested_oof"]["ece"],
-            "brier_cal": calib["b9_calibrated_nested_oof"]["brier"],
+            "ece_cal": cal_blk["ece"],
+            "brier_cal": cal_blk["brier"],
             "bins": [
                 [round(100 * b["pred_mean"], 1), round(100 * b["obs_rate"], 1), b["n"]]
-                for b in calib["b9_calibrated_nested_oof"]["bins"]
+                for b in cal_blk["bins"]
             ],
         },
     }

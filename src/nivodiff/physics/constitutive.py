@@ -111,26 +111,43 @@ def shear_strength_prior(
     return tau_base
 
 
+def richter_weak_layer_compliance(
+    density: torch.Tensor,
+    grain_size: torch.Tensor,
+) -> torch.Tensor:
+    """Richter et al. (2019, The Cryosphere 13, 3353-3366) weak-layer factor F_wl [m Pa^-1].
+
+    Calibrated on 157 PSTs (reducing NRMSE from 1.80 to 0.28):
+        F_wl = 4.66e-9 * ((rho_wl / rho_ice) * (gs_wl / gs_0))^(-2.12)
+    with rho_ice = 917 kg m^-3 and gs_0 = 0.00125 m (1.25 mm). Larger faceted/hoar grains
+    yield smaller F_wl and thus shorter critical crack length a_c (easier propagation).
+    """
+    arg = torch.clamp((density / RHO_ICE) * (grain_size / 1.25e-3), min=0.01, max=5.0)
+    return 4.66e-9 * torch.pow(arg, -2.12)
+
+
 def weak_layer_compliance_prior(
     thickness: torch.Tensor,
     density: torch.Tensor,
     grain_type: torch.Tensor,
     grain_size: torch.Tensor,
+    use_richter_fwl: bool = True,
 ) -> torch.Tensor:
     """Effective weak-layer compliance C_wl0 = D_wl_ref / G_wl [m Pa^-1].
 
-    Following Richter et al. (2019), numerical snowpack models split uniform weak strata into
-    arbitrary 1-3 cm finite elements; using a fixed physical collapse-zone scale D_WL_REF = 0.03 m
-    guarantees strict mesh-refinement invariance while modulating G_wl by grain type, size, and density.
+    Defaults to the empirical Richter et al. (2019) parameterization (``use_richter_fwl=True``),
+    which is decoupled from numerical element mesh thickness. Set ``use_richter_fwl=False`` only
+    for loading legacy v2 checkpoints.
     """
     del thickness  # intentionally decoupled from numerical element mesh thickness
+    if use_richter_fwl:
+        return richter_weak_layer_compliance(density, grain_size)
     device, dtype = density.device, density.dtype
     c_tbl = torch.tensor(_WL_COMPLIANCE_BY_TYPE, device=device, dtype=dtype)
     gt = grain_type.clamp(0, NUM_GRAIN_TYPES - 1)
 
     gs_ratio = torch.pow(torch.clamp(grain_size / 1.0e-3, min=0.3, max=8.0), 0.35)
     rel_rho = torch.clamp(density / 180.0, min=0.35, max=3.0)
-    # Lower density & larger persistent grains -> more compliant weak layer (smaller G_wl)
     g_wl_eff = G_WL_REF * torch.pow(rel_rho, 0.6) / (c_tbl[gt] * gs_ratio)
     return D_WL_REF / torch.clamp(g_wl_eff, min=3.0e4, max=5.0e6)
 
@@ -172,7 +189,7 @@ class ResidualMLP(nn.Module):
 class SnowConstitutiveModel(nn.Module):
     """Physics-anchored constitutive laws with optional learnable neural residuals.
 
-    Set ``learnable=False`` to obtain the exact analytical physics baseline (B3).
+    Set ``learnable=False`` to obtain the exact analytical physics baseline.
     """
 
     def __init__(
@@ -181,10 +198,12 @@ class SnowConstitutiveModel(nn.Module):
         hidden_dim: int = 32,
         max_abs_log_delta: float = 1.5,
         use_overburden_sintering: bool = True,
+        use_richter_fwl: bool = True,
     ) -> None:
         super().__init__()
         self.learnable = learnable
         self.use_overburden_sintering = use_overburden_sintering
+        self.use_richter_fwl = use_richter_fwl
         if learnable:
             self.sinter_beta = nn.Parameter(torch.tensor(_SINTER_BETA_DEFAULT))
         else:
@@ -234,7 +253,8 @@ class SnowConstitutiveModel(nn.Module):
             sinter_beta=sinter_beta,
         )
         cwl0 = weak_layer_compliance_prior(
-            batch.thickness, batch.density, batch.grain_type, batch.grain_size
+            batch.thickness, batch.density, batch.grain_type, batch.grain_size,
+            use_richter_fwl=self.use_richter_fwl,
         )
 
         if self.learnable and self.res_E is not None:

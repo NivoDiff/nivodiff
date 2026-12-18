@@ -201,14 +201,18 @@ def load_hybrid_live_bundle(ckpt_path: Path):
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     model = DiffFractureSlabModel(
         terrain_dim=int(ckpt["terrain_dim"]),
-        n_quadrature=5,
+        n_quadrature=int(ckpt.get("n_quadrature", 5)),
         base_sigma=0.25,
         learnable_constitutive=True,
-        learn_terrain_variability=True,
+        learn_terrain_variability=bool(ckpt.get("learn_terrain_variability", True)),
         use_wind_slab=True,
-        use_overburden_sintering=True,
-        hidden_dim=24,
-        max_abs_log_delta=1.2,
+        use_overburden_sintering=bool(ckpt.get("use_overburden_sintering", True)),
+        use_richter_fwl=bool(ckpt.get("use_richter_fwl", False)),
+        use_ski_penetration=bool(ckpt.get("use_ski_penetration", False)),
+        use_depth_window=bool(ckpt.get("use_depth_window", False)),
+        learn_cohesion_gate=bool(ckpt.get("learn_cohesion_gate", False)),
+        hidden_dim=int(ckpt.get("hidden_dim", 24)),
+        max_abs_log_delta=float(ckpt.get("max_abs_log_delta", 1.2)),
     )
     model.load_state_dict(ckpt["model_state"])
     model.eval()
@@ -221,6 +225,9 @@ def load_hybrid_live_bundle(ckpt_path: Path):
         b8_gbdt=ckpt.get("b8_gbdt"),
         b9_gbdt=ckpt.get("b9_gbdt"),
         uses_native_stability=bool(ckpt.get("uses_native_stability", False)),
+        uses_surface_kinematics=bool(ckpt.get("uses_surface_kinematics", False)),
+        uses_weac3=bool(ckpt.get("uses_weac3", False)),
+        uses_richter_in_analytical=bool(ckpt.get("uses_richter_in_analytical", False)),
         b1_scaler=ckpt.get("b1_scaler"),
         b1_logreg=ckpt.get("b1_logreg"),
         b8_calibrator=b8_cal,

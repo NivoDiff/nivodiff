@@ -247,4 +247,51 @@ def test_thermal_softening_near_zero_c() -> None:
     assert slab.skier_stability[1, 2] < slab.skier_stability[0, 2]
 
 
+def test_richter_2019_fwl_grain_size_monotonicity() -> None:
+    """Larger weak-layer grains must decrease Richter (2019) F_wl and critical crack length a_c."""
+    from nivodiff.physics.constitutive import richter_weak_layer_compliance
+
+    rho = torch.tensor([180.0, 180.0, 180.0])
+    gs = torch.tensor([0.5e-3, 1.25e-3, 3.0e-3])
+    fwl = richter_weak_layer_compliance(rho, gs)
+    assert fwl[0] > fwl[1] > fwl[2]
+    assert fwl[2] < 0.05 * fwl[0]
+    assert abs(float(fwl[1]) - 1.47e-7) / 1.47e-7 < 0.05
+
+
+def test_ski_penetration_and_weac3_and_v3_core() -> None:
+    """Verify Schweizer (2006) P_k, WEAC3 mixed-mode features, and v3 DiffFractureSlabModel gradients."""
+    from nivodiff.physics.anticrack import compute_weac_mixed_mode_features
+    from nivodiff.physics.slab_mechanics import compute_ski_penetration_depth
+
+    soft = make_archetype_profile("soft_loose_over_facets")
+    hard = make_archetype_profile("well_bonded_spring_dry")
+    batch = collate_profiles([soft, hard])
+    pk = compute_ski_penetration_depth(batch.thickness, batch.density, batch.mask)
+    assert pk[0, 0] > pk[1, 0] + 0.05
+
+    weac3 = compute_weac_mixed_mode_features([soft, hard], np.array([38.0, 38.0]))
+    assert weac3.shape == (2, 3)
+    assert np.isfinite(weac3).all()
+
+    m_v3 = DiffFractureSlabModel(
+        terrain_dim=4,
+        n_quadrature=5,
+        learnable_constitutive=True,
+        learn_terrain_variability=False,
+        use_overburden_sintering=False,
+        use_richter_fwl=True,
+        use_ski_penetration=True,
+        use_depth_window=True,
+        learn_cohesion_gate=True,
+        hidden_dim=16,
+    )
+    pred = m_v3(batch, torch.tensor([38.0, 38.0]), terrain_features=torch.zeros((2, 4)))
+    assert torch.isfinite(pred.prob).all()
+    assert (pred.prob >= 0.0).all() and (pred.prob <= 1.0).all()
+    pred.prob.sum().backward()
+    assert m_v3.integrator.log_min_cohesive_e is not None
+    assert m_v3.integrator.log_min_cohesive_e.grad is not None
+
+
 

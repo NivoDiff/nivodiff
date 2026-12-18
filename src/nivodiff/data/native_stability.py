@@ -200,3 +200,192 @@ def load_latest_live_stability(live_snowpack_dir: Path, massif_key: str) -> Dict
                 continue
             out[(elev, asp4)] = parse_latest_pro_stability(pro_files[0])
     return out
+
+
+SURFACE_KINEMATICS_COLS: Tuple[str, ...] = (
+    "SNOWPACK_visc_top40",
+    "SNOWPACK_Pk_m",
+)
+
+
+def compute_ski_penetration_from_profile(prof) -> float:
+    """Compute Schweizer et al. (2006) ski penetration depth P_k = 34.6 / rho_30 [m] from a SnowProfile."""
+    if prof is None or len(prof.thickness) == 0:
+        return float("nan")
+    h = np.maximum(np.asarray(prof.thickness, dtype=np.float64), 1e-3)
+    rho = np.asarray(prof.density, dtype=np.float64)
+    z_bot = np.cumsum(h)
+    z_top = z_bot - h
+    w30 = np.clip(np.minimum(z_bot, 0.30) - np.minimum(z_top, 0.30), 0.0, 0.30)
+    w_sum = float(np.sum(w30))
+    rho_30 = float(np.sum(w30 * rho) / w_sum) if w_sum > 1e-3 else float(rho[0])
+    if not np.isfinite(rho_30) or rho_30 <= 0.0:
+        return float("nan")
+    return float(np.clip(34.6 / max(rho_30, 50.0), 0.02, 0.50))
+
+
+def _compute_kinematics_from_arrays(
+    h_raw: Optional[np.ndarray],
+    rho_raw: Optional[np.ndarray],
+    visc_raw: Optional[np.ndarray],
+) -> Tuple[float, float]:
+    """Return ``(log1p(max |eps_v| in top 40 cm), Pk [m])`` from bottom-to-top SNOWPACK .pro arrays."""
+    if h_raw is None or rho_raw is None or len(rho_raw) == 0:
+        return (float("nan"), float("nan"))
+    n_elem = len(rho_raw)
+    if len(h_raw) == n_elem + 1:
+        valid = h_raw[1:] > 0.0
+        if not np.any(valid):
+            return (float("nan"), float("nan"))
+        h_m = np.diff(h_raw)[valid] * 1e-2
+    elif len(h_raw) >= n_elem:
+        eh = h_raw[:n_elem]
+        valid = eh > 0.0
+        if not np.any(valid):
+            return (float("nan"), float("nan"))
+        h_m = np.diff(np.concatenate([[0.0], eh[valid]])) * 1e-2
+    else:
+        return (float("nan"), float("nan"))
+
+    h_tb = np.maximum(h_m[::-1], 1e-3)
+    rho_tb = rho_raw[:n_elem][valid][::-1]
+    rho_tb = np.where((rho_tb > 0.0) & np.isfinite(rho_tb), rho_tb, 200.0)
+    z_bot = np.cumsum(h_tb)
+    z_top = z_bot - h_tb
+
+    w30 = np.clip(np.minimum(z_bot, 0.30) - np.minimum(z_top, 0.30), 0.0, 0.30)
+    w_sum = float(np.sum(w30))
+    rho_30 = float(np.sum(w30 * rho_tb) / w_sum) if w_sum > 1e-3 else float(rho_tb[0])
+    pk = float(np.clip(34.6 / max(rho_30, 50.0), 0.02, 0.50))
+
+    visc_val = float("nan")
+    if visc_raw is not None and len(visc_raw) >= n_elem:
+        v_tb = visc_raw[:n_elem][valid][::-1]
+        v_tb = np.where(v_tb <= -900.0, np.nan, np.abs(v_tb))
+        ok = (z_top <= 0.40) & np.isfinite(v_tb)
+        if np.any(ok):
+            visc_val = float(np.log1p(np.max(v_tb[ok])))
+    return (visc_val, pk)
+
+
+def _parse_csv_floats(line: str) -> Optional[np.ndarray]:
+    parts = line.strip().split(",")
+    if len(parts) <= 2:
+        return None
+    try:
+        return np.fromiter((float(x) for x in parts[2:]), dtype=np.float32)
+    except ValueError:
+        return None
+
+
+def _parse_pro_kinematics_worker(task: Tuple[str, set[str]]) -> Dict[Tuple[str, str], Tuple[float, float]]:
+    pro_path, target_dates = task
+    out: Dict[Tuple[str, str], Tuple[float, float]] = {}
+    in_data = False
+    cur_date: Optional[str] = None
+    keep = False
+    h_raw = rho_raw = visc_raw = None
+
+    def flush() -> None:
+        if keep and cur_date is not None:
+            out[(pro_path, cur_date)] = _compute_kinematics_from_arrays(h_raw, rho_raw, visc_raw)
+
+    with open(pro_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if not in_data:
+                if line.startswith("[DATA]"):
+                    in_data = True
+                continue
+            if line.startswith("0500,"):
+                flush()
+                h_raw = rho_raw = visc_raw = None
+                ts = line.split(",", 1)[1].strip()
+                if len(ts) >= 16 and ts[2] == "." and ts[5] == ".":
+                    ds = f"{ts[6:10]}-{ts[3:5]}-{ts[0:2]}"
+                    hh = ts[11:13]
+                    if ds in target_dates and (hh == "06" or (pro_path, ds) not in out):
+                        cur_date = ds
+                        keep = True
+                    else:
+                        keep = False
+                else:
+                    keep = False
+            elif keep:
+                if line.startswith("0501,"):
+                    h_raw = _parse_csv_floats(line)
+                elif line.startswith("0502,"):
+                    rho_raw = _parse_csv_floats(line)
+                elif line.startswith("0523,"):
+                    visc_raw = _parse_csv_floats(line)
+    flush()
+    return out
+
+
+def extract_surface_kinematics_matrix(
+    row_paths: Iterable[Optional[str]],
+    dates_iso: Iterable[str],
+    max_workers: int = 8,
+) -> np.ndarray:
+    """Return ``(N, 2)`` float32 matrix ``[visc_top40, Pk]`` with NaN for missing entries."""
+    paths_list = list(row_paths)
+    dates_list = list(dates_iso)
+    by_file: Dict[str, set[str]] = {}
+    for pp, ds in zip(paths_list, dates_list):
+        if pp:
+            by_file.setdefault(pp, set()).add(ds)
+
+    merged: Dict[Tuple[str, str], Tuple[float, float]] = {}
+    if by_file:
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            for res in ex.map(_parse_pro_kinematics_worker, list(by_file.items())):
+                merged.update(res)
+
+    mat = np.full((len(paths_list), 2), np.nan, dtype=np.float32)
+    for i, (pp, ds) in enumerate(zip(paths_list, dates_list)):
+        if pp and (pp, ds) in merged:
+            mat[i] = merged[(pp, ds)]
+    return mat
+
+
+def parse_latest_pro_kinematics(pro_path: Path) -> np.ndarray:
+    """Return ``(2,)`` float32 ``[visc_top40, Pk]`` from the final timestamp block of a ``.pro`` file."""
+    in_data = False
+    has_block = False
+    h_raw = rho_raw = visc_raw = None
+    with open(pro_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if not in_data:
+                if line.startswith("[DATA]"):
+                    in_data = True
+                continue
+            if line.startswith("0500,"):
+                has_block = True
+                h_raw = rho_raw = visc_raw = None
+            elif has_block:
+                if line.startswith("0501,"):
+                    h_raw = _parse_csv_floats(line)
+                elif line.startswith("0502,"):
+                    rho_raw = _parse_csv_floats(line)
+                elif line.startswith("0523,"):
+                    visc_raw = _parse_csv_floats(line)
+    if not has_block:
+        return np.full(2, np.nan, dtype=np.float32)
+    return np.asarray(_compute_kinematics_from_arrays(h_raw, rho_raw, visc_raw), dtype=np.float32)
+
+
+def load_latest_live_kinematics(live_snowpack_dir: Path, massif_key: str) -> Dict[Tuple[int, str], np.ndarray]:
+    """Load latest ``[visc_top40, Pk]`` vectors matching ``load_latest_live_stability`` keys."""
+    out: Dict[Tuple[int, str], np.ndarray] = {}
+    for elev in (2100, 2500):
+        matches = sorted(live_snowpack_dir.glob(f"{massif_key}_{elev}m_*_live"))
+        if not matches:
+            continue
+        out_dir = matches[-1] / "output"
+        for idx_s, asp4 in ((1, "N"), (2, "E"), (3, "S"), (4, "W")):
+            pro_files: List[Path] = sorted(out_dir.glob(f"*{elev}{idx_s}_*.pro"))
+            if not pro_files:
+                pro_files = sorted(out_dir.glob(f"*_{idx_s}.pro"))
+            if not pro_files:
+                continue
+            out[(elev, asp4)] = parse_latest_pro_kinematics(pro_files[0])
+    return out

@@ -57,6 +57,24 @@ def fohn_angular_factor(slope_rad: torch.Tensor) -> torch.Tensor:
     return torch.max(vals, dim=-1).values.clamp(min=1e-4)
 
 
+def compute_ski_penetration_depth(
+    thickness: torch.Tensor,  # [..., N] m (top-to-bottom)
+    density: torch.Tensor,  # [..., N] kg m^-3
+    mask: torch.Tensor,  # [..., N] bool
+) -> torch.Tensor:
+    """Ski penetration depth P_k = 34.6 / rho_30 [m] (Schweizer et al., 2006, CRST)."""
+    dtype = thickness.dtype
+    device = thickness.device
+    h = thickness * mask.to(dtype)
+    rho = density * mask.to(dtype)
+    z_bot = torch.cumsum(h, dim=-1)
+    z_top = z_bot - h
+    cap = torch.tensor(0.30, device=device, dtype=dtype)
+    w30 = torch.clamp(torch.minimum(z_bot, cap) - torch.minimum(z_top, cap), min=0.0)
+    rho_30 = (w30 * rho).sum(dim=-1, keepdim=True) / torch.clamp(w30.sum(dim=-1, keepdim=True), min=1.0e-3)
+    return torch.clamp(34.6 / torch.clamp(rho_30, min=50.0), min=0.02, max=0.50)
+
+
 def compute_layered_slab_mechanics(
     thickness: torch.Tensor,  # [..., N] m
     density: torch.Tensor,  # [..., N] kg m^-3
@@ -65,6 +83,8 @@ def compute_layered_slab_mechanics(
     mask: torch.Tensor,  # [..., N] bool
     slope_deg: torch.Tensor,  # [...] degrees
     thickness_scale: torch.Tensor | float = 1.0,  # broadcastable to [..., 1] or [..., N]
+    use_ski_penetration: bool = False,
+    use_depth_window: bool = False,
 ) -> SlabMechanicsOutputs:
     """Compute layered slab mechanics for all candidate weak layers k simultaneously.
 
@@ -90,10 +110,12 @@ def compute_layered_slab_mechanics(
     z_mid = z_top + 0.5 * h_scaled  # [..., N]
 
     # Overlying slab depth D_k and mass M_k in O(N)
-    slab_depth = _exclusive_cumsum(h_scaled)  # [..., N]
+    slab_depth = z_top  # [..., N]
     slab_mass = _exclusive_cumsum(rho * h_scaled)  # [..., N]
     safe_depth = torch.clamp(slab_depth, min=1.0e-3)
     slab_mean_density = slab_mass / safe_depth
+
+    pk = compute_ski_penetration_depth(h_scaled, density, mask) if (use_ski_penetration or use_depth_window) else None
 
     # Composite-beam neutral axis & exact flexural rigidity in O(N) via parallel-axis identity:
     #   sum_{j<k} E_j h_j (z_j - z0_k)^2 = sum_{j<k} E_j h_j z_j^2 - z0_k^2 * sum_{j<k} E_j h_j
@@ -119,11 +141,15 @@ def compute_layered_slab_mechanics(
     normal_stress = torch.clamp(slab_mass * GRAVITY * cos_psi, min=1.0)
     shear_stress_slab = slab_mass * GRAVITY * sin_psi
 
-    # Monti et al. (2016) stiffness-adjusted slab bridging depth:
-    # Stiffer slab spreads skier load laterally -> larger effective depth D_eff -> lower peak stress
-    bridge_factor = torch.pow(torch.clamp(effective_modulus / E_BRIDGE_REF, min=0.05, max=40.0), 1.0 / 3.0)
-    bridge_factor = torch.clamp(bridge_factor, min=0.55, max=2.8)
-    effective_bridging_depth = torch.clamp(safe_depth * bridge_factor, min=0.05)
+    # Monti et al. (2016) stiffness-adjusted slab bridging depth (with optional Schweizer 2006 P_k)
+    bridge_raw = torch.pow(torch.clamp(effective_modulus / E_BRIDGE_REF, min=0.05, max=40.0), 1.0 / 3.0)
+    if use_ski_penetration and pk is not None:
+        bridge_factor = torch.clamp(bridge_raw, min=0.65, max=2.2)
+        d_below_ski = torch.clamp(safe_depth - pk, min=0.05)
+        effective_bridging_depth = torch.clamp(d_below_ski * bridge_factor, min=0.05)
+    else:
+        bridge_factor = torch.clamp(bridge_raw, min=0.55, max=2.8)
+        effective_bridging_depth = torch.clamp(safe_depth * bridge_factor, min=0.05)
 
     # Föhn (1987) skier-induced shear stress at weak-layer depth
     ang_factor = fohn_angular_factor(psi).unsqueeze(-1)
@@ -133,10 +159,15 @@ def compute_layered_slab_mechanics(
     skier_stability = shear_strength / torch.clamp(shear_stress_slab + shear_stress_skier, min=1.0)
     natural_stability = shear_strength / torch.clamp(shear_stress_slab, min=1.0)
 
-    # Valid candidate weak layers: valid layer mask AND at least 1 layer above (k >= 1) AND D_k > 2 cm
+    # Valid candidate weak layers
     layer_idx = torch.arange(n_layers, device=device)
-    has_slab = (layer_idx >= 1) & (slab_depth > 0.02)
-    valid_weak_layer = mask & has_slab
+    base_valid = mask & (layer_idx >= 1)
+    if use_depth_window and pk is not None:
+        win = base_valid & (slab_depth >= torch.clamp(pk, min=0.05)) & (slab_depth <= pk + 1.05)
+        has_win = win.any(dim=-1, keepdim=True)
+        valid_weak_layer = torch.where(has_win, win, base_valid & (slab_depth > 0.02))
+    else:
+        valid_weak_layer = base_valid & (slab_depth > 0.02)
 
     return SlabMechanicsOutputs(
         slab_depth=slab_depth,

@@ -52,6 +52,10 @@ class DiffFractureSlabModel(nn.Module):
         learn_terrain_variability: bool = True,
         use_wind_slab: bool = True,
         use_overburden_sintering: bool = True,
+        use_richter_fwl: bool = True,
+        use_ski_penetration: bool = False,
+        use_depth_window: bool = False,
+        learn_cohesion_gate: bool = False,
         hidden_dim: int = 32,
         max_abs_log_delta: float = 1.5,
     ) -> None:
@@ -66,12 +70,17 @@ class DiffFractureSlabModel(nn.Module):
             hidden_dim=hidden_dim,
             max_abs_log_delta=max_abs_log_delta,
             use_overburden_sintering=use_overburden_sintering,
+            use_richter_fwl=use_richter_fwl,
         )
         self.integrator = ThinSpotIntegrator(
             terrain_dim=terrain_dim,
             n_quadrature=n_quadrature,
             base_sigma=base_sigma,
             learn_terrain_variability=learn_terrain_variability,
+            use_ski_penetration=use_ski_penetration,
+            use_depth_window=use_depth_window,
+            learn_cohesion_gate=learn_cohesion_gate,
+            gamma_thin_init=0.0 if use_overburden_sintering else 0.65,
         )
 
     def forward(
