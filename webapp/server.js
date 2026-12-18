@@ -546,7 +546,7 @@ app.get("/api/inspect", (req, res) => {
   const scen = req.query.scen === "d3" ? "d3" : "live";
   const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.query.group)
     ? req.query.group
-    : "small_spaced";
+    : "large_spaced";
   const tracked = req.query.tracked === "1" || req.query.tracked === "true";
 
   const info = samplePoint(lat, lon, scen, group, tracked);
@@ -590,7 +590,7 @@ app.post("/api/route", (req, res) => {
   const scen = req.body.scen === "d3" ? "d3" : "live";
   const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.body.group)
     ? req.body.group
-    : "small_spaced";
+    : "large_spaced";
   const tracked = Boolean(req.body.tracked);
 
   const classifyPoint = (info) => {
@@ -844,7 +844,7 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
   const isD3 = req.query.scen === "d3";
   const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.query.group)
     ? req.query.group
-    : "small_spaced";
+    : "large_spaced";
   const tracked = req.query.tracked === "1" || req.query.tracked === "true";
   const showRunout = req.query.runout !== "0";
 

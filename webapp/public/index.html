@@ -97,6 +97,22 @@
     }
     .map-hint strong { color: #86efac; }
     .map-hint a { color: #60a5fa; cursor: pointer; text-decoration: underline; }
+    .cond-pill {
+      display: inline-block;
+      margin-top: 4px;
+      padding: 2px 6px;
+      font-size: 10px;
+      line-height: 1.3;
+      text-align: left;
+      color: var(--muted);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .cond-pill:hover { color: var(--fg); border-color: var(--primary); }
+    .cond-pill.is-reduced { color: #fde68a; border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.1); }
+    .card-pulse { box-shadow: 0 0 0 2px var(--primary); transition: box-shadow 0.25s ease; }
     input[type="range"] { accent-color: var(--primary); }
     .has-tip { cursor: help; }
     .tip-q {
@@ -251,6 +267,7 @@
             <div class="muted mono" style="font-size:10.5px;">Bilan de la trace</div>
             <div id="route-sum-title" style="font-size:14px;font-weight:700;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">—</div>
             <div id="route-sum-sub" class="muted mono" style="font-size:10.5px;margin-top:2px;">—</div>
+            <div id="route-sum-cond" class="muted" style="font-size:10.5px;margin-top:2px;"></div>
           </div>
           <span id="route-verdict-badge" class="badge" style="font-size:11px;white-space:nowrap;">—</span>
         </div>
@@ -294,6 +311,7 @@
             <div class="muted">Risque résiduel (NivoDiff Munter)<span class="tip-q">?</span></div>
             <div id="val-rr-nivo" class="big-val mono">—</div>
             <div class="muted" style="margin-top:2px;">Munter seul : <strong id="val-rr-munter" class="mono" style="color:var(--fg);">—</strong></div>
+            <button type="button" id="val-rr-cond" class="cond-pill" onclick="focusMunterCard()" title="Cliquer pour modifier les facteurs de réduction Munter">Condition : Espacés (neutre, ×1)</button>
           </div>
         </div>
 
@@ -325,14 +343,14 @@
       </div>
 
       <!-- Werner Munter Group Factors -->
-      <div class="card" style="display:flex;flex-direction:column;gap:9px;">
+      <div id="munter-factors-card" class="card" style="display:flex;flex-direction:column;gap:9px;">
         <div class="row">
           <div class="has-tip" style="font-size:13px;font-weight:600;" data-tip="Adapte la carte à ta façon de skier (méthode Munter) : taille du groupe, espacement, pente déjà tracée et forêt.">Facteurs de réduction (Munter)<span class="tip-q">?</span></div>
           <span id="fr-sum" class="mono muted has-tip" data-tip="Calcul Munter seul : potentiel de danger (PD) divisé par tes facteurs de réduction (FR).">—</span>
         </div>
         <div class="seg seg-3">
-          <button id="grp-small_spaced" class="active" data-tip="Petit groupe (≤ 4 skieurs) qui respecte les distances de sécurité à la montée et descend un par un : divise le risque par 2." onclick="setGroup('small_spaced')">≤ 4 espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×2</span></button>
-          <button id="grp-large_spaced" data-tip="Groupe plus nombreux (> 4 skieurs) mais avec distances de sécurité strictes : effet neutre." onclick="setGroup('large_spaced')">Espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×1</span></button>
+          <button id="grp-small_spaced" data-tip="Petit groupe (≤ 4 skieurs) qui respecte les distances de sécurité à la montée et descend un par un : divise le risque par 2." onclick="setGroup('small_spaced')">≤ 4 espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×2</span></button>
+          <button id="grp-large_spaced" class="active" data-tip="Groupe espacé (> 4 skieurs, ou choix par prudence sans bonus) : effet neutre (FR ×1)." onclick="setGroup('large_spaced')">Espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×1 (neutre)</span></button>
           <button id="grp-unspaced" data-tip="Skieurs groupés sans espacement (poids cumulé sur la pente) : double le risque." onclick="setGroup('unspaced')">Groupés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×0.5</span></button>
         </div>
         <label class="row has-tip" style="font-size:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer;" data-tip="Pente déjà très fréquentée et tracée depuis la dernière chute de neige ou épisode de vent : réduit le risque en BRA 2 ou 3.">
@@ -358,7 +376,7 @@
     const state = {
       layer: "nivodiff",
       scen: qs.get("scen") === "d3" ? "d3" : "live",
-      group: ["small_spaced", "large_spaced", "unspaced"].includes(qs.get("group")) ? qs.get("group") : "small_spaced",
+      group: ["small_spaced", "large_spaced", "unspaced"].includes(qs.get("group")) ? qs.get("group") : "large_spaced",
       tracked: qs.get("tracked") === "1",
       showRunout: true,
       basemap: "otm",
@@ -449,19 +467,65 @@
       }
     }
 
+    function getReductionCondition() {
+      let short, detail, isReduced = false;
+      if (state.group === "small_spaced") {
+        short = "≤ 4 espacés";
+        detail = "≤ 4 espacés, 1 par 1 (×2)";
+        isReduced = true;
+      } else if (state.group === "unspaced") {
+        short = "Groupés";
+        detail = "Groupés (×0,5)";
+      } else {
+        short = "Espacés · neutre";
+        detail = "Espacés (neutre, ×1)";
+      }
+      if (state.tracked) {
+        short += " + tracé";
+        detail += " + très tracé";
+        isReduced = true;
+      }
+      return { short, detail, isReduced };
+    }
+
+    window.focusMunterCard = () => {
+      const card = document.getElementById("munter-factors-card");
+      if (!card) return;
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      card.classList.remove("card-pulse");
+      void card.offsetWidth;
+      card.classList.add("card-pulse");
+      setTimeout(() => card.classList.remove("card-pulse"), 900);
+    };
+
+    function updateConditionReminders() {
+      const cond = getReductionCondition();
+      const kpi = document.getElementById("val-rr-cond");
+      if (kpi) {
+        kpi.textContent = `Condition : ${cond.detail}`;
+        kpi.classList.toggle("is-reduced", cond.isReduced);
+      }
+      const rc = document.getElementById("route-sum-cond");
+      if (rc) {
+        rc.innerHTML = `Hypothèse : <strong style="color:${cond.isReduced ? "#fde68a" : "var(--fg)"};font-weight:600;">${cond.detail}</strong> · <a href="#munter-factors-card" onclick="event.preventDefault();focusMunterCard();" style="color:#60a5fa;text-decoration:underline;text-underline-offset:2px;">modifier</a>`;
+      }
+    }
+
     function updateLegend() {
       const el = document.getElementById("map-legend");
+      const cond = getReductionCondition();
       const runoutChip = state.showRunout
         ? `<span><i class="dot" style="background:repeating-linear-gradient(45deg,#38bdf8 0 2px,transparent 2px 5px);border:1px solid #38bdf8;"></i>Coulée amont</span>`
         : "";
       el.innerHTML = `
-        <span class="muted">Risque résiduel :</span>
+        <span class="muted">Risque résiduel (<a href="#munter-factors-card" onclick="event.preventDefault();focusMunterCard();" style="color:${cond.isReduced ? "#fde68a" : "var(--fg)"};text-decoration:underline;text-underline-offset:2px;">${cond.short}</a>) :</span>
         <span><i class="dot" style="border:1px solid var(--muted);"></i>≤1.0 Acceptable</span>
         <span><i class="dot" style="background:var(--amber);"></i>1.0–1.5 Vigilance</span>
         <span><i class="dot" style="background:var(--red);"></i>1.5–2.5 Déconseillé</span>
         <span><i class="dot" style="background:var(--purple);"></i>&gt;2.5 Critique</span>
         ${runoutChip}
       `;
+      updateConditionReminders();
       updateMapHint();
     }
 
@@ -1110,6 +1174,7 @@
       ["live", "d3"].forEach((k) => document.getElementById(`scen-${k}`).classList.toggle("active", state.scen === k));
       ["otm", "osm"].forEach((k) => document.getElementById(`base-${k}`).classList.toggle("active", state.basemap === k));
       ["small_spaced", "large_spaced", "unspaced"].forEach((k) => document.getElementById(`grp-${k}`).classList.toggle("active", state.group === k));
+      updateConditionReminders();
       const bt = document.getElementById("btn-trace");
       bt.classList.toggle("active", state.traceMode);
       bt.textContent = state.traceMode ? "Tracé actif" : "+ Tracer";

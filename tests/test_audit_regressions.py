@@ -361,6 +361,10 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
         );
         assert.strictEqual(tileBuf[0], 0x89);
         assert.strictEqual(tileBuf.toString("ascii", 1, 4), "PNG");
+        const defInspect = await (await fetch(`${base}/api/inspect?lat=45.09273&lon=5.61470&scen=d3`)).json();
+        assert.strictEqual(defInspect.frGroup, 1, "Default /api/inspect group should be neutral FR x1");
+        const smallInspect = await (await fetch(`${base}/api/inspect?lat=45.09273&lon=5.61470&scen=d3&group=small_spaced`)).json();
+        assert.strictEqual(smallInspect.frGroup, 2, "Explicit small_spaced must remain FR x2");
       } finally {
         listener.close();
       }
@@ -431,6 +435,12 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
       const payloadStr = JSON.stringify(st._buildCommitPayload("2026-12-18", st._pending.get("2026-12-18")));
       assert.ok(!payloadStr.includes("203.0.113.9"));
       assert.ok(payloadStr.includes("ref_skitour_fr") && payloadStr.includes("h_13") && payloadStr.includes("mobile"));
+
+      // Neutral default group (FR x1) + visible condition reminders + backward-compat ?group=small_spaced
+      assert.ok(html.includes('id="grp-large_spaced" class="active"'), "large_spaced should be active by default");
+      assert.ok(!html.includes('id="grp-small_spaced" class="active"'), "small_spaced must not be active by default");
+      assert.ok(html.includes('qs.get("group") : "large_spaced"'), "state.group default should be large_spaced");
+      assert.ok(html.includes('id="val-rr-cond"') && html.includes('id="route-sum-cond"') && html.includes('id="munter-factors-card"'));
 
       console.log("ALL_NODE_TESTS_OK");
     })().catch((err) => {
