@@ -1,4 +1,4 @@
-"""Train and strictly validate NivoDiff v3 (strictly Camptocamp-only for production license hygiene).
+"""Train and strictly validate NivoDiff v3 (trained strictly on Camptocamp; Skitour held out for blind validation).
 
 Upgrades over NivoDiff v2:
   1. Differentiable physics core:

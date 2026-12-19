@@ -70,7 +70,7 @@ No third-party raw datasets are redistributed in this repository. NivoDiff build
 - **Snowpack model**: SLF SNOWPACK 3.7.0 (WSL Institute for Snow and Avalanche Research SLF, LGPL-3.0, invoked externally).
 - **Massif polygons**: EAWS / Météo-France official micro-region polygons.
 - **Basemaps**: © OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap (CC-BY-SA).
-- **Backcountry outing observations**: Camptocamp.org contributors (CC-BY-SA) and Skitour.fr (independent validation only, CC-BY-NC-ND 4.0).
+- **Backcountry outing observations**: Camptocamp.org contributors (CC-BY-NC-ND for outings; topoguide metadata CC-BY-SA) and Skitour.fr (independent validation, CC-BY-NC-ND 4.0). No raw outing records are redistributed; only aggregated model weights are published.
 
 ## License
 
