@@ -264,19 +264,111 @@ def fetch_live_arome_all36() -> Dict[str, Dict[str, float]]:
     return out
 
 
-def fetch_live_forecast_forcing(massif_key: str, elevation_m: int, cache_dir: Path) -> dict:
-    """Fetch Oct 1..latest-available hourly forcing from NASA POWER (zero rate limit) and downscale."""
+def fetch_recent_open_meteo_all36(past_days: int = 6) -> Dict[str, dict]:
+    """Fetch recent hourly meteo (past_days..today) for all 36 massifs in 2 batched Open-Meteo calls."""
+    out: Dict[str, dict] = {}
+    url_base = "https://api.open-meteo.com/v1/forecast"
+    hourly_vars = (
+        "temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,"
+        "wind_direction_10m,shortwave_radiation,cloud_cover,surface_pressure"
+    )
+    for s in range(0, len(ALL_MASSIF_KEYS), 18):
+        chunk = ALL_MASSIF_KEYS[s : s + 18]
+        lats = ",".join(f"{ALL_FRANCE_MASSIFS[k].lat_center:.4f}" for k in chunk)
+        lons = ",".join(f"{ALL_FRANCE_MASSIFS[k].lon_center:.4f}" for k in chunk)
+        try:
+            r = requests.get(
+                url_base,
+                params={
+                    "latitude": lats,
+                    "longitude": lons,
+                    "hourly": hourly_vars,
+                    "past_days": past_days,
+                    "forecast_days": 1,
+                    "wind_speed_unit": "ms",
+                    "timezone": "UTC",
+                },
+                timeout=25,
+            )
+            r.raise_for_status()
+            raw = r.json()
+            items = raw if isinstance(raw, list) else [raw]
+            for mk, item in zip(chunk, items):
+                if isinstance(item, dict) and isinstance(item.get("hourly"), dict):
+                    out[mk] = item
+        except Exception as exc:
+            print(f"  WARNING Open-Meteo recent-stitch chunk failed: {exc}", flush=True)
+    print(f"  Recent Open-Meteo hourly stitch available for {len(out)}/36 massifs", flush=True)
+    return out
+
+
+def _latest_pro_date(live_sp_dir: Path, massif_key: str) -> Optional[date]:
+    """Return the oldest (bottleneck) latest timestamp date across 2100m and 2500m .pro files."""
+    dates: List[date] = []
+    for elev in (2100, 2500):
+        matches = sorted(live_sp_dir.glob(f"{massif_key}_{elev}m_*_live"))
+        if not matches:
+            return None
+        pro_files = sorted((matches[-1] / "output").glob(f"*{elev}1_*.pro"))
+        if not pro_files:
+            return None
+        last_d: Optional[date] = None
+        try:
+            with pro_files[-1].open("rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - 65536))
+                tail = fh.read().decode("utf-8", errors="ignore")
+            for line in reversed(tail.splitlines()):
+                if line.startswith("0500,"):
+                    # Format: 0500,DD.MM.YYYY HH:MM:SS
+                    dpart = line.split(",")[1].strip().split()[0]
+                    dd, mm, yy = dpart.split(".")
+                    last_d = date(int(yy), int(mm), int(dd))
+                    break
+        except Exception:
+            return None
+        if last_d is None:
+            return None
+        dates.append(last_d)
+    return min(dates) if dates else None
+
+
+def fetch_live_forecast_forcing(
+    massif_key: str,
+    elevation_m: int,
+    cache_dir: Path,
+    target_day: Optional[date] = None,
+    om_recent: Optional[dict] = None,
+) -> dict:
+    """Fetch Oct 1..target_day 06:00 UTC hourly forcing (NASA POWER archive + recent Open-Meteo stitch)."""
     cache_dir.mkdir(parents=True, exist_ok=True)
+    today = target_day or date.today()
+    min_needed_ts = f"{today.isoformat()}T06:00"
     dest = cache_dir / f"{massif_key}_{elevation_m}m_live_np.json"
     if dest.exists() and dest.stat().st_size > 5000:
-        return json.loads(dest.read_text(encoding="utf-8"))
+        try:
+            cached = json.loads(dest.read_text(encoding="utf-8"))
+            times_c = (cached.get("hourly") or {}).get("time") or []
+            if times_c and str(times_c[-1]) >= min_needed_ts:
+                return cached
+        except Exception:
+            pass
 
     raw_dest = cache_dir / f"{massif_key}_raw_np.json"
     cfg = ALL_FRANCE_MASSIFS[massif_key]
+    js = None
     if raw_dest.exists() and raw_dest.stat().st_size > 5000:
-        js = json.loads(raw_dest.read_text(encoding="utf-8"))
-    else:
-        today = date.today()
+        try:
+            cand = json.loads(raw_dest.read_text(encoding="utf-8"))
+            par_c = cand["properties"]["parameter"]
+            valid_c = sorted(k for k in par_c["T2M"] if float(par_c["T2M"][k]) > -900.0)
+            min_np_day = (today - timedelta(days=4)).strftime("%Y%m%d")
+            if valid_c and valid_c[-1][:8] >= min_np_day:
+                js = cand
+        except Exception:
+            js = None
+    if js is None:
         y0 = today.year if today.month >= 10 else today.year - 1
         d_end = (today - timedelta(days=2)).strftime("%Y%m%d")
         r = requests.get(
@@ -309,20 +401,72 @@ def fetch_live_forecast_forcing(massif_key: str, elevation_m: int, cache_dir: Pa
         v = float(par[name].get(k, -999.0))
         return d if (not math.isfinite(v) or v <= -900.0) else v
 
+    times = [f"{k[0:4]}-{k[4:6]}-{k[6:8]}T{k[8:10]}:00" for k in keys]
+    t2m = [round(_c("T2M", k, 0.0) - 0.0060 * dz, 2) for k in keys]
+    rh2m = [round(max(5.0, min(100.0, _c("RH2M", k, 70.0))), 1) for k in keys]
+    prec = [round(max(0.0, _c("PRECTOTCORR", k, 0.0)) * pr_fac, 3) for k in keys]
+    ws10 = [round(max(0.1, _c("WS10M", k, 2.0)) * ws_fac, 2) for k in keys]
+    wd10 = [round(_c("WD10M", k, 270.0) % 360.0, 1) for k in keys]
+    sw = [round(max(0.0, _c("ALLSKY_SFC_SW_DWN", k, 0.0)), 1) for k in keys]
+    cld = [round(max(0.0, min(100.0, _c("CLOUD_AMT", k, 50.0))), 1) for k in keys]
+    ps = [round(max(50.0, _c("PS", k, 85.0)) * ps_fac, 1) for k in keys]
+
+    # Stitch recent Open-Meteo hourly observations up to target_day 12:00 UTC (zero 3-day NASA lag)
+    if om_recent and isinstance(om_recent.get("hourly"), dict):
+        h = om_recent["hourly"]
+        om_z = float(om_recent.get("elevation") or z_src)
+        dz_om = float(elevation_m) - om_z
+        pr_om = 1.0 + 0.35 * max(0.0, dz_om / 1000.0)
+        ws_om = 1.0 + 0.15 * max(0.0, dz_om / 1000.0)
+        ps_om = math.exp(-dz_om / 8000.0)
+        last_np_ts = times[-1] if times else ""
+        max_ts = f"{today.isoformat()}T12:00"
+        om_times = h.get("time") or []
+        om_t = h.get("temperature_2m") or []
+        om_rh = h.get("relative_humidity_2m") or []
+        om_pr = h.get("precipitation") or []
+        om_ws = h.get("wind_speed_10m") or []
+        om_wd = h.get("wind_direction_10m") or []
+        om_sw = h.get("shortwave_radiation") or []
+        om_cl = h.get("cloud_cover") or []
+        om_ps = h.get("surface_pressure") or []
+        for idx, ts in enumerate(om_times):
+            if ts <= last_np_ts or ts > max_ts:
+                continue
+            tv = om_t[idx] if idx < len(om_t) else None
+            if tv is None or not math.isfinite(float(tv)):
+                continue
+            rhv = om_rh[idx] if idx < len(om_rh) and om_rh[idx] is not None else 70.0
+            prv = om_pr[idx] if idx < len(om_pr) and om_pr[idx] is not None else 0.0
+            wsv = om_ws[idx] if idx < len(om_ws) and om_ws[idx] is not None else 2.0
+            wdv = om_wd[idx] if idx < len(om_wd) and om_wd[idx] is not None else 270.0
+            swv = om_sw[idx] if idx < len(om_sw) and om_sw[idx] is not None else 0.0
+            clv = om_cl[idx] if idx < len(om_cl) and om_cl[idx] is not None else 50.0
+            psv = om_ps[idx] if idx < len(om_ps) and om_ps[idx] is not None else 800.0
+            times.append(ts)
+            t2m.append(round(float(tv) - 0.0060 * dz_om, 2))
+            rh2m.append(round(max(5.0, min(100.0, float(rhv))), 1))
+            prec.append(round(max(0.0, float(prv)) * pr_om, 3))
+            ws10.append(round(max(0.1, float(wsv)) * ws_om, 2))
+            wd10.append(round(float(wdv) % 360.0, 1))
+            sw.append(round(max(0.0, float(swv)), 1))
+            cld.append(round(max(0.0, min(100.0, float(clv))), 1))
+            ps.append(round(max(500.0, float(psv)) * ps_om, 1))
+
     payload = {
         "latitude": cfg.lat_center,
         "longitude": cfg.lon_center,
         "elevation": float(elevation_m),
         "hourly": {
-            "time": [f"{k[0:4]}-{k[4:6]}-{k[6:8]}T{k[8:10]}:00" for k in keys],
-            "temperature_2m": [round(_c("T2M", k, 0.0) - 0.0060 * dz, 2) for k in keys],
-            "relative_humidity_2m": [round(max(5.0, min(100.0, _c("RH2M", k, 70.0))), 1) for k in keys],
-            "precipitation": [round(max(0.0, _c("PRECTOTCORR", k, 0.0)) * pr_fac, 3) for k in keys],
-            "wind_speed_10m": [round(max(0.1, _c("WS10M", k, 2.0)) * ws_fac, 2) for k in keys],
-            "wind_direction_10m": [round(_c("WD10M", k, 270.0) % 360.0, 1) for k in keys],
-            "shortwave_radiation": [round(max(0.0, _c("ALLSKY_SFC_SW_DWN", k, 0.0)), 1) for k in keys],
-            "cloud_cover": [round(max(0.0, min(100.0, _c("CLOUD_AMT", k, 50.0))), 1) for k in keys],
-            "surface_pressure": [round(max(50.0, _c("PS", k, 85.0)) * ps_fac, 1) for k in keys],
+            "time": times,
+            "temperature_2m": t2m,
+            "relative_humidity_2m": rh2m,
+            "precipitation": prec,
+            "wind_speed_10m": ws10,
+            "wind_direction_10m": wd10,
+            "shortwave_radiation": sw,
+            "cloud_cover": cld,
+            "surface_pressure": ps,
         },
     }
     dest.write_text(json.dumps(payload), encoding="utf-8")
@@ -332,7 +476,11 @@ def fetch_live_forecast_forcing(massif_key: str, elevation_m: int, cache_dir: Pa
 def _run_live_sp_one(args: Tuple[str, int, str, str]) -> Tuple[str, int, bool]:
     mk, elev, start_d, end_d = args
     try:
-        payload = fetch_live_forecast_forcing(mk, elev, ROOT / "data" / "raw" / "live_meteo")
+        dest = ROOT / "data" / "raw" / "live_meteo" / f"{mk}_{elev}m_live_np.json"
+        if dest.exists() and dest.stat().st_size > 5000:
+            payload = json.loads(dest.read_text(encoding="utf-8"))
+        else:
+            payload = fetch_live_forecast_forcing(mk, elev, ROOT / "data" / "raw" / "live_meteo")
         df = open_meteo_to_dataframe(payload)
         actual_end = min(end_d, str(df["timestamp"].iloc[-1])[:10])
         run_snowpack_season(
@@ -353,39 +501,50 @@ def _run_live_sp_one(args: Tuple[str, int, str, str]) -> Tuple[str, int, bool]:
         return mk, elev, False
 
 
-def ensure_live_snowpack_all36(target_day: date) -> Dict[str, Dict[Tuple[int, str], SnowProfile]]:
-    """Ensure every French massif has live winter snowpack profiles (reusing existing ones!)."""
+def ensure_live_snowpack_all36(target_day: date) -> Tuple[Dict[str, Dict[Tuple[int, str], SnowProfile]], str]:
+    """Ensure every French massif has fresh live winter snowpack profiles up to target_day."""
     y0 = target_day.year if target_day.month >= 10 else target_day.year - 1
     start_d = f"{y0}-10-01"
-    end_d = (target_day - timedelta(days=2)).isoformat()
+    end_d = target_day.isoformat()
     all_profs: Dict[str, Dict[Tuple[int, str], SnowProfile]] = {}
-    missing_jobs: List[Tuple[str, int, str, str]] = []
-    missing_massifs: List[str] = []
+    stale_jobs: List[Tuple[str, int, str, str]] = []
+    stale_massifs: List[str] = []
 
     for mk in ALL_MASSIF_KEYS:
         pmap = _load_latest_live_profiles(LIVE_SP_DIR, mk)
-        if len(pmap) >= 8:
+        pro_d = _latest_pro_date(LIVE_SP_DIR, mk)
+        if len(pmap) >= 8 and pro_d is not None and pro_d >= target_day:
             all_profs[mk] = pmap
         else:
-            missing_massifs.append(mk)
+            stale_massifs.append(mk)
             for elev in (2100, 2500):
-                missing_jobs.append((mk, elev, start_d, end_d))
+                stale_jobs.append((mk, elev, start_d, end_d))
 
-    if missing_jobs:
-        print(f"  Running live 2026-2027 SNOWPACK for {len(missing_jobs)} missing (massif, elev) stations...", flush=True)
+    if stale_jobs:
+        print(
+            f"  Refreshing live 2026-2027 SNOWPACK for {len(stale_massifs)}/36 stale/missing massifs "
+            f"({len(stale_jobs)} stations -> {end_d})...",
+            flush=True,
+        )
+        om_recent_all = fetch_recent_open_meteo_all36(past_days=6)
+        cache_dir = ROOT / "data" / "raw" / "live_meteo"
         with ThreadPoolExecutor(max_workers=6) as ex:
-            list(ex.map(lambda mk: fetch_live_forecast_forcing(mk, 2100, ROOT / "data" / "raw" / "live_meteo"), missing_massifs))
-        for mk in missing_massifs:
-            fetch_live_forecast_forcing(mk, 2500, ROOT / "data" / "raw" / "live_meteo")
+            list(
+                ex.map(
+                    lambda mk: fetch_live_forecast_forcing(mk, 2100, cache_dir, target_day, om_recent_all.get(mk)),
+                    stale_massifs,
+                )
+            )
+        for mk in stale_massifs:
+            fetch_live_forecast_forcing(mk, 2500, cache_dir, target_day, om_recent_all.get(mk))
         with ProcessPoolExecutor(max_workers=4) as pool:
             done_sp = 0
-            for mk, elev, ok in pool.map(_run_live_sp_one, missing_jobs):
+            for mk, elev, ok in pool.map(_run_live_sp_one, stale_jobs):
                 done_sp += 1
-                if done_sp % 15 == 0 or done_sp == len(missing_jobs):
-                    print(f"    [live SNOWPACK] {done_sp}/{len(missing_jobs)} done", flush=True)
-        for mk in ALL_MASSIF_KEYS:
-            if mk not in all_profs:
-                all_profs[mk] = _load_latest_live_profiles(LIVE_SP_DIR, mk)
+                if done_sp % 18 == 0 or done_sp == len(stale_jobs):
+                    print(f"    [live SNOWPACK] {done_sp}/{len(stale_jobs)} done", flush=True)
+        for mk in stale_massifs:
+            all_profs[mk] = _load_latest_live_profiles(LIVE_SP_DIR, mk)
 
     # Nearest-massif fallback if any low-elevation/oceanic massif produced 0 snow layers early season
     non_empty = [k for k, p in all_profs.items() if p]
@@ -399,7 +558,12 @@ def ensure_live_snowpack_all36(target_day: date) -> Dict[str, Dict[Tuple[int, st
             )
             all_profs[mk] = all_profs[nearest]
             print(f"  Fallback live profile for snow-free {mk} -> {nearest}", flush=True)
-    return all_profs
+
+    fresh_dates = [d for mk in ALL_MASSIF_KEYS if (d := _latest_pro_date(LIVE_SP_DIR, mk)) is not None]
+    sp_date_str = max(fresh_dates).isoformat() if fresh_dates else target_day.isoformat()
+    n_at_target = sum(1 for d in fresh_dates if d >= target_day)
+    print(f"  Live SNOWPACK synchronized: {n_at_target}/{len(ALL_MASSIF_KEYS)} massifs at {sp_date_str}", flush=True)
+    return all_profs, sp_date_str
 
 
 def build_region_grid(
@@ -1105,7 +1269,7 @@ def main() -> None:
     print("1/3 Fetching live BRA + 72h AROME + SNOWPACK for all 36 French massifs...", flush=True)
     bra_all = fetch_latest_bra_all36(target_day)
     arome_all = fetch_live_arome_all36()
-    all_profs = ensure_live_snowpack_all36(target_day)
+    all_profs, snowpack_date = ensure_live_snowpack_all36(target_day)
 
     all_stab: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
         mk: load_latest_live_stability(LIVE_SP_DIR, mk) for mk in ALL_MASSIF_KEYS
@@ -1193,6 +1357,7 @@ def main() -> None:
         "stride": 12,
         "model_version": calib.get("version", "NivoDiff v3"),
         "target_date": latest_date,
+        "snowpack_date": snowpack_date,
         "bounds": [41.68, 46.42, -1.32, 9.30],
         "regions": regions_meta,
         "massifs": [

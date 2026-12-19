@@ -362,6 +362,13 @@
           <input id="chk-runout" type="checkbox" checked style="width:15px;height:15px;accent-color:#38bdf8;" />
         </label>
       </div>
+
+      <div class="muted" style="font-size:10.5px;line-height:1.45;padding:2px 2px 6px;">
+        Outil expérimental open-source (plaques sèches) : ne remplace ni la lecture complète du
+        <a href="https://meteofrance.com/meteo-montagne" target="_blank" rel="noopener" style="color:#60a5fa;text-decoration:underline;text-underline-offset:2px;">BERA Météo-France</a>
+        ni l'observation terrain.
+        <a href="https://github.com/NivoDiff/nivodiff" target="_blank" rel="noopener" style="color:var(--muted);text-decoration:underline;text-underline-offset:2px;">Code &amp; papier (GitHub)</a>
+      </div>
     </aside>
   </div>
   <div id="floating-tip" role="tooltip"></div>
@@ -387,6 +394,7 @@
       traceElevs: [],
       traceName: "",
       braVersion: "init",
+      snowpackDate: "",
       hasSharedPt,
       lastPt: hasSharedPt ? { lat: qLat, lon: qLon } : { lat: 45.145, lon: 5.955 },
     };
@@ -432,7 +440,7 @@
     const traceRedoStack = [];
 
     function buildRiskTileUrl() {
-      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr8`;
+      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr9`;
     }
 
     function refreshRiskLayer() {
@@ -1449,8 +1457,10 @@
       if (shortDate) {
         document.getElementById("scen-live").textContent = `BRA ${shortDate} (auto)`;
       }
-      document.getElementById("header-date").textContent =
-        `BRA ${shortDate || latest} · MàJ auto ~16h`;
+      const spShort = state.snowpackDate ? formatShortFrDate(state.snowpackDate) : "";
+      document.getElementById("header-date").textContent = spShort
+        ? `BRA ${shortDate || latest} · Neige ${spShort}`
+        : `BRA ${shortDate || latest} · MàJ auto ~16h`;
       const changed = braSync.version && braSync.version !== state.braVersion;
       if (braSync.version) state.braVersion = braSync.version;
       return changed;
@@ -1477,6 +1487,7 @@
 
     // Load live BRA metadata
     fetch("/api/meta").then((r) => r.json()).then((meta) => {
+      if (meta.snowpack_date) state.snowpackDate = meta.snowpack_date;
       const changed = applyBraSync(meta.braSync, meta.target_date);
       populateMassifSelect(meta.massifs);
       updateMapHint();

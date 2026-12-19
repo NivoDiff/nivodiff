@@ -1,0 +1,105 @@
+name: Daily SNOWPACK & Grid Refresh
+
+# Refreshes 36-massif live SNOWPACK profiles (NASA POWER + Open-Meteo stitch),
+# rebuilds the 3 full-resolution France binary grids, and redeploys Cloud Run.
+#
+# Activation (2 minutes):
+#   1. In GitHub repo Settings -> Secrets and variables -> Actions, add:
+#      - GCP_CREDENTIALS_JSON : Service-account JSON key with Cloud Run Admin +
+#        Service Account User roles on your GCP project.
+#      - GCP_PROJECT_ID       : e.g. skillful-advantage-05zxv
+#      - NIVODIFF_CKPT_URL    : Optional direct URL to calibrated .pt checkpoint
+#        (or host it as a GitHub Release asset).
+#   2. Enable the workflow in the Actions tab (runs daily at 16:30 UTC / 17:30 Paris).
+
+on:
+  schedule:
+    - cron: "30 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-snowpack-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh-and-deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    if: ${{ vars.ENABLE_DAILY_DEPLOY == 'true' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: webapp/package-lock.json
+
+      - name: Install SLF SNOWPACK & Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libmeteoio3 snowpack || true
+          pip install --quiet -e .
+
+      - name: Cache terrain tiles & NASA POWER seasonal forcing
+        uses: actions/cache@v4
+        with:
+          path: |
+            data/raw/cop30_france
+            data/raw/worldcover_france
+            data/raw/live_meteo
+            webapp/data/*_hr.bin
+          key: nivodiff-terrain-v1
+
+      - name: Download calibrated checkpoint & DEM if needed
+        env:
+          NIVODIFF_CKPT_URL: ${{ secrets.NIVODIFF_CKPT_URL }}
+        run: |
+          mkdir -p data/processed
+          if [ -n "$NIVODIFF_CKPT_URL" ] && [ ! -f data/processed/nivodiff_france_9y_v3_calibrated.pt ]; then
+            curl -fsSL "$NIVODIFF_CKPT_URL" -o data/processed/nivodiff_france_9y_v3_calibrated.pt
+          fi
+          PYTHONPATH=. python scripts/download_france_terrain.py
+
+      - name: Sync 36-massif live SNOWPACK & rebuild 143 m France grids
+        run: |
+          PYTHONPATH=. python scripts/build_webapp_france_grids.py --force
+
+      - name: Install webapp dependencies & run non-regression suite
+        run: |
+          cd webapp && npm ci --omit=dev
+          cd .. && pytest tests/test_audit_regressions.py -q
+
+      - name: Authenticate to Google Cloud
+        if: ${{ secrets.GCP_CREDENTIALS_JSON != '' }}
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
+
+      - name: Set up gcloud CLI
+        if: ${{ secrets.GCP_CREDENTIALS_JSON != '' }}
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy updated grids to Cloud Run
+        if: ${{ secrets.GCP_CREDENTIALS_JSON != '' }}
+        env:
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          cd webapp
+          CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy nivodiff-alpes \
+            --project="${GCP_PROJECT_ID}" --billing-project="${GCP_PROJECT_ID}" \
+            --source . --no-build --base-image=nodejs22 --run-upload \
+            --region=us-east1 --allow-unauthenticated --max=1 --no-cpu-boost \
+            --set-env-vars="GOOGLE_CLOUD_PROJECT=${GCP_PROJECT_ID},FIRESTORE_DATABASE_ID=nivodiff-db" \
+            --labels=managed-by=antigravity --quiet
