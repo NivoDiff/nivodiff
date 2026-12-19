@@ -200,7 +200,8 @@ class DifferentiableWindSlab(nn.Module):
         st_i = storm_intensity.unsqueeze(-1)
 
         delta_rho = decay * susc * (pack_gain * w_i + storm_pack_gain * st_i)
-        new_density = torch.clamp(batch.density + delta_rho, min=30.0, max=550.0)
+        packed_density = torch.clamp(batch.density + delta_rho, min=30.0, max=550.0)
+        new_density = torch.maximum(batch.density, packed_density)
         new_density = torch.where(batch.mask, new_density, batch.density)
 
         # Net surface thickness multiplier: leeward wind deposition + isotropic storm loading - windward scouring

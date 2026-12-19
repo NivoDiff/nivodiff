@@ -178,6 +178,8 @@ class BeraRecord:
     texte_accidentel: str
     texte_naturel: str
     texte_stabilite: str
+    evol_1: Optional[int] = None
+    evol_2: Optional[int] = None
 
     @property
     def massif_key(self) -> str:
@@ -202,7 +204,8 @@ class BeraRecord:
             else:
                 danger = self.risque_maxi if self.risque_maxi is not None else max(self.risque_1, self.risque_2)
         else:
-            danger = self.risque_maxi if self.risque_maxi is not None else self.risque_1
+            peaks = [v for v in (self.risque_maxi, self.risque_1, self.evol_1) if v is not None]
+            danger = max(peaks) if peaks else None
 
         crit = bool(self.aspects.get(aspect.upper(), False)) if aspect else False
         return danger, crit
@@ -240,6 +243,11 @@ class BeraRecord:
         return row
 
 
+def _to_danger(val: Optional[str]) -> Optional[int]:
+    v = _to_int(val)
+    return v if (v is not None and 1 <= v <= 5) else None
+
+
 def parse_bera_xml(xml_bytes: bytes | str) -> BeraRecord:
     """Parse a Météo-France BRA/BERA XML bulletin into a structured BeraRecord.
 
@@ -273,13 +281,16 @@ def parse_bera_xml(xml_bytes: bytes | str) -> BeraRecord:
     risque_el = cartouche.find("RISQUE") if cartouche is not None else None
     pente_el = cartouche.find("PENTE") if cartouche is not None else None
 
-    risque_maxi = _to_int(risque_el.attrib.get("RISQUEMAXI")) if risque_el is not None else None
-    risque_1 = _to_int(risque_el.attrib.get("RISQUE1")) if risque_el is not None else None
-    risque_2 = _to_int(risque_el.attrib.get("RISQUE2")) if risque_el is not None else None
-    altitude_limit = _to_int(risque_el.attrib.get("ALTITUDE")) if risque_el is not None else None
+    risque_maxi = _to_danger(risque_el.attrib.get("RISQUEMAXI")) if risque_el is not None else None
+    risque_1 = _to_danger(risque_el.attrib.get("RISQUE1")) if risque_el is not None else None
+    risque_2 = _to_danger(risque_el.attrib.get("RISQUE2")) if risque_el is not None else None
+    evol_1 = _to_danger(risque_el.attrib.get("EVOLURISQUE1")) if risque_el is not None else None
+    evol_2 = _to_danger(risque_el.attrib.get("EVOLURISQUE2")) if risque_el is not None else None
+    alt_raw = _to_int(risque_el.attrib.get("ALTITUDE")) if risque_el is not None else None
+    altitude_limit = alt_raw if (alt_raw is not None and alt_raw > 0) else None
     loc_1 = (risque_el.attrib.get("LOC1", "") if risque_el is not None else "").strip()
     loc_2 = (risque_el.attrib.get("LOC2", "") if risque_el is not None else "").strip()
-    risque_j2 = _to_int(risque_el.attrib.get("RISQUEMAXIJ2")) if risque_el is not None else None
+    risque_j2 = _to_danger(risque_el.attrib.get("RISQUEMAXIJ2")) if risque_el is not None else None
 
     aspects: Dict[str, bool] = {}
     for asp in ASPECTS_8:
@@ -323,6 +334,8 @@ def parse_bera_xml(xml_bytes: bytes | str) -> BeraRecord:
         texte_accidentel=(acc_el.text or "").strip() if acc_el is not None else "",
         texte_naturel=(nat_el.text or "").strip() if nat_el is not None else "",
         texte_stabilite=texte_stabilite,
+        evol_1=evol_1,
+        evol_2=evol_2,
     )
 
 
@@ -563,27 +576,42 @@ def danger_at_from_row(
     r1 = row.get("risque_1")
     r2 = row.get("risque_2")
     rmax = row.get("risque_maxi")
-    loc1 = str(row.get("loc_1") or "")
-    loc2 = str(row.get("loc_2") or "")
+    l1 = str(row.get("loc_1") or "").lower()
+    l2 = str(row.get("loc_2") or "").lower()
 
+    def _valid_lvl(v: object) -> Optional[int]:
+        if v is None or pd.isna(v):
+            return None
+        iv = int(v)
+        return iv if 1 <= iv <= 5 else None
+
+    r1_v, r2_v, rmax_v = _valid_lvl(r1), _valid_lvl(r2), _valid_lvl(rmax)
     danger: Optional[int] = None
     if (
         elevation_m is not None
         and not pd.isna(elevation_m)
         and pd.notna(alt_lim)
-        and pd.notna(r1)
-        and pd.notna(r2)
+        and r1_v is not None
+        and r2_v is not None
     ):
-        if "<" in loc1 and ">" in loc2:
-            danger = int(r1) if float(elevation_m) < float(alt_lim) else int(r2)
-        elif ">" in loc1 and "<" in loc2:
-            danger = int(r1) if float(elevation_m) > float(alt_lim) else int(r2)
-        elif pd.notna(rmax):
-            danger = int(rmax)
-    elif pd.notna(rmax):
-        danger = int(rmax)
-    elif pd.notna(r1):
-        danger = int(r1)
+        z = float(elevation_m)
+        lim = float(alt_lim)
+        l1_below = ("<" in l1) or ("dessous" in l1)
+        l2_above = (">" in l2) or ("dessus" in l2)
+        l1_above = (">" in l1) or ("dessus" in l1)
+        l2_below = ("<" in l2) or ("dessous" in l2)
+        if l1_above and l2_below:
+            danger = r1_v if z >= lim else r2_v
+        elif (l1_below and l2_above) or (not l1 and not l2):
+            danger = r1_v if z < lim else r2_v
+        else:
+            danger = rmax_v if rmax_v is not None else max(r1_v, r2_v)
+    elif rmax_v is not None:
+        danger = rmax_v
+    elif r1_v is not None:
+        danger = r1_v
+    elif r2_v is not None:
+        danger = r2_v
 
     crit = False
     if aspect and isinstance(aspect, str):

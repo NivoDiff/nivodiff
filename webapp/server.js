@@ -60,8 +60,7 @@ function computeD3RefCurve(buf, ny, nx, stride) {
   return curve;
 }
 
-function d3RefProb(reg, zElev) {
-  const curve = reg.pD3Curve;
+function d3CurveAt(curve, zElev) {
   const f = (zElev - (D3_Z_MIN + D3_Z_STEP * 0.5)) / D3_Z_STEP;
   if (f <= 0) return curve[0];
   if (f >= D3_Z_BINS - 1) return curve[D3_Z_BINS - 1];
@@ -71,32 +70,113 @@ function d3RefProb(reg, zElev) {
 }
 
 /**
- * Compute the empirical median baseline probability pBase per (massifIndex, elevationBand) at startup.
- * Anchors within-massif modulation mPhys around 1.00 for every massif and elevation band,
- * eliminating systematic upward/downward bias against global BERA_REF_PROB constants.
+ * Compute per-massif median D3 odds multiplier relative to the regional elevation curve so
+ * Simu Risque 3 stays centered around BRA 3.0 on every massif (including shallow-pack massifs).
  */
-function computeLiveBaseRefTable(buf, ny, nx, stride, baseMassifs) {
-  const nMassifs = baseMassifs.length;
-  const hists = new Array(nMassifs * 2);
-  const counts = new Uint32Array(nMassifs * 2);
+function computeD3MassifOddsScale(buf, ny, nx, stride, curve, nMassifs) {
+  const buckets = Array.from({ length: nMassifs }, () => []);
   const total = ny * nx;
-  for (let i = 0; i < total; i++) {
+  for (let i = 0; i < total; i += 4) {
     const o = i * stride;
     const mi = buf[o + 5];
     if (mi >= nMassifs) continue;
     const z = buf[o] | (buf[o + 1] << 8);
-    if (z < 1200) continue;
-    const m = baseMassifs[mi];
-    const hasSplit = Boolean(m && m.alt && m.r1 != null && m.r2 != null && m.r1 !== m.r2);
-    const band = hasSplit && z >= m.alt ? 1 : 0;
-    const key = mi * 2 + band;
-    let h = hists[key];
-    if (!h) {
-      h = new Uint32Array(256);
-      hists[key] = h;
+    if (z < D3_Z_MIN) continue;
+    const p = Math.max(1e-3, Math.min(0.499, buf[o + 7] / 500.0));
+    const pref = d3CurveAt(curve, z);
+    buckets[mi].push((p / (1 - p)) / (pref / (1 - pref)));
+  }
+  const scale = new Float64Array(nMassifs);
+  scale.fill(1.0);
+  for (let mi = 0; mi < nMassifs; mi++) {
+    const arr = buckets[mi];
+    if (arr.length < 25) continue;
+    arr.sort((a, b) => a - b);
+    const med = arr[arr.length >> 1];
+    if (Number.isFinite(med) && med > 0) {
+      scale[mi] = Math.max(0.25, Math.min(2.5, med));
     }
-    h[buf[o + 6]]++;
-    counts[key]++;
+  }
+  return scale;
+}
+
+function d3RefProb(reg, zElev, mIdx = -1) {
+  const baseP = d3CurveAt(reg.pD3Curve, zElev);
+  if (mIdx < 0 || !reg.pD3MassifScale || mIdx >= reg.pD3MassifScale.length) return baseP;
+  const s = reg.pD3MassifScale[mIdx];
+  if (s === 1.0) return baseP;
+  const odds = (baseP / (1 - baseP)) * s;
+  return Math.max(0.02, Math.min(0.49, odds / (1 + odds)));
+}
+
+function massifSplitBand(m, zElev, lat, lon) {
+  if (!m || m.r1 == null || m.r2 == null || m.r1 === m.r2) return 0;
+  const alt = Number(m.alt || 0);
+  if (alt > 0) return zElev >= alt ? 1 : 0;
+  const u1 = String(m.loc1 || "").trim().toUpperCase();
+  const u2 = String(m.loc2 || "").trim().toUpperCase();
+  const latMid = m.lat_mid ?? m.lat;
+  const lonMid = m.lon_mid ?? m.lon;
+  if (lat != null && Number.isFinite(lat) && Number.isFinite(latMid)) {
+    if ((u1 === "S" || u1 === "SUD") && (u2 === "N" || u2 === "NORD")) return lat > latMid ? 1 : 0;
+    if ((u1 === "N" || u1 === "NORD") && (u2 === "S" || u2 === "SUD")) return lat < latMid ? 1 : 0;
+  }
+  if (lon != null && Number.isFinite(lon) && Number.isFinite(lonMid)) {
+    if ((u1 === "E" || u1 === "EST") && (u2 === "W" || u2 === "OUEST")) return lon < lonMid ? 1 : 0;
+    if ((u1 === "W" || u1 === "OUEST") && (u2 === "E" || u2 === "EST")) return lon > lonMid ? 1 : 0;
+  }
+  return 0;
+}
+
+/**
+ * Compute pixel-mean geographic midpoints (lat_mid, lon_mid) and empirical median baseline pBase
+ * per (massifIndex, splitBand) at startup.
+ */
+function computeLiveBaseRefTable(buf, ny, nx, stride, baseMassifs, latMax, lonMin, rScale, cScale, rOff, cOff) {
+  const nMassifs = baseMassifs.length;
+  const latSum = new Float64Array(nMassifs);
+  const lonSum = new Float64Array(nMassifs);
+  const mCounts = new Uint32Array(nMassifs);
+  for (let r = 0; r < ny; r += 2) {
+    const lat = latMax - (r + rOff) / rScale;
+    const rowOff = r * nx;
+    for (let c = 0; c < nx; c += 2) {
+      const mi = buf[(rowOff + c) * stride + 5];
+      if (mi >= nMassifs) continue;
+      latSum[mi] += lat;
+      lonSum[mi] += lonMin + (c + cOff) / cScale;
+      mCounts[mi]++;
+    }
+  }
+  for (let mi = 0; mi < nMassifs; mi++) {
+    if (mCounts[mi] > 0 && baseMassifs[mi]) {
+      baseMassifs[mi].lat_mid = Number((latSum[mi] / mCounts[mi]).toFixed(4));
+      baseMassifs[mi].lon_mid = Number((lonSum[mi] / mCounts[mi]).toFixed(4));
+    }
+  }
+
+  const hists = new Array(nMassifs * 2);
+  const counts = new Uint32Array(nMassifs * 2);
+  for (let r = 0; r < ny; r++) {
+    const lat = latMax - (r + rOff) / rScale;
+    const rowOff = r * nx;
+    for (let c = 0; c < nx; c++) {
+      const o = (rowOff + c) * stride;
+      const mi = buf[o + 5];
+      if (mi >= nMassifs) continue;
+      const z = buf[o] | (buf[o + 1] << 8);
+      if (z < 1200) continue;
+      const lon = lonMin + (c + cOff) / cScale;
+      const band = massifSplitBand(baseMassifs[mi], z, lat, lon);
+      const key = mi * 2 + band;
+      let h = hists[key];
+      if (!h) {
+        h = new Uint32Array(256);
+        hists[key] = h;
+      }
+      h[buf[o + 6]]++;
+      counts[key]++;
+    }
   }
   const table = new Float64Array(nMassifs * 2);
   for (let key = 0; key < nMassifs * 2; key++) {
@@ -113,7 +193,6 @@ function computeLiveBaseRefTable(buf, ny, nx, stride, baseMassifs) {
       }
     }
   }
-  // Cross-fill any empty split band from the massif's sibling band
   for (let mi = 0; mi < nMassifs; mi++) {
     if (table[mi * 2] === 0 && table[mi * 2 + 1] > 0) table[mi * 2] = table[mi * 2 + 1];
     if (table[mi * 2 + 1] === 0 && table[mi * 2] > 0) table[mi * 2 + 1] = table[mi * 2];
@@ -121,12 +200,11 @@ function computeLiveBaseRefTable(buf, ny, nx, stride, baseMassifs) {
   return table;
 }
 
-function liveBaseRefProb(reg, mIdx, baseM, zElev) {
-  const hasSplit = Boolean(baseM && baseM.alt && baseM.r1 != null && baseM.r2 != null && baseM.r1 !== baseM.r2);
-  const band = hasSplit && zElev >= baseM.alt ? 1 : 0;
+function liveBaseRefProb(reg, mIdx, baseM, zElev, lat = null, lon = null) {
+  const band = massifSplitBand(baseM, zElev, lat, lon);
   const v = reg.pLiveRefTable ? reg.pLiveRefTable[mIdx * 2 + band] : 0;
   if (v > 0) return v;
-  const dBase = dangerForElevation(baseM, zElev);
+  const dBase = dangerForElevation(baseM, zElev, lat, lon);
   return BERA_REF_PROB[Math.max(1, Math.min(5, Math.round(dBase)))] || 0.114;
 }
 
@@ -154,6 +232,7 @@ const REGIONS = Array.isArray(META.regions)
         hrCOff = (r.hr_fx - 1) / (2 * r.hr_fx);
       }
 
+      const pD3Curve = computeD3RefCurve(buf, r.ny, r.nx, stride);
       return {
         key: r.key,
         ny: r.ny,
@@ -168,8 +247,11 @@ const REGIONS = Array.isArray(META.regions)
         rOff,
         cOff,
         buf,
-        pD3Curve: computeD3RefCurve(buf, r.ny, r.nx, stride),
-        pLiveRefTable: computeLiveBaseRefTable(buf, r.ny, r.nx, stride, META.massifs || []),
+        pD3Curve,
+        pD3MassifScale: computeD3MassifOddsScale(buf, r.ny, r.nx, stride, pD3Curve, (META.massifs || []).length),
+        pLiveRefTable: computeLiveBaseRefTable(
+          buf, r.ny, r.nx, stride, META.massifs || [], latMax, lonMin, rScale, cScale, rOff, cOff
+        ),
         hrBuf,
         hrNy,
         hrNx,
@@ -183,6 +265,9 @@ const REGIONS = Array.isArray(META.regions)
       (() => {
         const stride = META.stride || 12;
         const buf = fs.readFileSync(path.join(DATA_DIR, "alpes_nord_grid.bin"));
+        const rScale = (META.ny - 1) / (META.bounds[1] - META.bounds[0]);
+        const cScale = (META.nx - 1) / (META.bounds[3] - META.bounds[2]);
+        const pD3Curve = computeD3RefCurve(buf, META.ny, META.nx, stride);
         return {
           key: "alpes_nord",
           ny: META.ny,
@@ -192,13 +277,16 @@ const REGIONS = Array.isArray(META.regions)
           latMax: META.bounds[1],
           lonMin: META.bounds[2],
           lonMax: META.bounds[3],
-          rScale: (META.ny - 1) / (META.bounds[1] - META.bounds[0]),
-          cScale: (META.nx - 1) / (META.bounds[3] - META.bounds[2]),
+          rScale,
+          cScale,
           rOff: 0,
           cOff: 0,
           buf,
-          pD3Curve: computeD3RefCurve(buf, META.ny, META.nx, stride),
-          pLiveRefTable: computeLiveBaseRefTable(buf, META.ny, META.nx, stride, META.massifs || []),
+          pD3Curve,
+          pD3MassifScale: computeD3MassifOddsScale(buf, META.ny, META.nx, stride, pD3Curve, (META.massifs || []).length),
+          pLiveRefTable: computeLiveBaseRefTable(
+            buf, META.ny, META.nx, stride, META.massifs || [], META.bounds[1], META.bounds[2], rScale, cScale, 0, 0
+          ),
           hrBuf: null,
           hrNy: 0,
           hrNx: 0,
@@ -411,6 +499,18 @@ function samplePoint(lat, lon, scen, group, tracked) {
     buf[o01 + off] * w01 +
     buf[o11 + off] * w11;
 
+  // Same-massif bilinear weights for massif-conditioned model outputs (p9, ssk, ac)
+  // so out-of-bounds (255 -> 0) and neighboring massifs never bleed across borders.
+  const mw00 = buf[o00 + 5] === rawMIdx ? w00 : 0;
+  const mw10 = buf[o10 + 5] === rawMIdx ? w10 : 0;
+  const mw01 = buf[o01 + 5] === rawMIdx ? w01 : 0;
+  const mw11 = buf[o11 + 5] === rawMIdx ? w11 : 0;
+  const mwSum = mw00 + mw10 + mw01 + mw11;
+  const bilerpModelU8 = (off) =>
+    mwSum > 1e-6
+      ? (buf[o00 + off] * mw00 + buf[o10 + off] * mw10 + buf[o01 + off] * mw01 + buf[o11 + off] * mw11) / mwSum
+      : buf[oNear + off];
+
   const z00 = buf[o00] | (buf[o00 + 1] << 8);
   const z10 = buf[o10] | (buf[o10 + 1] << 8);
   const z01 = buf[o01] | (buf[o01 + 1] << 8);
@@ -446,9 +546,9 @@ function samplePoint(lat, lon, scen, group, tracked) {
   const liveM = bra.state.liveMassifs[rawMIdx];
 
   const isD3 = scen === "d3";
-  const p9 = bilerpU8(isD3 ? 7 : 6) / 500.0;
-  const ssk = bilerpU8(8) / 50.0;
-  const ac = bilerpU8(9) / 100.0;
+  const p9 = bilerpModelU8(isD3 ? 7 : 6) / 500.0;
+  const ssk = bilerpModelU8(8) / 50.0;
+  const ac = bilerpModelU8(9) / 100.0;
   const forestPct = stride >= 12 ? bilerpU8(10) : 0;
   const runoutAlpha = stride >= 12 ? bilerpU8(11) : 0;
 
@@ -459,7 +559,7 @@ function samplePoint(lat, lon, scen, group, tracked) {
     const leeW = Math.max(0, Math.min(1, (lee + 0.35) / 0.40));
     const northW = aspectCritWeight(asp, D3_NORTH_SET);
     critW = Math.max(leeW, northW);
-    const pRef = d3RefProb(reg, z);
+    const pRef = d3RefProb(reg, z, rawMIdx);
     const pc = Math.max(1e-4, Math.min(1 - 1e-4, p9));
     mLocal = Math.max(0.45, Math.min(2.50, (pc / (1 - pc)) / (pRef / (1 - pRef))));
     dLocalRaw = danger + Math.log2(mLocal);
@@ -468,9 +568,9 @@ function samplePoint(lat, lon, scen, group, tracked) {
     const oddsLive = (pRefLive / (1 - pRefLive)) * mLocal;
     pLive = oddsLive / (1 + oddsLive);
   } else {
-    const pRefBase = liveBaseRefProb(reg, rawMIdx, baseM, z);
+    const pRefBase = liveBaseRefProb(reg, rawMIdx, baseM, z, lat, lon);
     const critWBase = aspectCritWeight(asp, bra.state.baseCritSets[rawMIdx]);
-    danger = dangerForElevation(liveM, z);
+    danger = dangerForElevation(liveM, z, lat, lon);
     critW = aspectCritWeight(asp, bra.state.liveCritSets[rawMIdx]);
     const res = computePixelLiveRisk(p9, pRefBase, critWBase, danger, critW, asp, sx, baseM, liveM);
     dLocal = res.dLocal;
@@ -513,8 +613,12 @@ function samplePoint(lat, lon, scen, group, tracked) {
     bera_titre: liveM.titre || "",
     bera_comment: liveM.commentaire || "",
     bera_alt: isD3 ? null : liveM.alt,
+    bera_loc1: isD3 ? "" : (liveM.loc1 || ""),
+    bera_loc2: isD3 ? "" : (liveM.loc2 || ""),
     bera_r1: isD3 ? 3 : liveM.r1,
     bera_r2: isD3 ? 3 : liveM.r2,
+    bera_r1_init: isD3 ? null : (liveM.r1_init ?? null),
+    bera_evol1: isD3 ? null : (liveM.evol1 ?? null),
     bera_aspects: isD3 ? null : liveM.aspects,
     snowline_n: liveM.snowline_n || 0,
     snowline_s: liveM.snowline_s || 0,
@@ -586,7 +690,11 @@ app.get("/api/bra/status", (_req, res) => {
       r1: m.r1,
       r2: m.r2,
       rmax: m.rmax,
+      r1_init: m.r1_init ?? null,
+      evol1: m.evol1 ?? null,
       alt: m.alt,
+      loc1: m.loc1 || "",
+      loc2: m.loc2 || "",
       snowline_n: m.snowline_n || 0,
       snowline_s: m.snowline_s || 0,
       aspects: m.aspects,
@@ -643,8 +751,8 @@ app.post("/api/route", (req, res) => {
   stats.record("route", req);
   bra.maybeTriggerBackgroundRefresh();
   const rawPts = Array.isArray(req.body?.points) ? req.body.points : [];
-  if (rawPts.length < 2 || rawPts.length > 400) {
-    return res.status(400).json({ error: "Provide between 2 and 400 waypoints" });
+  if (rawPts.length < 2 || rawPts.length > 600) {
+    return res.status(400).json({ error: "Provide between 2 and 600 waypoints" });
   }
   const pts = [];
   for (let i = 0; i < rawPts.length; i++) {
@@ -1048,7 +1156,7 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
         const snowlineEff = snowlineRaw > 0 ? (isD3 ? Math.max(900, snowlineRaw - 250) : snowlineRaw) : 0;
         if (snowlineEff > 0 && zElev < snowlineEff) continue;
 
-        const dBeraQuick = isD3 ? 3 : dangerForElevation(liveM, zElev);
+        const dBeraQuick = isD3 ? 3 : dangerForElevation(liveM, zElev, lat, lons[px]);
 
         if (sl < 30.0) {
           const runoutThresh = runoutThresholdForDanger(dBeraQuick);
@@ -1062,7 +1170,15 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
           continue;
         }
 
-        const p9 = (buf[o00 + pOff] * w00 + buf[o10 + pOff] * w10 + buf[o01 + pOff] * w01 + buf[o11 + pOff] * w11) / 500.0;
+        const mw00 = buf[o00 + 5] === mIdx ? w00 : 0;
+        const mw10 = buf[o10 + 5] === mIdx ? w10 : 0;
+        const mw01 = buf[o01 + 5] === mIdx ? w01 : 0;
+        const mw11 = buf[o11 + 5] === mIdx ? w11 : 0;
+        const mwSum = mw00 + mw10 + mw01 + mw11;
+        const p9Raw = mwSum > 1e-6
+          ? (buf[o00 + pOff] * mw00 + buf[o10 + pOff] * mw10 + buf[o01 + pOff] * mw01 + buf[o11 + pOff] * mw11) / mwSum
+          : buf[oNear + pOff];
+        const p9 = p9Raw / 500.0;
         const forestPct = stride >= 12
           ? buf[o00 + 10] * w00 + buf[o10 + 10] * w10 + buf[o01 + 10] * w01 + buf[o11 + 10] * w11
           : 0;
@@ -1074,7 +1190,7 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
           const leeW = Math.max(0, Math.min(1, (lee + 0.35) / 0.40));
           const northW = aspectCritWeight(asp, D3_NORTH_SET);
           critW = Math.max(leeW, northW);
-          const pRef = d3RefProb(reg, zElev);
+          const pRef = d3RefProb(reg, zElev, mIdx);
           const pc = p9 < 1e-4 ? 1e-4 : p9 > 0.999 ? 0.999 : p9;
           mLocal = (pc / (1 - pc)) / (pRef / (1 - pRef));
           if (mLocal < 0.45) mLocal = 0.45;
@@ -1083,7 +1199,7 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
           if (dLocal < 1.0) dLocal = 1.0;
           else if (dLocal > 5.0) dLocal = 5.0;
         } else {
-          const pRefBase = liveBaseRefProb(reg, mIdx, baseM, zElev);
+          const pRefBase = liveBaseRefProb(reg, mIdx, baseM, zElev, lat, lons[px]);
           const critWBase = aspectCritWeight(asp, baseCritSets[mIdx]);
           dBera = dBeraQuick;
           critW = aspectCritWeight(asp, liveCritSets[mIdx]);

@@ -491,6 +491,62 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
         assert.ok(Math.abs(logSum / 8) < 0.02, `Live mLocal mean log2 bias too large: ${logSum / 8}`);
         assert.ok(leeRes.dLocal > windRes.dLocal - 0.05 && leeRes.dLocal < 3.6, `Expected realistic leeward dLocal in BRA 3, got ${leeRes.dLocal}`);
         assert.ok(windRes.dLocal < 3.2, `Windward scoured slope must not jump near BRA 4, got ${windRes.dLocal}`);
+
+        // 8. 3-case BRA XML structure tests: uniform temporal evolution, geographic S/N split, and -1 unrated guard
+        const xmlEvol = `<BULLETINS_NEIGE_AVALANCHE ID="66" MASSIF="HAUTE-BIGORRE" DATEBULLETIN="2026-12-19T16:00:00" DATEVALIDITE="2026-12-20T18:00:00">
+          <CARTOUCHERISQUE><RISQUE RISQUE1="2" EVOLURISQUE1="3" LOC1="" ALTITUDE="" RISQUE2="" EVOLURISQUE2="" LOC2="" RISQUEMAXI="3"/><PENTE N="true" NE="true" NW="true"/></CARTOUCHERISQUE>
+        </BULLETINS_NEIGE_AVALANCHE>`;
+        const pEvol = parseBeraXml(xmlEvol);
+        assert.strictEqual(pEvol.alt, null, "Uniform temporal evolution must NOT fabricate alt=2000");
+        assert.strictEqual(pEvol.r1, 3);
+        assert.strictEqual(pEvol.r2, 3);
+        assert.strictEqual(pEvol.r1_init, 2);
+        assert.strictEqual(pEvol.evol1, 3);
+        assert.strictEqual(dangerForElevation(pEvol, 1500), 3);
+        assert.strictEqual(dangerForElevation(pEvol, 2600), 3);
+
+        const xmlGeo = `<BULLETINS_NEIGE_AVALANCHE ID="11" MASSIF="HAUTE-MAURIENNE" DATEBULLETIN="2026-12-19T16:00:00" DATEVALIDITE="2026-12-20T18:00:00">
+          <CARTOUCHERISQUE><RISQUE RISQUE1="3" EVOLURISQUE1="" LOC1="S" ALTITUDE="" RISQUE2="2" EVOLURISQUE2="" LOC2="N" RISQUEMAXI="3"/><PENTE N="true" E="true" W="true"/></CARTOUCHERISQUE>
+        </BULLETINS_NEIGE_AVALANCHE>`;
+        const pGeo = { ...parseBeraXml(xmlGeo), lat_mid: 45.28, lon_mid: 6.95 };
+        assert.strictEqual(pGeo.alt, null);
+        assert.strictEqual(pGeo.r1, 3);
+        assert.strictEqual(pGeo.r2, 2);
+        assert.strictEqual(dangerForElevation(pGeo, 1700, 45.20, 6.95), 3, "Southern Haute-Maurienne must be BRA 3 at all elevations");
+        assert.strictEqual(dangerForElevation(pGeo, 2800, 45.35, 6.95), 2, "Northern Haute-Maurienne must be BRA 2 at all elevations");
+
+        const xmlUnrated = `<BULLETINS_NEIGE_AVALANCHE ID="68" MASSIF="ANDORRE" DATEBULLETIN="2025-06-11T16:00:00" DATEVALIDITE="2025-06-12T18:00:00">
+          <CARTOUCHERISQUE><RISQUE RISQUE1="-1" RISQUE2="-1" RISQUEMAXI="-1"/></CARTOUCHERISQUE>
+        </BULLETINS_NEIGE_AVALANCHE>`;
+        const pUnrated = parseBeraXml(xmlUnrated);
+        assert.ok(pUnrated.r1 >= 1 && pUnrated.rmax >= 1, "Unrated -1 XML tags must never leak negative danger levels");
+
+        // 9. Stats visitor batch cap (<= 500 per Firestore commit)
+        const stCap = createStatsTracker({ enabled: false, projectId: "demo-project" });
+        for (let i = 0; i < 620; i++) {
+          stCap.record("open", { headers: { "user-agent": "Mozilla/5.0", "x-forwarded-for": `198.51.100.${i}` } }, d);
+        }
+        const bkt620 = stCap._pending.get("2026-12-18");
+        assert.strictEqual(bkt620.hashes.size, 620);
+        const commit620 = stCap._buildCommitPayload("2026-12-18", bkt620);
+        const visTransform = commit620.writes[0].updateTransforms.find((t) => t.fieldPath === "visitorHashes");
+        assert.strictEqual(visTransform.appendMissingElements.values.length, 500);
+
+        // 10. UI Critique (Violet), race-free inspectReqId, geographic split formatter, and 360-pt GPX sampling
+        assert.ok(html.includes('"Critique (Violet)"'), "Missing Critique (Violet) verdict badge in index.html");
+        assert.ok(html.includes("let inspectReqId = 0;"), "Missing inspectReqId race guard in index.html");
+        assert.ok(html.includes("function formatBraLocLabel("), "Missing formatBraLocLabel in index.html");
+        assert.ok(html.includes("downsamplePoints(pts, 360)"), "Expected 360-point GPX sampling in index.html");
+
+        // 11. Simu Risque 3 centering across Haute-Ariège & Orlu (must center near 3.0, never collapse to 1.85 floor)
+        const ptHaD3 = srv.samplePoint(42.68, 1.72, "d3", "large_spaced", false);
+        const ptOrluD3 = srv.samplePoint(42.73, 1.86, "d3", "large_spaced", false);
+        for (const [lbl, pt] of [["Haute-Ariege", ptHaD3], ["Orlu", ptOrluD3]]) {
+          assert.ok(pt && !pt.outOfBounds, `${lbl} test point should be inside BRA massif`);
+          if (!pt.isSnowFree) {
+            assert.ok(pt.dLocal >= 2.3 && pt.dLocal <= 3.7, `${lbl} Simu R3 dLocal out of centered range: ${pt.dLocal}`);
+          }
+        }
       }
 
       console.log("ALL_NODE_TESTS_OK");
@@ -509,3 +565,113 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
     )
     assert proc.returncode == 0, f"Node regression suite failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "ALL_NODE_TESTS_OK" in proc.stdout
+
+
+def test_deep_audit_physics_terrain_and_pro_regressions(tmp_path: Path) -> None:
+    """Verify deep-audit fixes across WindSlabModule, ThinSpotIntegrator, Winstral Sx, bare-ground .pro, and BERA XML."""
+    from nivodiff.data.bera import danger_at_from_row, parse_bera_xml
+    from nivodiff.data.snowpack_io import parse_latest_snowpack_profile
+    from nivodiff.data.terrain import compute_winstral_sx
+    from nivodiff.physics.constitutive import ConstitutiveOutputs, SnowConstitutiveModel
+    from nivodiff.physics.thin_spots import ThinSpotIntegrator
+    from nivodiff.physics.wind_slab import DifferentiableWindSlab
+
+    # 1. Dense melt-freeze crust / ice (720 kg/m^3, grain_type 6=MF) must NOT be clamped down to 550 kg/m^3 under zero wind
+    crust_prof = SnowProfile(
+        thickness=np.array([0.08, 0.25, 0.40], dtype=np.float32),
+        density=np.array([720.0, 260.0, 310.0], dtype=np.float32),
+        temperature=np.array([270.15, 269.15, 271.15], dtype=np.float32),
+        grain_size=np.array([1.2e-3, 0.8e-3, 1.0e-3], dtype=np.float32),
+        grain_type=np.array([6, 2, 3], dtype=np.int64),
+        lwc=np.zeros(3, dtype=np.float32),
+    )
+    ws = DifferentiableWindSlab()
+    out_b = ws(
+        collate_profiles([crust_prof]),
+        wind_drift_raw=torch.tensor([0.0]),
+        lee_alignment=torch.tensor([0.0]),
+        winstral_sx_deg=torch.tensor([0.0]),
+        snow72_raw=torch.tensor([0.0]),
+    )
+    assert float(out_b.batch.density[0, 0].detach()) == 720.0
+
+    # 2. ThinSpotIntegrator must work in float64 AND never pick invalid surface layer k=0 when valid weak layer exists
+    batch32 = collate_profiles([make_archetype_profile("persistent_slab")])
+    batch64 = batch32.__class__(
+        thickness=batch32.thickness.double(),
+        density=batch32.density.double(),
+        temperature=batch32.temperature.double(),
+        grain_size=batch32.grain_size.double(),
+        grain_type=batch32.grain_type,
+        lwc=batch32.lwc.double(),
+        mask=batch32.mask,
+    )
+    prior = SnowConstitutiveModel(learnable=False).double()
+    c64 = prior(batch64, slope_deg=torch.tensor([38.0], dtype=torch.float64))
+    tsi = ThinSpotIntegrator(n_quadrature=5).double()
+    trig64 = tsi(batch64, c64, slope_deg=torch.tensor([38.0], dtype=torch.float64))
+    assert trig64.p_slab.dtype == torch.float64 and torch.isfinite(trig64.p_slab).all()
+    assert int(trig64.dominant_layer_idx[0]) >= 1
+
+    # Force zero trigger probability everywhere by extreme shear strength: dominant_layer_idx must still be >= 1
+    c_huge = ConstitutiveOutputs(
+        elastic_modulus=c64.elastic_modulus,
+        shear_strength=c64.shear_strength * 1e6,
+        wl_compliance=c64.wl_compliance * 1e-6,
+        delta_log_E=c64.delta_log_E,
+        delta_log_tau=c64.delta_log_tau,
+        delta_log_cwl=c64.delta_log_cwl,
+    )
+    trig_zero = tsi(batch64, c_huge, slope_deg=torch.tensor([25.0], dtype=torch.float64))
+    assert int(trig_zero.dominant_layer_idx[0]) >= 1
+
+    # 3. compute_winstral_sx must be C0-continuous across all 45-deg sector boundaries
+    horizons = [12.0, -5.0, 22.0, 4.0, -18.0, 15.0, 8.0, -2.0]
+    for boundary in (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0):
+        sx_lo = compute_winstral_sx(horizons, (boundary - 0.05) % 360.0)
+        sx_hi = compute_winstral_sx(horizons, (boundary + 0.05) % 360.0)
+        assert abs(sx_hi - sx_lo) < 0.05, f"Discontinuity at {boundary} deg: {sx_lo} vs {sx_hi}"
+
+    # 4. parse_latest_snowpack_profile must return None when final .pro block melted out to bare ground (0501,1,0)
+    pro_melt = tmp_path / "MELT21003_live.pro"
+    pro_melt.write_text(
+        textwrap.dedent(
+            """\
+            [STATION_PARAMETERS]
+            StationName=MELT
+            [DATA]
+            0500,01.12.2026 06:00:00
+            0501,2,0,25.0
+            0502,1,240.0
+            0503,1,-2.5
+            0506,1,0.0
+            0512,1,0.8
+            0513,2,440,0
+            0500,19.12.2026 06:00:00
+            0501,1,0
+            """
+        ),
+        encoding="utf-8",
+    )
+    assert parse_latest_snowpack_profile(pro_melt) is None
+    prof_dec01 = parse_latest_snowpack_profile(pro_melt, max_date="2026-12-05")
+    assert prof_dec01 is not None and prof_dec01.num_layers == 1
+
+    # 5. Python parse_bera_xml & danger_at_from_row parity on -1 unrated and uniform evolution
+    rec_evol = parse_bera_xml(
+        """<BULLETINS_NEIGE_AVALANCHE ID="66" MASSIF="HAUTE-BIGORRE" DATEBULLETIN="2026-12-19T16:00:00" DATEVALIDITE="2026-12-20T18:00:00">
+        <CARTOUCHERISQUE><RISQUE RISQUE1="2" EVOLURISQUE1="3" ALTITUDE="" RISQUE2="" RISQUEMAXI="3"/><PENTE N="true"/></CARTOUCHERISQUE>
+        </BULLETINS_NEIGE_AVALANCHE>"""
+    )
+    assert rec_evol.altitude_limit is None
+    assert rec_evol.evol_1 == 3
+    assert rec_evol.danger_at(1650.0, "N") == (3, True)
+
+    rec_unrated = parse_bera_xml(
+        """<BULLETINS_NEIGE_AVALANCHE ID="68" MASSIF="ANDORRE" DATEBULLETIN="2025-06-11T16:00:00" DATEVALIDITE="2025-06-12T18:00:00">
+        <CARTOUCHERISQUE><RISQUE RISQUE1="-1" RISQUE2="-1" RISQUEMAXI="-1"/></CARTOUCHERISQUE>
+        </BULLETINS_NEIGE_AVALANCHE>"""
+    )
+    assert rec_unrated.risque_maxi is None and rec_unrated.risque_1 is None
+    assert danger_at_from_row({"risque_maxi": -1, "risque_1": -1, "risque_2": -1, "altitude_limit": 2000}, 2200.0) == (None, False)
+

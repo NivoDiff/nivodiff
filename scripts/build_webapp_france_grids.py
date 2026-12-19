@@ -120,6 +120,52 @@ def _bilinear_resize(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
     ).astype(np.float32)
 
 
+_GEO_LOC_TOKENS = {"N", "S", "E", "W", "NORD", "SUD", "EST", "OUEST"}
+
+
+def _bra_entry_from_record(rec: Any, fallback_date: str = "") -> Dict[str, Any]:
+    alt = int(rec.altitude_limit) if (rec.altitude_limit is not None and int(rec.altitude_limit) > 0) else None
+    r1_init = rec.risque_1
+    ev1 = getattr(rec, "evol_1", None)
+    r2_init = rec.risque_2
+    ev2 = getattr(rec, "evol_2", None)
+    r1_peak = max(r1_init, ev1) if (r1_init is not None and ev1 is not None) else (r1_init if r1_init is not None else ev1)
+    r2_peak = max(r2_init, ev2) if (r2_init is not None and ev2 is not None) else (r2_init if r2_init is not None else ev2)
+    loc1 = (rec.loc_1 or "").strip()
+    loc2 = (rec.loc_2 or "").strip()
+    geo_split = (alt is None) and (r2_peak is not None) and (loc1.upper() in _GEO_LOC_TOKENS or loc2.upper() in _GEO_LOC_TOKENS)
+    if alt is not None:
+        r1 = int(r1_peak or rec.risque_maxi or 2)
+        r2 = int(r2_peak or rec.risque_maxi or r1)
+        rmax = int(rec.risque_maxi or max(r1, r2))
+    elif geo_split:
+        r1 = int(r1_peak or rec.risque_maxi or 2)
+        r2 = int(r2_peak)
+        rmax = int(rec.risque_maxi or max(r1, r2))
+    else:
+        rmax = int(rec.risque_maxi or r1_peak or 2)
+        r1 = rmax
+        r2 = rmax
+    return {
+        "r1": r1,
+        "r2": r2,
+        "rmax": rmax,
+        "r1_init": r1_init,
+        "evol1": ev1,
+        "r2_init": r2_init,
+        "evol2": ev2,
+        "alt": alt,
+        "loc1": loc1,
+        "loc2": loc2,
+        "date": (rec.date_bulletin or "")[:10] or fallback_date,
+        "date_validite": rec.date_validite or "",
+        "aspects": sorted([a for a, v in rec.aspects.items() if v]) or list(ASPECTS_8),
+        "snowline_n": int(rec.limite_neige_nord or 0),
+        "snowline_s": int(rec.limite_neige_sud or 0),
+        "accidentel": rec.texte_accidentel or "",
+    }
+
+
 def fetch_latest_bra_all36(target_day: date) -> Dict[str, Dict[str, Any]]:
     """Fetch most recent official BRA XML for all 36 French massifs.
 
@@ -145,20 +191,7 @@ def fetch_latest_bra_all36(target_day: date) -> Dict[str, Dict[str, Any]]:
             valid_ymd = (rec.date_validite or "")[:10]
             if not valid_ymd or valid_ymd < min_valid_str:
                 continue
-            found[mk] = {
-                "r1": int(rec.risque_1 or rec.risque_maxi or 2),
-                "r2": int(rec.risque_2 or rec.risque_maxi or 2),
-                "rmax": int(rec.risque_maxi or 2),
-                "alt": int(rec.altitude_limit or 2000),
-                "loc1": rec.loc_1 or "",
-                "loc2": rec.loc_2 or "",
-                "date": (rec.date_bulletin or "")[:10],
-                "date_validite": rec.date_validite or "",
-                "aspects": sorted([a for a, v in rec.aspects.items() if v]) or list(ASPECTS_8),
-                "snowline_n": int(rec.limite_neige_nord or 0),
-                "snowline_s": int(rec.limite_neige_sud or 0),
-                "accidentel": rec.texte_accidentel or "",
-            }
+            found[mk] = _bra_entry_from_record(rec)
             remaining.remove(mk)
         except Exception:
             continue
@@ -178,20 +211,7 @@ def fetch_latest_bra_all36(target_day: date) -> Dict[str, Dict[str, Any]]:
                     rec = parse_bera_xml(p.read_bytes())
                     mk = rec.massif_key
                     if mk in remaining:
-                        found[mk] = {
-                            "r1": int(rec.risque_1 or rec.risque_maxi or 2),
-                            "r2": int(rec.risque_2 or rec.risque_maxi or 2),
-                            "rmax": int(rec.risque_maxi or 2),
-                            "alt": int(rec.altitude_limit or 2000),
-                            "loc1": rec.loc_1 or "",
-                            "loc2": rec.loc_2 or "",
-                            "date": (rec.date_bulletin or "")[:10] or d.isoformat(),
-                            "date_validite": rec.date_validite or "",
-                            "aspects": sorted([a for a, v in rec.aspects.items() if v]) or list(ASPECTS_8),
-                            "snowline_n": int(rec.limite_neige_nord or 0),
-                            "snowline_s": int(rec.limite_neige_sud or 0),
-                            "accidentel": rec.texte_accidentel or "",
-                        }
+                        found[mk] = _bra_entry_from_record(rec, fallback_date=d.isoformat())
                         remaining.remove(mk)
                 except Exception:
                     continue
@@ -202,8 +222,27 @@ def fetch_latest_bra_all36(target_day: date) -> Dict[str, Dict[str, Any]]:
 
 def fetch_live_arome_all36() -> Dict[str, Dict[str, float]]:
     """Fetch 72h live AROME/ARPEGE wind & snowfall summary for all 36 massifs (2 batched calls)."""
+    from datetime import datetime, timezone
+
     out: Dict[str, Dict[str, float]] = {}
     url_base = "https://api.open-meteo.com/v1/meteofrance"
+    now_utc = datetime.now(timezone.utc)
+    t_min = (now_utc - timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M")
+    t_max = (now_utc + timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M")
+
+    def _clean_arr(vals: Optional[list], idxs: List[int], default: float) -> np.ndarray:
+        if not vals or not idxs:
+            return np.asarray([default], dtype=np.float64)
+        out_v = []
+        for idx in idxs:
+            v = vals[idx] if idx < len(vals) else None
+            if v is None:
+                out_v.append(default)
+            else:
+                fv = float(v)
+                out_v.append(fv if math.isfinite(fv) else default)
+        return np.asarray(out_v, dtype=np.float64)
+
     for s in range(0, len(ALL_MASSIF_KEYS), 18):
         chunk = ALL_MASSIF_KEYS[s : s + 18]
         lats = ",".join(f"{ALL_FRANCE_MASSIFS[k].lat_center:.4f}" for k in chunk)
@@ -229,14 +268,18 @@ def fetch_live_arome_all36() -> Dict[str, Dict[str, float]]:
             items = raw if isinstance(raw, list) else [raw]
             for mk, item in zip(chunk, items):
                 h = item.get("hourly") or {}
-                ta = np.asarray(h.get("temperature_2m") or [0.0], dtype=np.float64)
-                pr = np.asarray(h.get("precipitation") or [0.0], dtype=np.float64)
-                sf = np.asarray(h.get("snowfall") or [0.0], dtype=np.float64)
-                vw = np.asarray(h.get("wind_speed_10m") or [0.0], dtype=np.float64)
-                wd = np.asarray(h.get("wind_direction_10m") or [270.0], dtype=np.float64)
-                # Last 72h
-                n_h = min(72, len(ta))
-                ta, pr, sf, vw, wd = ta[-n_h:], pr[-n_h:], sf[-n_h:], vw[-n_h:], wd[-n_h:]
+                times = h.get("time") or []
+                idxs = [i for i, ts in enumerate(times) if t_min <= str(ts) <= t_max]
+                if not idxs:
+                    n_all = len(h.get("temperature_2m") or [])
+                    idxs = list(range(max(0, n_all - 72), n_all))
+                if len(idxs) > 72:
+                    idxs = idxs[-72:]
+                ta = _clean_arr(h.get("temperature_2m"), idxs, 0.0)
+                pr = _clean_arr(h.get("precipitation"), idxs, 0.0)
+                sf = _clean_arr(h.get("snowfall"), idxs, 0.0)
+                vw = _clean_arr(h.get("wind_speed_10m"), idxs, 0.0)
+                wd = _clean_arr(h.get("wind_direction_10m"), idxs, 270.0)
                 # Open-Meteo snowfall is in cm (1 cm fresh snow ≈ 1 mm SWE)
                 snow_h = np.where(sf > 0, sf, np.where(ta <= 1.0, pr, 0.0))
                 snow24 = float(np.sum(snow_h[-24:]))
@@ -553,7 +596,7 @@ def ensure_live_snowpack_all36(target_day: date) -> Tuple[Dict[str, Dict[Tuple[i
     for mk in ALL_MASSIF_KEYS:
         pmap = _load_latest_live_profiles(LIVE_SP_DIR, mk)
         pro_d = _latest_pro_date(LIVE_SP_DIR, mk)
-        if len(pmap) >= 8 and pro_d is not None and pro_d >= target_day:
+        if len(pmap) >= 1 and pro_d is not None and pro_d >= target_day:
             all_profs[mk] = pmap
         else:
             stale_massifs.append(mk)
@@ -752,10 +795,56 @@ def build_region_grid(
         flush=True,
     )
 
+    d3_nat_shift = np.array([0.3567, 0.3567, 0.3567, 0.3567, 0.1625], dtype=np.float32)
+    d3_nat_default = np.array([0.05, 0.70, 0.05, -0.35, 3.65], dtype=np.float32)
+
+    def _pick_station(mapping: Dict[Tuple[int, str], Any], se: int, a4: str) -> Any:
+        if not mapping:
+            return None
+        for key in ((se, a4), (2500, a4), (se, "N"), (2500, "N")):
+            if key in mapping:
+                return mapping[key]
+        return next(iter(mapping.values()))
+
+    def _eval_massif_danger_vec(
+        mm: Dict[str, Any],
+        zm: np.ndarray,
+        lat_m: np.ndarray,
+        lon_m: np.ndarray,
+        lat_mid_override: Optional[float] = None,
+        lon_mid_override: Optional[float] = None,
+    ) -> np.ndarray:
+        alt_v = mm.get("alt")
+        r1_v = float(mm["r1"])
+        r2_v = float(mm["r2"])
+        rmax_v = float(mm["rmax"])
+        if alt_v is not None and float(alt_v) > 0 and r1_v != r2_v:
+            l1 = str(mm.get("loc1") or "").lower()
+            l2 = str(mm.get("loc2") or "").lower()
+            if ((">" in l1) or ("dessus" in l1)) and (("<" in l2) or ("dessous" in l2)):
+                return np.where(zm >= float(alt_v), r1_v, r2_v).astype(np.float32)
+            return np.where(zm < float(alt_v), r1_v, r2_v).astype(np.float32)
+        if alt_v is None and r1_v != r2_v:
+            l1u = str(mm.get("loc1") or "").strip().upper()
+            l2u = str(mm.get("loc2") or "").strip().upper()
+            lat_mid_m = lat_mid_override if lat_mid_override is not None else (float(lat_m.mean()) if len(lat_m) else float(mm["lat"]))
+            lon_mid_m = lon_mid_override if lon_mid_override is not None else (float(lon_m.mean()) if len(lon_m) else float(mm["lon"]))
+            if l1u in {"N", "NORD"} or l2u in {"S", "SUD"}:
+                return np.where(lat_m >= lat_mid_m, r1_v, r2_v).astype(np.float32)
+            if l1u in {"S", "SUD"} or l2u in {"N", "NORD"}:
+                return np.where(lat_m < lat_mid_m, r1_v, r2_v).astype(np.float32)
+            if l1u in {"E", "EST"} or l2u in {"W", "OUEST"}:
+                return np.where(lon_m >= lon_mid_m, r1_v, r2_v).astype(np.float32)
+            if l1u in {"W", "OUEST"} or l2u in {"E", "EST"}:
+                return np.where(lon_m < lon_mid_m, r1_v, r2_v).astype(np.float32)
+        return np.full(len(zm), rmax_v, dtype=np.float32)
+
     def _eval_coarse(is_d3: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         p9 = np.full(n_c, 0.088, dtype=np.float32)
         ssk = np.full(n_c, 1.5, dtype=np.float32)
         ac = np.full(n_c, 0.45, dtype=np.float32)
+        lat_grid_c = (lat_max - (ry_c[:, None] + 0.5) * (lat_max - lat_min) / ny).repeat(cx, axis=1).reshape(-1)
+        lon_grid_c = (lon_min + (cx_c[None, :] + 0.5) * (lon_max - lon_min) / nx).repeat(cy, axis=0).reshape(-1)
         chunk = 2048
         for s0 in range(0, len(valid_c), chunk):
             sub_idx = valid_c[s0 : s0 + chunk]
@@ -768,7 +857,6 @@ def build_region_grid(
             drift_k = np.zeros(ml, dtype=np.float32)
             sn72_k = np.zeros(ml, dtype=np.float32)
             lee_k = np.zeros(ml, dtype=np.float32)
-            d3_nat_shift = np.array([0.3567, 0.3567, 0.3567, 0.3567, 0.1625], dtype=np.float32)
             for j, i in enumerate(sub_idx):
                 mk = ALL_MASSIF_KEYS[int(midx_c[i])]
                 mm = m_meta[mk]
@@ -777,17 +865,12 @@ def build_region_grid(
                 se = 2100 if zi < 2300.0 else 2500
                 wdir = float(mi["wind72_dir_from_deg"])
                 asp8 = azimuth_to_aspect_8(float(asp_c[i]))
+                a4 = ASPECT_TO_4[asp8]
                 lee_i = compute_lee_alignment(float(asp_c[i]), wdir)
                 pmap = all_profs[mk]
-                base_p = pmap.get((se, ASPECT_TO_4[asp8]), next(iter(pmap.values())))
-                smap = all_stab.get(mk, {})
-                base_nat = smap.get((se, ASPECT_TO_4[asp8]))
-                if base_nat is None and smap:
-                    base_nat = next(iter(smap.values()))
-                kmap = (all_kin or {}).get(mk, {})
-                base_kin = kmap.get((se, ASPECT_TO_4[asp8]))
-                if base_kin is None and kmap:
-                    base_kin = next(iter(kmap.values()))
+                base_p = _pick_station(pmap, se, a4)
+                base_nat = _pick_station(all_stab.get(mk, {}), se, a4)
+                base_kin = _pick_station((all_kin or {}).get(mk, {}), se, a4)
                 if is_d3:
                     prof_d3 = add_storm_slab(base_p, lee_i, float(sx_c[i]))
                     profs_k.append(prof_d3)
@@ -796,7 +879,10 @@ def build_region_grid(
                     rmax_lvl = 3
                     in_c = 1 if (lee_i > -0.15 or asp8 in {"N", "NE", "NW"}) else 0
                     if base_nat is not None:
-                        X_nat[j] = base_nat + d3_nat_shift
+                        nat_arr = np.asarray(base_nat, dtype=np.float32)
+                        X_nat[j] = np.where(np.isfinite(nat_arr), nat_arr + d3_nat_shift, d3_nat_default)
+                    else:
+                        X_nat[j] = d3_nat_default
                     pk_d3 = compute_ski_penetration_from_profile(prof_d3)
                     visc_d3 = (
                         float(np.clip(max(float(base_kin[0]) + 0.55, 1.05), 0.1, 1.8))
@@ -811,7 +897,16 @@ def build_region_grid(
                     vwmax_i = float(mi["vw72_max"])
                     drift_i = max(float(mi["wind_drift_idx"]), 0.0)
                     ta_i = float(mi["ta24_mean"])
-                    d_lvl = mm["r1"] if zi < mm["alt"] else mm["r2"]
+                    d_lvl = float(
+                        _eval_massif_danger_vec(
+                            mm,
+                            np.array([zi], dtype=np.float32),
+                            np.array([lat_grid_c[i]], dtype=np.float32),
+                            np.array([lon_grid_c[i]], dtype=np.float32),
+                            lat_mid_override=float(mm["lat"]),
+                            lon_mid_override=float(mm["lon"]),
+                        )[0]
+                    )
                     rmax_lvl = mm["rmax"]
                     in_c = 1 if asp8 in mm["crit"] else 0
                     if base_nat is not None:
@@ -919,7 +1014,6 @@ def build_region_grid(
         sxs_a = ss_g.reshape(-1)
         sls_a = kk_g.reshape(-1)
 
-        d3_nat_shift = np.array([0.3567, 0.3567, 0.3567, 0.3567, 0.1625], dtype=np.float32)
         asp4_names = ("N", "E", "S", "W")
         asp8_list = list(ASPECTS_8)
         uses_nat = bool(getattr(bundle, "uses_native_stability", False))
@@ -933,6 +1027,8 @@ def build_region_grid(
         n_inside = int(inside_mask.sum())
         n_gbdt_rows = 0
         chunk = 65536
+        dlat_cell = (lat_max - lat_min) / float(ny)
+        dlon_cell = (lon_max - lon_min) / float(nx)
 
         for mi, mk in enumerate(ALL_MASSIF_KEYS):
             m_idx = np.flatnonzero(midx_flat == mi)
@@ -954,6 +1050,10 @@ def build_region_grid(
             slm = sl_flat[m_idx]
             aspm = asp_flat[m_idx]
             sxm = sx_flat[m_idx]
+            r_m = (m_idx // nx).astype(np.float32)
+            c_m = (m_idx % nx).astype(np.float32)
+            lat_m = (lat_max - (r_m + 0.5) * dlat_cell).astype(np.float32)
+            lon_m = (lon_min + (c_m + 0.5) * dlon_cell).astype(np.float32)
             M = len(m_idx)
             asp_rad = np.radians(aspm)
             leem = (-np.cos(np.radians(aspm - wdir))).astype(np.float32)
@@ -965,7 +1065,7 @@ def build_region_grid(
                 rmax_m = np.full(M, 3.0, dtype=np.float32)
                 in_c_m = ((leem > -0.15) | (asp8_idx == 0) | (asp8_idx == 1) | (asp8_idx == 7)).astype(np.float32)
             else:
-                d_lvl_m = np.where(zm < float(mm["alt"]), float(mm["r1"]), float(mm["r2"])).astype(np.float32)
+                d_lvl_m = _eval_massif_danger_vec(mm, zm, lat_m, lon_m)
                 rmax_m = np.full(M, float(mm["rmax"]), dtype=np.float32)
                 crit_ids = [asp8_list.index(a) for a in mm["crit"] if a in asp8_list]
                 in_c_m = np.isin(asp8_idx, crit_ids).astype(np.float32)
@@ -1019,13 +1119,9 @@ def build_region_grid(
                     if len(sel) == 0:
                         continue
 
-                    base_p = pmap.get((se, a4), next(iter(pmap.values())))
-                    base_nat = smap.get((se, a4))
-                    if base_nat is None and smap:
-                        base_nat = next(iter(smap.values()))
-                    base_kin = kmap.get((se, a4))
-                    if base_kin is None and kmap:
-                        base_kin = next(iter(kmap.values()))
+                    base_p = _pick_station(pmap, se, a4)
+                    base_nat = _pick_station(smap, se, a4)
+                    base_kin = _pick_station(kmap, se, a4)
 
                     # Build 7x7x5 physics LUT for this virtual station
                     lut_parts: List[np.ndarray] = []
@@ -1085,10 +1181,14 @@ def build_region_grid(
                     n_phys = xp_lut.shape[1]
 
                     if uses_nat:
-                        if base_nat is not None:
-                            nat_vec = (base_nat + d3_nat_shift if is_d3 else base_nat).astype(np.float32)
+                        if is_d3:
+                            if base_nat is not None:
+                                nat_arr = np.asarray(base_nat, dtype=np.float32)
+                                nat_vec = np.where(np.isfinite(nat_arr), nat_arr + d3_nat_shift, d3_nat_default).astype(np.float32)
+                            else:
+                                nat_vec = d3_nat_default.copy()
                         else:
-                            nat_vec = np.full(5, np.nan, dtype=np.float32)
+                            nat_vec = np.asarray(base_nat, dtype=np.float32) if base_nat is not None else np.full(5, np.nan, dtype=np.float32)
                     if uses_kin:
                         if is_d3:
                             visc_d3 = (
@@ -1353,6 +1453,8 @@ def main() -> None:
             },
         )
         aspects = b.get("aspects") or list(ASPECTS_8)
+        raw_alt = b.get("alt")
+        alt_val = int(raw_alt) if (raw_alt is not None and int(raw_alt) > 0) else None
         m_meta[mk] = {
             "key": mk,
             "name": cfg.name,
@@ -1363,7 +1465,11 @@ def main() -> None:
             "r1": int(b.get("r1", 2)),
             "r2": int(b.get("r2", 2)),
             "rmax": int(b.get("rmax", 2)),
-            "alt": int(b.get("alt", 2000)),
+            "r1_init": b.get("r1_init"),
+            "evol1": b.get("evol1"),
+            "r2_init": b.get("r2_init"),
+            "evol2": b.get("evol2"),
+            "alt": alt_val,
             "loc1": b.get("loc1", ""),
             "loc2": b.get("loc2", ""),
             "date": b.get("date", ""),
@@ -1391,8 +1497,12 @@ def main() -> None:
         regions_meta.append(rm)
 
     print("3/3 Writing france_meta.json...", flush=True)
-    real_dates = sorted(m["date"] for m in m_meta.values() if m["date"])
-    latest_date = real_dates[len(real_dates) // 2] if real_dates else ""
+    valid_dates = sorted(
+        ((m["date_validite"] or "")[:10] or m["date"])
+        for m in m_meta.values()
+        if ((m["date_validite"] or "")[:10] or m["date"])
+    )
+    latest_date = valid_dates[len(valid_dates) // 2] if valid_dates else ""
     cal_blk = calib.get("calibration_nested_2a_bra") or calib["b9_calibrated_nested_oof"]
     meta = {
         "stride": 12,
@@ -1412,6 +1522,10 @@ def main() -> None:
                 "r1": m["r1"],
                 "r2": m["r2"],
                 "rmax": m["rmax"],
+                "r1_init": m["r1_init"],
+                "evol1": m["evol1"],
+                "r2_init": m["r2_init"],
+                "evol2": m["evol2"],
                 "alt": m["alt"],
                 "loc1": m["loc1"],
                 "loc2": m["loc2"],
@@ -1419,7 +1533,7 @@ def main() -> None:
                 "date_validite": m["date_validite"],
                 "aspects": m["aspects"],
                 "wind_dir": round(float(m["meteo"]["wind72_dir_from_deg"]), 0),
-                "vw": round(float(m["meteo"]["vw72_mean"]), 1),
+                "vw": round(float(m["meteo"]["vw72_max"]), 1),
                 "snow72": round(float(m["meteo"]["snow72_mm"]), 1),
                 "snowline_n": m["snowline_n"],
                 "snowline_s": m["snowline_s"],

@@ -182,8 +182,22 @@ function toIntOrNull(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+function toDangerOrNull(v) {
+  const n = toIntOrNull(v);
+  return n !== null && n >= 1 && n <= 5 ? n : null;
+}
+
+function isGeoLocToken(s) {
+  const t = String(s || "").trim().toUpperCase();
+  return t === "N" || t === "S" || t === "E" || t === "W" || t === "NORD" || t === "SUD" || t === "EST" || t === "OUEST";
+}
+
 /**
  * Parse a Météo-France <BULLETINS_NEIGE_AVALANCHE> XML document.
+ * Accurately distinguishes:
+ *   1) Elevation splits (ALTITUDE > 0, LOC1/LOC2 "<1800" / ">1800", optional EVOLURISQUE1/2),
+ *   2) Geographic splits (ALTITUDE="", LOC1/LOC2 "S"/"N" or "E"/"W", e.g. Haute-Maurienne / Queyras),
+ *   3) Uniform massif bulletins with or without temporal evolution (ALTITUDE="", RISQUE1="2" EVOLURISQUE1="3").
  */
 function parseBeraXml(xmlText) {
   if (!xmlText || !xmlText.includes("BULLETINS_NEIGE_AVALANCHE")) return null;
@@ -207,19 +221,36 @@ function parseBeraXml(xmlText) {
     parseXmlCdataOrText(xmlText, "DateValidite");
   const dateDiffusion = parseXmlAttr(rootTag, "DATEDIFFUSION");
 
-  const rMax = toIntOrNull(parseXmlAttr(risqueTag, "RISQUEMAXI"));
-  const r1Raw = toIntOrNull(parseXmlAttr(risqueTag, "RISQUE1"));
-  const r2Raw = toIntOrNull(parseXmlAttr(risqueTag, "RISQUE2"));
+  const rMaxRaw = toDangerOrNull(parseXmlAttr(risqueTag, "RISQUEMAXI"));
+  const r1Init = toDangerOrNull(parseXmlAttr(risqueTag, "RISQUE1"));
+  const ev1 = toDangerOrNull(parseXmlAttr(risqueTag, "EVOLURISQUE1"));
+  const r2Init = toDangerOrNull(parseXmlAttr(risqueTag, "RISQUE2"));
+  const ev2 = toDangerOrNull(parseXmlAttr(risqueTag, "EVOLURISQUE2"));
   const altRaw = toIntOrNull(parseXmlAttr(risqueTag, "ALTITUDE"));
+  const alt = altRaw !== null && altRaw > 0 ? altRaw : null;
   const loc1 = parseXmlAttr(risqueTag, "LOC1");
   const loc2 = parseXmlAttr(risqueTag, "LOC2");
   const commentaire = parseXmlAttr(risqueTag, "COMMENTAIRE");
-  const rJ2 = toIntOrNull(parseXmlAttr(risqueTag, "RISQUEMAXIJ2"));
+  const rJ2 = toDangerOrNull(parseXmlAttr(risqueTag, "RISQUEMAXIJ2"));
 
-  const r1 = r1Raw ?? rMax ?? 2;
-  const r2 = r2Raw ?? rMax ?? r1;
-  const rmax = rMax ?? Math.max(r1, r2);
-  const alt = altRaw ?? 2000;
+  const r1Peak = r1Init !== null && ev1 !== null ? Math.max(r1Init, ev1) : (r1Init ?? ev1);
+  const r2Peak = r2Init !== null && ev2 !== null ? Math.max(r2Init, ev2) : (r2Init ?? ev2);
+  const geoSplit = alt === null && r2Peak !== null && (isGeoLocToken(loc1) || isGeoLocToken(loc2));
+
+  let r1, r2, rmax;
+  if (alt !== null) {
+    r1 = r1Peak ?? rMaxRaw ?? 2;
+    r2 = r2Peak ?? rMaxRaw ?? r1;
+    rmax = rMaxRaw ?? Math.max(r1, r2);
+  } else if (geoSplit) {
+    r1 = r1Peak ?? rMaxRaw ?? 2;
+    r2 = r2Peak;
+    rmax = rMaxRaw ?? Math.max(r1, r2);
+  } else {
+    rmax = rMaxRaw ?? r1Peak ?? 2;
+    r1 = rmax;
+    r2 = rmax;
+  }
 
   const aspects = [];
   for (const asp of ASPECTS_8) {
@@ -244,6 +275,10 @@ function parseBeraXml(xmlText) {
     r1,
     r2,
     rmax,
+    r1_init: r1Init,
+    evol1: ev1,
+    r2_init: r2Init,
+    evol2: ev2,
     alt,
     loc1,
     loc2,
@@ -274,18 +309,46 @@ function snowlineForAspect(mInfo, aspDeg) {
 }
 
 /**
- * Evaluate elevation-aware BERA danger matching Météo-France LOC1 / LOC2 rules.
+ * Evaluate elevation- and geography-aware BERA danger matching Météo-France LOC1 / LOC2 rules.
+ * Supports:
+ *   - Elevation splits (alt > 0, LOC1="<1800", LOC2=">1800" or vice versa),
+ *   - Geographic splits (alt == null, LOC1="S" & LOC2="N" or LOC1="E" & LOC2="W" when lat/lon provided),
+ *   - Uniform / temporally evolving bulletins (returns rmax).
  */
-function dangerForElevation(mInfo, zElev) {
-  if (mInfo.alt && mInfo.r1 != null && mInfo.r2 != null) {
+function dangerForElevation(mInfo, zElev, lat = null, lon = null) {
+  if (!mInfo) return 2;
+  const alt = Number(mInfo.alt || 0);
+  if (alt > 0 && mInfo.r1 != null && mInfo.r2 != null && mInfo.r1 !== mInfo.r2) {
     const l1 = String(mInfo.loc1 || "").toLowerCase();
     const l2 = String(mInfo.loc2 || "").toLowerCase();
     const l1Above = l1.includes(">") || l1.includes("dessus");
     const l2Below = l2.includes("<") || l2.includes("dessous");
     if (l1Above && l2Below) {
-      return zElev >= mInfo.alt ? mInfo.r1 : mInfo.r2;
+      return zElev >= alt ? mInfo.r1 : mInfo.r2;
     }
-    return zElev < mInfo.alt ? mInfo.r1 : mInfo.r2;
+    return zElev < alt ? mInfo.r1 : mInfo.r2;
+  }
+  if (alt <= 0 && mInfo.r1 != null && mInfo.r2 != null && mInfo.r1 !== mInfo.r2) {
+    const u1 = String(mInfo.loc1 || "").trim().toUpperCase();
+    const u2 = String(mInfo.loc2 || "").trim().toUpperCase();
+    const latMid = mInfo.lat_mid ?? mInfo.lat;
+    const lonMid = mInfo.lon_mid ?? mInfo.lon;
+    if (lat !== null && Number.isFinite(lat) && Number.isFinite(latMid)) {
+      if ((u1 === "S" || u1 === "SUD") && (u2 === "N" || u2 === "NORD")) {
+        return lat <= latMid ? mInfo.r1 : mInfo.r2;
+      }
+      if ((u1 === "N" || u1 === "NORD") && (u2 === "S" || u2 === "SUD")) {
+        return lat >= latMid ? mInfo.r1 : mInfo.r2;
+      }
+    }
+    if (lon !== null && Number.isFinite(lon) && Number.isFinite(lonMid)) {
+      if ((u1 === "E" || u1 === "EST") && (u2 === "W" || u2 === "OUEST")) {
+        return lon >= lonMid ? mInfo.r1 : mInfo.r2;
+      }
+      if ((u1 === "W" || u1 === "OUEST") && (u2 === "E" || u2 === "EST")) {
+        return lon <= lonMid ? mInfo.r1 : mInfo.r2;
+      }
+    }
   }
   return mInfo.rmax ?? mInfo.r1 ?? 2;
 }
@@ -757,6 +820,10 @@ function createBraManager(baseMeta) {
                     r1: b.r1,
                     r2: b.r2,
                     rmax: b.rmax,
+                    r1_init: b.r1_init ?? null,
+                    evol1: b.evol1 ?? null,
+                    r2_init: b.r2_init ?? null,
+                    evol2: b.evol2 ?? null,
                     alt: b.alt,
                     loc1: b.loc1,
                     loc2: b.loc2,

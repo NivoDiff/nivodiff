@@ -435,11 +435,12 @@
     let profileHoverMarker = null;
     let activePassages = [];
     let traceReqId = 0;
+    let inspectReqId = 0;
     const traceUndoStack = [];
     const traceRedoStack = [];
 
     function buildRiskTileUrl() {
-      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr9`;
+      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr10`;
     }
 
     function refreshRiskLayer() {
@@ -567,6 +568,15 @@
       tbEl.innerHTML = "";
     }
 
+    function formatBraLocLabel(tok) {
+      const t = String(tok || "").trim().toUpperCase();
+      if (t === "N" || t === "NORD") return "Nord";
+      if (t === "S" || t === "SUD") return "Sud";
+      if (t === "E" || t === "EST") return "Est";
+      if (t === "W" || t === "OUEST") return "Ouest";
+      return String(tok || "").trim();
+    }
+
     function renderInspection(info, isRoute = false, wpCount = 0) {
       if (!info || info.outOfBounds) {
         resetOutOfBoundsUI(
@@ -576,15 +586,28 @@
         );
         return;
       }
-      const hasAltSplit = info.bera_r1 != null && info.bera_r2 != null && info.bera_r1 !== info.bera_r2 && info.bera_alt;
-      const altSplitTxt = hasAltSplit ? ` · ${info.bera_r1} < ${info.bera_alt}m / ${info.bera_r2} > ${info.bera_alt}m` : "";
+      const altVal = Number(info.bera_alt || 0);
+      const hasAltSplit = info.bera_r1 != null && info.bera_r2 != null && info.bera_r1 !== info.bera_r2 && altVal > 0;
+      const hasGeoSplit = !hasAltSplit && info.bera_r1 != null && info.bera_r2 != null && info.bera_r1 !== info.bera_r2 && Boolean(info.bera_loc1 || info.bera_loc2);
+      const hasTempEvol = !hasAltSplit && !hasGeoSplit && info.bera_r1_init != null && info.bera_evol1 != null && info.bera_evol1 !== info.bera_r1_init;
+      const l1Above = String(info.bera_loc1 || "").includes(">") || String(info.bera_loc1 || "").toLowerCase().includes("dessus");
+      const rLow = l1Above ? info.bera_r2 : info.bera_r1;
+      const rHigh = l1Above ? info.bera_r1 : info.bera_r2;
+      let braSplitTxt = "";
+      if (hasAltSplit) {
+        braSplitTxt = ` · ${rLow} < ${altVal}m / ${rHigh} > ${altVal}m`;
+      } else if (hasGeoSplit) {
+        braSplitTxt = ` · ${formatBraLocLabel(info.bera_loc1)} ${info.bera_r1} / ${formatBraLocLabel(info.bera_loc2)} ${info.bera_r2}`;
+      } else if (hasTempEvol) {
+        braSplitTxt = ` · ${info.bera_r1_init}→${info.bera_evol1}`;
+      }
       const ptValidYmd = info.bera_valid_date || "";
       const ptDateLabel = formatShortFrDate(ptValidYmd || info.bera_date) || ptValidYmd || info.bera_date || "";
       const expValidYmd = info.bra_expected_valid_date || state.expectedValidDate || "";
       const isMassifLagging = state.scen === "live" && Boolean(ptValidYmd && expValidYmd && ptValidYmd < expValidYmd);
       document.getElementById("sel-tag").textContent = isRoute
         ? `Point critique de votre trace (${wpCount} jalons)`
-        : `${info.massif} · BRA ${info.danger}/5${altSplitTxt} (${state.scen === "d3" ? "Simu R3" : ptDateLabel})`;
+        : `${info.massif} · BRA ${info.danger}/5${braSplitTxt} (${state.scen === "d3" ? "Simu R3" : ptDateLabel})`;
       document.getElementById("sel-title").textContent = `${info.massif} · ${info.z} m · ${info.slope}° ${info.aspect8}`;
 
       let vTxt, vCol;
@@ -593,7 +616,8 @@
       else if (info.slope < 30) { vTxt = "Hors plaque (<30°)"; vCol = "var(--green)"; }
       else if (info.rrNivo <= 1.0) { vTxt = "Acceptable (Vert)"; vCol = "var(--green)"; }
       else if (info.rrNivo <= 1.5) { vTxt = "Vigilance (Orange)"; vCol = "var(--amber)"; }
-      else { vTxt = "Déconseillé (Rouge)"; vCol = "var(--red)"; }
+      else if (info.rrNivo <= 2.5) { vTxt = "Déconseillé (Rouge)"; vCol = "var(--red)"; }
+      else { vTxt = "Critique (Violet)"; vCol = "var(--purple)"; }
 
       const vb = document.getElementById("verdict-badge");
       vb.textContent = vTxt;
@@ -631,8 +655,10 @@
         advice = `Secteur favorable : pente ${info.slope}° en ${info.aspect8}, risque local ${info.dLocal.toFixed(1)} (${info.subLevel}) et risque résiduel NivoDiff de ${info.rrNivo.toFixed(2)} (≤ 1.0). Garde les distances de sécurité.`;
       } else if (info.rrNivo <= 1.5) {
         advice = `Zone grise (risque résiduel ${info.rrNivo.toFixed(2)}) sur cette pente ${info.aspect8} à ${info.slope}° : passe un par un et évite les combes abritées sous le vent (abri au vent positif).`;
+      } else if (info.rrNivo <= 2.5) {
+        advice = `Risque résiduel élevé (${info.rrNivo.toFixed(2)}, risque local ${info.dLocal.toFixed(1)}) sur cette pente ${info.aspect8} à ${info.slope}°. Adapte vers < 30° ou une autre orientation.`;
       } else {
-        advice = `Risque résiduel trop élevé (${info.rrNivo.toFixed(2)}, risque local ${info.dLocal.toFixed(1)}) sur cette pente ${info.aspect8} à ${info.slope}°. Adapte vers < 30° ou une autre orientation.`;
+        advice = `Risque résiduel critique (${info.rrNivo.toFixed(2)} > 2.5, risque local ${info.dLocal.toFixed(1)}) sur cette pente ${info.aspect8} à ${info.slope}°. Évite ce secteur et privilégie des pentes < 30° hors coulée amont.`;
       }
       document.getElementById("plain-advice").textContent = advice;
       const braSumEl = document.getElementById("bra-summary");
@@ -667,9 +693,15 @@
       const snowTxt = info.snowline_m > 0
         ? ` Limite d'enneigement BRA : ~${info.snowline_m} m ici (Nord ${info.snowline_n} m / Sud ${info.snowline_s} m) — les pentes en dessous sont masquées.`
         : "";
-      document.getElementById("box-elev").dataset.tip = (hasAltSplit
-        ? `Altitude ${info.z} m. Ce BRA distingue 2 altitudes : risque ${info.bera_r1} sous ${info.bera_alt} m et risque ${info.bera_r2} au-dessus → niveau BRA ${info.danger}/5.`
-        : `Altitude ${info.z} m. BRA uniforme (${info.danger}/5) sur ce massif.`) + snowTxt;
+      let elevBaseTip = `Altitude ${info.z} m. BRA uniforme (${info.danger}/5) sur ce massif.`;
+      if (hasAltSplit) {
+        elevBaseTip = `Altitude ${info.z} m. Ce BRA distingue 2 altitudes : risque ${rLow} sous ${altVal} m et risque ${rHigh} au-dessus → niveau BRA ${info.danger}/5.`;
+      } else if (hasGeoSplit) {
+        elevBaseTip = `Altitude ${info.z} m. Ce BRA distingue 2 secteurs géographiques (${formatBraLocLabel(info.bera_loc1)} ${info.bera_r1}/5, ${formatBraLocLabel(info.bera_loc2)} ${info.bera_r2}/5) → niveau BRA ${info.danger}/5 ici.`;
+      } else if (hasTempEvol) {
+        elevBaseTip = `Altitude ${info.z} m. BRA uniforme sur l'altitude avec évolution en journée (${info.bera_r1_init} → ${info.bera_evol1}/5, max retenu ${info.danger}/5).`;
+      }
+      document.getElementById("box-elev").dataset.tip = elevBaseTip + snowTxt;
 
       document.getElementById("m-slope").textContent = `${info.slope}°`;
       document.getElementById("m-aspect").textContent = info.aspect8;
@@ -732,6 +764,7 @@
     };
 
     async function inspectPoint(lat, lon, showPin = true) {
+      const reqId = ++inspectReqId;
       state.lastPt = { lat, lon };
       document.getElementById("sel-coords").textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
       if (showPin) {
@@ -739,10 +772,14 @@
         else marker.setLatLng([lat, lon]);
         syncUrlBar();
       }
-      const url = `/api/inspect?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}`;
-      const res = await fetch(url);
-      const data = await res.json();
-      renderInspection(data, false);
+      try {
+        const url = `/api/inspect?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}`;
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (reqId !== inspectReqId) return;
+        renderInspection(data, false);
+      } catch {}
     }
 
     const RISK_CODE_META = {
@@ -1374,7 +1411,7 @@
         state.traceName = name;
         state.rawTracePts = pts;
         state.traceElevs = [];
-        state.tracePts = downsamplePoints(pts, 180).map((p) => [p[0], p[1]]);
+        state.tracePts = downsamplePoints(pts, 360).map((p) => [p[0], p[1]]);
         clearRouteOverlays();
         const latLngs = pts.map((p) => [p[0], p[1]]);
         if (!traceLine) traceLine = L.polyline(latLngs, { color: "#2563eb", weight: 3.5 }).addTo(map);
@@ -1448,7 +1485,16 @@
         list.forEach((m) => {
           const opt = document.createElement("option");
           opt.value = m.key;
-          const rStr = m.r1 && m.r2 && m.r1 !== m.r2 ? `${m.r1}/${m.r2}` : `${m.rmax || m.r1 || "?"}`;
+          let rStr = `${m.rmax || m.r1 || "?"}`;
+          if (m.r1 && m.r2 && m.r1 !== m.r2) {
+            if (!m.alt && (m.loc1 || m.loc2)) {
+              rStr = `${formatBraLocLabel(m.loc1)} ${m.r1}/${formatBraLocLabel(m.loc2)} ${m.r2}`;
+            } else {
+              rStr = `${m.r1}/${m.r2}`;
+            }
+          } else if (m.r1_init && m.evol1 && m.evol1 !== m.r1_init) {
+            rStr = `${m.r1_init}→${m.evol1}`;
+          }
           opt.textContent = `${m.name} · BRA ${rStr}`;
           og.appendChild(opt);
         });

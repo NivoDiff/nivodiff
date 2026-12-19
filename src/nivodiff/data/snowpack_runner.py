@@ -77,9 +77,16 @@ VIRTUAL_SLOPES: Tuple[Tuple[str, str, float, float], ...] = (
 
 STEFAN_BOLTZMANN = 5.670374419e-8  # W m^-2 K^-4
 
-# Default SNOWPACK 3.7.0 installation paths relative to repo root
+import shutil
+
+# Default SNOWPACK 3.7.0 installation paths relative to repo root (with system PATH fallback)
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_SNOWPACK_BIN = DEFAULT_REPO_ROOT / "tools" / "snowpack" / "usr" / "bin" / "snowpack"
+_BUNDLED_SNOWPACK_BIN = DEFAULT_REPO_ROOT / "tools" / "snowpack" / "usr" / "bin" / "snowpack"
+DEFAULT_SNOWPACK_BIN = (
+    _BUNDLED_SNOWPACK_BIN
+    if _BUNDLED_SNOWPACK_BIN.exists()
+    else Path(shutil.which("snowpack") or _BUNDLED_SNOWPACK_BIN)
+)
 DEFAULT_SNOWPACK_LIB = DEFAULT_REPO_ROOT / "tools" / "snowpack" / "usr" / "lib"
 
 
@@ -234,10 +241,18 @@ def open_meteo_to_dataframe(payload: dict) -> pd.DataFrame:
         }
     )
 
-    # Interpolate any occasional single-hour missing values safely
-    for col in ("temperature_c", "rh_pct", "wind_ms", "wind_dir_deg", "cloud_pct", "pressure_hpa"):
+    # Interpolate any occasional single-hour missing values safely (with physical fallbacks if an entire column is NaN)
+    _col_defaults = {
+        "temperature_c": -2.0,
+        "rh_pct": 75.0,
+        "wind_ms": 2.5,
+        "wind_dir_deg": 270.0,
+        "cloud_pct": 50.0,
+        "pressure_hpa": 780.0,
+    }
+    for col, dflt in _col_defaults.items():
         if df[col].isna().any():
-            df[col] = df[col].interpolate(limit_direction="both")
+            df[col] = df[col].interpolate(limit_direction="both").fillna(dflt)
     for col in ("precip_mm", "iswr_wm2"):
         if df[col].isna().any():
             df[col] = df[col].fillna(0.0)

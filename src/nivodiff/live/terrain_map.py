@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from nivodiff.data.massifs import ASPECT_TO_DEG, ASPECTS_8
-from nivodiff.data.snowpack_io import GRAIN_TYPES, SnowProfile, parse_snowpack_pro
+from nivodiff.data.snowpack_io import GRAIN_TYPES, SnowProfile, parse_latest_snowpack_profile, parse_snowpack_pro
 from nivodiff.data.terrain import (
     METERS_PER_DEG_LAT,
     azimuth_to_aspect_8,
@@ -260,9 +260,9 @@ def _load_latest_live_profiles(live_snowpack_dir: Path, massif_key: str) -> Dict
                 pro_files = sorted(out_dir.glob(f"*_{idx_s}.pro"))
             if not pro_files:
                 continue
-            parsed = parse_snowpack_pro(pro_files[0])
-            if parsed:
-                profs[(elev, asp4)] = parsed[-1]
+            parsed_latest = parse_latest_snowpack_profile(pro_files[0])
+            if parsed_latest is not None:
+                profs[(elev, asp4)] = parsed_latest
     return profs
 
 
@@ -273,7 +273,10 @@ def build_sector_risk_map_payload(
     live_snowpack_dir: Path,
     dem_cache_dir: Path,
 ) -> Dict[str, Any]:
-    """Compute real pixel-level IGN DEM + calibrated empirical NivoDiff B9/B8 risk map."""
+    """Compute real pixel-level IGN DEM + calibrated empirical NivoDiff risk map."""
+    from nivodiff.data.native_stability import load_latest_live_kinematics, load_latest_live_stability
+    from nivodiff.data.snowpack_io import make_archetype_profile
+
     dem = fetch_sector_dem_grid(sector, cache_dir=dem_cache_dir)
     z_grid = np.asarray(dem["z"], dtype=np.float32)
     ny, nx = z_grid.shape
@@ -288,16 +291,24 @@ def build_sector_risk_map_payload(
     derivs = compute_dem_grid_derivatives(z_grid, step_m=sector.step_m, wind_from_deg=wind_dir)
 
     profs_map = _load_latest_live_profiles(live_snowpack_dir, sector.massif_key)
+    stab_map = load_latest_live_stability(live_snowpack_dir, sector.massif_key)
+    kin_map = load_latest_live_kinematics(live_snowpack_dir, sector.massif_key)
     bundle = load_hybrid_live_bundle(ckpt_path)
 
-    # Parse BERA danger levels and critical aspects
+    # Parse BERA danger levels and critical aspects (respecting optional altitude_limit and loc_1 / loc_2)
     raw_asp = bera.get("aspects") or {}
     crit_aspects = {a for a, v in raw_asp.items() if v} if isinstance(raw_asp, dict) else set(raw_asp)
-    r1 = bera.get("risque_1") or bera.get("risque_maxi") or 2
-    r2 = bera.get("risque_2") or bera.get("risque_maxi") or 2
-    alt_lim = bera.get("altitude_limit") or 2000
+    rmax = int(bera.get("risque_maxi") or bera.get("risque_1") or 2)
+    r1_raw = bera.get("risque_1")
+    r2_raw = bera.get("risque_2")
+    alt_lim = bera.get("altitude_limit")
+    l1 = str(bera.get("loc_1") or "").lower()
+    l2 = str(bera.get("loc_2") or "").lower()
+    l1_above = (">" in l1) or ("dessus" in l1)
+    l2_below = ("<" in l2) or ("dessous" in l2)
+    has_alt_split = alt_lim is not None and r1_raw is not None and r2_raw is not None
 
-    # Prepare pixel arrays for one vectorized NivoDiff B4 + B8 + B9 forward pass
+    # Prepare pixel arrays for one vectorized NivoDiff forward pass
     n_pix = ny * nx
     z_flat = z_grid.reshape(-1)
     slope_flat = derivs["slope_deg"].reshape(-1)
@@ -308,14 +319,18 @@ def build_sector_risk_map_payload(
     sx_flat = derivs["winstral_sx"].reshape(-1)
 
     profs_pix: List[SnowProfile] = []
+    nat_pix = np.full((n_pix, 5), np.nan, dtype=np.float32)
+    kin_pix = np.full((n_pix, 2), np.nan, dtype=np.float32)
     slopes_eff = np.clip(0.5 * 38.0 + 0.5 * slope_flat, 32.0, 42.0).astype(np.float32)
     X_tw = np.zeros((n_pix, 15), dtype=np.float32)
-    X_bera = np.zeros((n_pix, 3), dtype=np.float32)
+    X_bera = np.zeros((n_pix, 5), dtype=np.float32)
     drift_arr = np.zeros(n_pix, dtype=np.float32)
     snow72_arr = np.zeros(n_pix, dtype=np.float32)
     lee_arr = np.zeros(n_pix, dtype=np.float32)
 
-    fallback_prof = next(iter(profs_map.values()))
+    fallback_prof = next(iter(profs_map.values()), None) or make_archetype_profile("well_bonded_spring_dry")
+    fallback_nat = next(iter(stab_map.values()), None)
+    fallback_kin = next(iter(kin_map.values()), None)
     for i in range(n_pix):
         z_i = float(z_flat[i])
         sim_elev = 2100 if z_i < 2300.0 else 2500
@@ -323,6 +338,12 @@ def build_sector_risk_map_payload(
         asp8 = azimuth_to_aspect_8(float(asp_flat[i]))
         asp4 = ASPECT_TO_4[asp8]
         profs_pix.append(profs_map.get((sim_elev, asp4), fallback_prof))
+        nat_v = stab_map.get((sim_elev, asp4), fallback_nat)
+        if nat_v is not None:
+            nat_pix[i] = nat_v
+        kin_v = kin_map.get((sim_elev, asp4), fallback_kin)
+        if kin_v is not None:
+            kin_pix[i] = kin_v
 
         lee_i = compute_lee_alignment(float(asp_flat[i]), wind_dir)
         drift_i = max(float(m_i["wind_drift_idx"]), 0.0)
@@ -349,9 +370,15 @@ def build_sector_risk_map_payload(
             float(sx_flat[i]),
             drift_i * max(lee_i, 0.0),
         ]
-        d_lvl = float(r1 if z_i < alt_lim else r2)
+        if has_alt_split:
+            if l1_above and l2_below:
+                d_lvl = float(r1_raw if z_i >= float(alt_lim) else r2_raw)
+            else:
+                d_lvl = float(r1_raw if z_i < float(alt_lim) else r2_raw)
+        else:
+            d_lvl = float(rmax)
         in_crit = 1.0 if asp8 in crit_aspects else 0.0
-        X_bera[i] = [d_lvl, in_crit, d_lvl * in_crit]
+        X_bera[i] = [d_lvl, in_crit, d_lvl * in_crit, float(rmax), float(rmax) - d_lvl]
 
     out = bundle.predict_grid(
         profiles=profs_pix,
@@ -362,6 +389,8 @@ def build_sector_risk_map_payload(
         sx=sx_flat,
         snow72_raw=snow72_arr,
         X_bera_raw=X_bera,
+        X_native_raw=nat_pix,
+        X_kin_raw=kin_pix,
     )
     p_b9_emp = out["p_b9_emp"]
     p_b8_emp = out["p_b8_emp"]

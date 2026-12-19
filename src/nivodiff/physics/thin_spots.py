@@ -216,7 +216,9 @@ class ThinSpotIntegrator(nn.Module):
                 sigma = override_sigma.to(device=device, dtype=dtype)
 
         # Quadrature thickness multipliers m_{b,q} = exp(mu_b + sigma_b * z_q)  -> [B, Q]
-        m_nodes = torch.exp(mu.unsqueeze(-1) + sigma.unsqueeze(-1) * self.z_nodes.unsqueeze(0))
+        z_nodes = self.z_nodes.to(device=device, dtype=dtype)
+        z_weights = self.z_weights.to(device=device, dtype=dtype)
+        m_nodes = torch.exp(mu.unsqueeze(-1) + sigma.unsqueeze(-1) * z_nodes.unsqueeze(0))
         m_nodes = torch.clamp(m_nodes, min=0.15, max=3.5)
 
         gamma_thin = torch.clamp(self.gamma_thin, min=0.0, max=1.5)
@@ -238,7 +240,7 @@ class ThinSpotIntegrator(nn.Module):
         log_ssk_q = torch.log(torch.clamp(slab_q.skier_stability, min=1.0e-4))
         p_init_q = torch.sigmoid(-alpha_init * (log_ssk_q - self.c_init))  # [B, Q, N]
         # Exact Gauss-Hermite expectation over Q nodes
-        p_init_thin = torch.einsum("q,bqn->bn", self.z_weights, p_init_q)
+        p_init_thin = torch.einsum("q,bqn->bn", z_weights, p_init_q)
 
         # Mask out invalid layers (surface layer k=0 or padded entries)
         valid_mask = slab_ambient.valid_weak_layer
@@ -260,7 +262,12 @@ class ThinSpotIntegrator(nn.Module):
         p_natural_slab = self._pool_layer_probs(p_nat_layer, batch.thickness, valid_mask, beta_pool)
         p_slab = self._pool_layer_probs(p_trigger_layer, batch.thickness, valid_mask, beta_pool)
 
-        dominant_layer_idx = torch.argmax(p_trigger_layer, dim=-1)
+        masked_trig = p_trigger_layer.masked_fill(~valid_mask, -1.0)
+        dominant_layer_idx = torch.where(
+            valid_mask.any(dim=-1),
+            torch.argmax(masked_trig, dim=-1),
+            torch.zeros(bsz, dtype=torch.long, device=device),
+        )
 
         return ThinSpotTriggerOutputs(
             p_slab=p_slab,

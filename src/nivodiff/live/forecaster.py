@@ -77,15 +77,13 @@ def fetch_live_season_meteo(
         season_start = dt.date(start_yr, 10, 1)
 
     # Archive lags ~5 days behind today; overlap ensures seamless stitching
-    archive_end = min(target_date, dt.date.today() - dt.timedelta(days=5))
+    today = dt.date.today()
+    archive_end = min(target_date, today - dt.timedelta(days=5))
     frames: List[pd.DataFrame] = []
 
     from nivodiff.data.snowpack_runner import open_meteo_to_dataframe
 
-    days_back = min(92, max(10, (dt.date.today() - season_start).days + 2))
-    frames: List[pd.DataFrame] = []
-
-    if (dt.date.today() - season_start).days > 90 and archive_end >= season_start:
+    if archive_end >= season_start and (target_date <= today - dt.timedelta(days=5) or (today - season_start).days > 90):
         arch_json = _get_json_with_retry(
             OPEN_METEO_ARCHIVE_URL,
             params={
@@ -101,21 +99,23 @@ def fetch_live_season_meteo(
         )
         frames.append(open_meteo_to_dataframe(arch_json))
 
-    # Live Météo-France AROME/ARPEGE continuous history + 3-day forecast
-    live_json = _get_json_with_retry(
-        OPEN_METEO_METEOFRANCE_URL,
-        params={
-            "latitude": m.lat_center,
-            "longitude": m.lon_center,
-            "elevation": elevation_m,
-            "hourly": ",".join(OPEN_METEO_HOURLY_VARS),
-            "past_days": days_back,
-            "forecast_days": 3,
-            "wind_speed_unit": "ms",
-            "timezone": "UTC",
-        },
-    )
-    frames.append(open_meteo_to_dataframe(live_json))
+    # Append live Météo-France AROME/ARPEGE feed only when target_date overlaps the recent 92-day live window
+    if target_date > today - dt.timedelta(days=5) or not frames:
+        days_back = min(92, max(10, (today - max(season_start, archive_end)).days + 2))
+        live_json = _get_json_with_retry(
+            OPEN_METEO_METEOFRANCE_URL,
+            params={
+                "latitude": m.lat_center,
+                "longitude": m.lon_center,
+                "elevation": elevation_m,
+                "hourly": ",".join(OPEN_METEO_HOURLY_VARS),
+                "past_days": days_back,
+                "forecast_days": 3,
+                "wind_speed_unit": "ms",
+                "timezone": "UTC",
+            },
+        )
+        frames.append(open_meteo_to_dataframe(live_json))
 
     df_all = pd.concat(frames, ignore_index=True)
     df_all = df_all.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
@@ -126,8 +126,23 @@ def fetch_live_season_meteo(
 
 def fetch_latest_bera_for_massif(massif_key: str, target_date: dt.date, max_lookback_days: int = 5) -> Optional[BeraRecord]:
     """Fetch the most recent Météo-France BERA XML for massif_key up to target_date."""
+    from nivodiff.data.bera import _extract_xml_massif_token, canonical_massif
+
     m = STUDY_MASSIFS[massif_key]
-    token_candidates = [m.name, m.name.replace("-", " "), m.name.replace(" ", "-")]
+    # 1) When querying near today, try Météo-France's official real-time XML feed first
+    if abs((dt.date.today() - target_date).days) <= 1:
+        live_url = f"https://api.meteofrance.com/files/mountain/bulletins/BRA{m.bera_code:02d}.xml"
+        try:
+            resp = requests.get(live_url, timeout=10)
+            if resp.status_code == 200:
+                rec = parse_bera_xml(resp.content)
+                valid_ymd = (rec.date_validite or "")[:10]
+                if valid_ymd and valid_ymd >= (target_date - dt.timedelta(days=14)).isoformat():
+                    return rec
+        except Exception:
+            pass
+
+    # 2) Exact canonical-token lookup in data.gouv.fr archive (no substring collision, picks latest intraday XML)
     for delta in range(max_lookback_days + 1):
         d = target_date - dt.timedelta(days=delta)
         url_dir = f"{BRA_ARCHIVE_BASE}/{d.year:04d}/{d.month:02d}/{d.day:02d}/xml/"
@@ -135,10 +150,20 @@ def fetch_latest_bera_for_massif(massif_key: str, target_date: dt.date, max_look
             entries = list_archive_entries(url_dir, timeout=10.0)
         except Exception:
             continue
+        matched: List[Tuple[str, str]] = []
         for ent in entries:
             decoded = requests.utils.unquote(ent)
-            if any(tok.lower() in decoded.lower() for tok in token_candidates) and decoded.lower().endswith(".xml"):
-                full_url = f"https://files.data.gouv.fr{ent}" if ent.startswith("/") else f"{url_dir}{ent}"
+            if not decoded.lower().endswith(".xml"):
+                continue
+            fname = decoded.rsplit("/", 1)[-1]
+            tok = _extract_xml_massif_token(fname)
+            cand_key, _ = canonical_massif(-1, tok)
+            if cand_key == massif_key:
+                matched.append((fname, ent))
+        if matched:
+            matched.sort(key=lambda pair: pair[0], reverse=True)
+            for _, best_ent in matched:
+                full_url = f"https://files.data.gouv.fr{best_ent}" if best_ent.startswith("/") else f"{url_dir}{best_ent}"
                 try:
                     resp = requests.get(full_url, timeout=15)
                     resp.raise_for_status()
@@ -277,14 +302,22 @@ def generate_live_massif_briefing(
             work_root=work_root,
         )
 
-        # Parse 4 virtual slopes (N, E, S, W at 38 deg) for latest profile <= target_date
+        # Parse 4 virtual slopes (N, E, S, W at 38 deg) for latest snow-covered profile <= target_date
+        from nivodiff.data.native_stability import parse_latest_pro_kinematics, parse_latest_pro_stability
+        from nivodiff.data.snowpack_io import parse_latest_snowpack_profile
+
         slope_profiles: Dict[str, SnowProfile] = {}
+        slope_nat: Dict[str, np.ndarray] = {}
+        slope_kin: Dict[str, np.ndarray] = {}
+        target_ymd = target_date.isoformat()
         for asp_4, pro_path in res.pro_files.items():
             if asp_4 == "FLAT":
                 continue
-            profs = parse_snowpack_pro(pro_path)
-            if profs:
-                slope_profiles[asp_4] = profs[-1]
+            latest_p = parse_latest_snowpack_profile(pro_path, max_date=target_ymd)
+            if latest_p is not None:
+                slope_profiles[asp_4] = latest_p
+                slope_nat[asp_4] = parse_latest_pro_stability(pro_path)
+                slope_kin[asp_4] = parse_latest_pro_kinematics(pro_path)
 
         # Build stratigraphy payload for interactive visualization (top-to-bottom layers)
         stratigraphy: Dict[str, Any] = {}
@@ -311,9 +344,11 @@ def generate_live_massif_briefing(
                 "layers": layers,
             }
 
-        # Evaluate B4, B8 (0% BERA), and B9 (BERA + Hybrid) across 8 aspects x 3 slopes x 3 shelter regimes
+        # Evaluate calibrated NivoDiff across 8 aspects x 3 slopes x 3 shelter regimes
         grid_rows: List[Dict[str, Any]] = []
         profs_eval: List[SnowProfile] = []
+        nat_eval: List[np.ndarray] = []
+        kin_eval: List[np.ndarray] = []
         slopes_eval: List[float] = []
         tw_eval: List[List[float]] = []
         bera_eval: List[List[float]] = []
@@ -325,24 +360,32 @@ def generate_live_massif_briefing(
 
         shelter_regimes = [("exposed", -12.0), ("neutral", 0.0), ("sheltered", 15.0)]
         slope_angles = [32.0, 38.0, 42.0]
+        default_nat = next(iter(slope_nat.values()), np.full(5, np.nan, dtype=np.float32))
+        default_kin = next(iter(slope_kin.values()), np.full(2, np.nan, dtype=np.float32))
 
         for asp8 in ASPECTS_8:
             asp4 = ASPECT_TO_4[asp8]
             prof = slope_profiles.get(asp4) or next(iter(slope_profiles.values()), None)
             if prof is None:
                 continue
+            nat_v = slope_nat.get(asp4, default_nat)
+            kin_v = slope_kin.get(asp4, default_kin)
             asp_deg = ASPECT_TO_DEG[asp8]
             lee = compute_lee_alignment(asp_deg, meteo_sum["wind72_dir_from_deg"])
             if bera is not None:
                 d_val, crit_flag = bera.danger_at(elev, asp8)
                 bera_danger_elev = float(d_val if d_val is not None else (bera.risque_maxi or 2))
+                bera_rmax = float(bera.risque_maxi or bera_danger_elev)
                 in_crit = 1.0 if crit_flag else 0.0
             else:
                 bera_danger_elev = 2.0
+                bera_rmax = 2.0
                 in_crit = 0.0
             for s_deg in slope_angles:
                 for sh_name, sx_deg in shelter_regimes:
                     profs_eval.append(prof)
+                    nat_eval.append(nat_v)
+                    kin_eval.append(kin_v)
                     slopes_eval.append(s_deg)
                     drift_val = max(meteo_sum["wind_drift_idx"], 0.0)
                     snow72_val = max(meteo_sum["snow72_mm"], 0.0)
@@ -364,7 +407,13 @@ def generate_live_massif_briefing(
                         drift_val * max(lee, 0.0),
                     ]
                     tw_eval.append(tw_vec)
-                    bera_eval.append([bera_danger_elev, in_crit, bera_danger_elev * in_crit])
+                    bera_eval.append([
+                        bera_danger_elev,
+                        in_crit,
+                        bera_danger_elev * in_crit,
+                        bera_rmax,
+                        bera_rmax - bera_danger_elev,
+                    ])
                     drift_eval.append(drift_val)
                     snow72_eval.append(snow72_val)
                     lee_eval.append(lee)
@@ -381,11 +430,13 @@ def generate_live_massif_briefing(
                 sx=np.asarray(sx_eval, dtype=np.float32),
                 snow72_raw=np.asarray(snow72_eval, dtype=np.float32),
                 X_bera_raw=np.asarray(bera_eval, dtype=np.float32) if bera is not None else None,
+                X_native_raw=np.asarray(nat_eval, dtype=np.float32),
+                X_kin_raw=np.asarray(kin_eval, dtype=np.float32),
             )
             pred = out_grid["pred_b4"]
             p_b4 = out_grid["p_b4"]
-            p_b8 = out_grid["p_b8"]
-            p_b9 = out_grid["p_b9"]
+            p_b8 = out_grid["p_b8_emp"]
+            p_b9 = out_grid["p_b9_emp"]
             p_b1 = out_grid["p_b1"]
             trig = pred.trigger
             dom = trig.dominant_layer_idx
@@ -434,6 +485,8 @@ def generate_live_massif_briefing(
             "risque_1": bera.risque_1,
             "risque_2": bera.risque_2,
             "altitude_limit": bera.altitude_limit,
+            "loc_1": bera.loc_1,
+            "loc_2": bera.loc_2,
             "sat_1": bera.sat_1,
             "sat_2": bera.sat_2,
             "aspects": bera.aspects,

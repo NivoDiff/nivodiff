@@ -271,6 +271,55 @@ def parse_snowpack_pro(path: Path) -> List[SnowProfile]:
     return profiles
 
 
+def parse_latest_snowpack_profile(
+    pro_path: str | Path,
+    max_date: Optional[str] = None,
+) -> Optional[SnowProfile]:
+    """Return the latest snow-covered profile in ``pro_path``, or ``None`` if melted out to bare ground.
+
+    Unlike ``parse_snowpack_pro(pro_path)[-1]``, this checks the last ``0500`` timestamp
+    (optionally ``<= max_date`` in ``YYYY-MM-DD`` format) so a bare-ground tail ``0501,1,0``
+    returns ``None`` instead of a stale pre-melt profile from weeks earlier.
+    """
+    path = Path(pro_path)
+    if not path.exists():
+        return None
+    profs = parse_snowpack_pro(path)
+    if not profs:
+        return None
+
+    def _iso_ymd(ts: Optional[str]) -> str:
+        s = (ts or "").strip()
+        if len(s) >= 10 and s[2] == "." and s[5] == ".":
+            return f"{s[6:10]}-{s[3:5]}-{s[0:2]}"
+        return s[:10]
+
+    last_0500_ymd = ""
+    in_data = False
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if line == "[DATA]":
+                in_data = True
+                continue
+            if in_data and line.startswith("0500,"):
+                ts = line.split(",", 2)[1].strip()
+                ymd = _iso_ymd(ts)
+                if max_date is None or ymd <= max_date:
+                    last_0500_ymd = ymd
+
+    if max_date is not None:
+        profs = [p for p in profs if _iso_ymd(p.timestamp) <= max_date]
+        if not profs:
+            return None
+
+    latest_prof = profs[-1]
+    if last_0500_ymd and _iso_ymd(latest_prof.timestamp) < last_0500_ymd:
+        # Snowpack melted completely to bare ground after latest_prof.timestamp
+        return None
+    return latest_prof
+
+
 def make_archetype_profile(archetype: str) -> SnowProfile:
     """Create canonical Alpine dry-snow profiles for physical verification & intuition.
 

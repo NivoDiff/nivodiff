@@ -7,9 +7,9 @@ name: Daily SNOWPACK & Grid Refresh
 #   1. In GitHub repo Settings -> Secrets and variables -> Actions, add:
 #      - GCP_CREDENTIALS_JSON : Service-account JSON key with Cloud Run Admin +
 #        Service Account User roles on your GCP project.
-#      - GCP_PROJECT_ID       : e.g. skillful-advantage-05zxv
-#      - NIVODIFF_CKPT_URL    : Optional direct URL to calibrated .pt checkpoint
-#        (or host it as a GitHub Release asset).
+#      - GCP_PROJECT_ID       : <your-gcp-project-id>
+#      - NIVODIFF_CKPT_URL    : Direct URL to calibrated .pt checkpoint
+#        (e.g. hosted as a GitHub Release asset).
 #   2. Enable the workflow in the Actions tab (runs daily at 16:30 UTC / 17:30 Paris).
 
 on:
@@ -27,7 +27,7 @@ concurrency:
 jobs:
   refresh-and-deploy:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     if: ${{ vars.ENABLE_DAILY_DEPLOY == 'true' || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Checkout repository
@@ -38,6 +38,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -50,19 +51,20 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libmeteoio3 snowpack || true
-          pip install --quiet -e .
+          pip install --quiet -e ".[dev]"
 
-      - name: Cache terrain tiles & NASA POWER seasonal forcing
+      - name: Cache terrain tiles, seasonal forcing & live SNOWPACK profiles
         uses: actions/cache@v4
         with:
           path: |
-            data/raw/cop30_france
-            data/raw/worldcover_france
+            data/raw/terrain
             data/raw/live_meteo
+            data/processed/live_snowpack
             webapp/data/*_hr.bin
-          key: nivodiff-terrain-v1
+          key: nivodiff-terrain-v2
 
       - name: Download calibrated checkpoint & DEM if needed
+        id: ckpt_setup
         env:
           NIVODIFF_CKPT_URL: ${{ secrets.NIVODIFF_CKPT_URL }}
         run: |
@@ -70,19 +72,31 @@ jobs:
           if [ -n "$NIVODIFF_CKPT_URL" ] && [ ! -f data/processed/nivodiff_france_9y_v3_calibrated.pt ]; then
             curl -fsSL "$NIVODIFF_CKPT_URL" -o data/processed/nivodiff_france_9y_v3_calibrated.pt
           fi
-          PYTHONPATH=. python scripts/download_france_terrain.py
+          if [ -f data/processed/nivodiff_france_9y_v3_calibrated.pt ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            PYTHONPATH=. python scripts/download_france_terrain.py
+          else
+            echo "::warning::NIVODIFF_CKPT_URL secret not configured; skipping grid rebuild."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Sync 36-massif live SNOWPACK & rebuild 143 m France grids
+      - name: Sync 36-massif live SNOWPACK & rebuild 143 m + 60 m France grids
+        if: ${{ steps.ckpt_setup.outputs.ready == 'true' }}
         run: |
           PYTHONPATH=. python scripts/build_webapp_france_grids.py --force
+          if [ ! -f webapp/data/alpes_hr.bin ]; then
+            PYTHONPATH=. python scripts/build_hr_topo.py
+          fi
 
       - name: Install webapp dependencies & run non-regression suite
+        if: ${{ steps.ckpt_setup.outputs.ready == 'true' }}
         run: |
           cd webapp && npm ci --omit=dev
           cd .. && pytest tests/test_audit_regressions.py -q
 
       - name: Check GCP deploy credentials
         id: gcp_auth_check
+        if: ${{ steps.ckpt_setup.outputs.ready == 'true' }}
         env:
           GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
         run: |
@@ -113,4 +127,4 @@ jobs:
             --source . --no-build --base-image=nodejs22 --run-upload \
             --region=us-east1 --allow-unauthenticated --max=1 --no-cpu-boost \
             --set-env-vars="GOOGLE_CLOUD_PROJECT=${GCP_PROJECT_ID},FIRESTORE_DATABASE_ID=nivodiff-db" \
-            --labels=managed-by=antigravity --quiet
+            --quiet

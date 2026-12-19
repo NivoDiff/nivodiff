@@ -5,13 +5,30 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List
 
-DEFAULT_PROJECT = "skillful-advantage-05zxv"
+
+def _detect_default_project() -> str:
+    env_p = os.environ.get("GOOGLE_CLOUD_PROJECT") or os.environ.get("CLOUDSDK_CORE_PROJECT") or ""
+    if env_p.strip():
+        return env_p.strip()
+    try:
+        out = subprocess.check_output(
+            ["gcloud", "config", "get-value", "project", "--quiet"],
+            text=True,
+            stderr=subprocess.PIPE,
+        ).strip()
+        return "" if out == "(unset)" else out
+    except Exception:
+        return ""
+
+
+DEFAULT_PROJECT = _detect_default_project()
 DEFAULT_DATABASE = "nivodiff-db"
 DEFAULT_COLLECTION = "daily_stats"
 

@@ -58,14 +58,15 @@ function sanitizeRefererKey(referer) {
 }
 
 function createStatsTracker(opts = {}) {
-  const projectId = opts.projectId || process.env.GOOGLE_CLOUD_PROJECT || process.env.GCP_PROJECT || "skillful-advantage-05zxv";
+  const projectId = opts.projectId || process.env.GOOGLE_CLOUD_PROJECT || process.env.GCLOUD_PROJECT || process.env.GCP_PROJECT || "";
   const databaseId = opts.databaseId || process.env.FIRESTORE_DATABASE_ID || "nivodiff-db";
   const collection = opts.collection || "daily_stats";
   const flushIntervalMs = Number(opts.flushIntervalMs || 60_000);
   const enabled =
-    opts.enabled !== undefined
+    Boolean(projectId) &&
+    (opts.enabled !== undefined
       ? Boolean(opts.enabled)
-      : Boolean(process.env.K_SERVICE) && process.env.STATS_DISABLED !== "1";
+      : Boolean(process.env.K_SERVICE) && process.env.STATS_DISABLED !== "1");
 
   // Map<day, { counts: Map<string, number>, hashes: Set<string>, refCount: number }>
   const pending = new Map();
@@ -157,10 +158,12 @@ function createStatsTracker(opts = {}) {
       }
     }
     if (b.hashes.size > 0) {
+      // Firestore limits appendMissingElements to 500 values per write transform
+      const hashBatch = Array.from(b.hashes).slice(0, 500);
       transforms.push({
         fieldPath: "visitorHashes",
         appendMissingElements: {
-          values: Array.from(b.hashes, (h) => ({ stringValue: h })),
+          values: hashBatch.map((h) => ({ stringValue: h })),
         },
       });
     }
@@ -179,6 +182,21 @@ function createStatsTracker(opts = {}) {
     };
   }
 
+  function requeueBucket(day, b) {
+    const cur = bucket(day);
+    for (const [k, v] of b.counts.entries()) {
+      if (k.startsWith("ref_") && !cur.counts.has(k)) {
+        if (cur.refCount >= MAX_REF_KEYS_PER_DAY) continue;
+        cur.refCount += 1;
+      }
+      inc(cur, k, v);
+    }
+    for (const h of b.hashes) {
+      if (cur.hashes.size >= MAX_HASHES_PER_DAY) break;
+      cur.hashes.add(h);
+    }
+  }
+
   async function flush() {
     if (!enabled || flushing || pending.size === 0) return false;
     flushing = true;
@@ -188,13 +206,14 @@ function createStatsTracker(opts = {}) {
     try {
       const token = await getAccessToken();
       if (!token) {
-        ok = false;
+        for (const [day, b] of snapshot) requeueBucket(day, b);
         return false;
       }
       const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents:commit`;
       for (const [day, b] of snapshot) {
         const payload = buildCommitPayload(day, b);
         if (!payload) continue;
+        const leftoverHashes = b.hashes.size > 500 ? Array.from(b.hashes).slice(500) : [];
         const ac = new AbortController();
         const t = setTimeout(() => ac.abort(), 4000);
         if (t.unref) t.unref();
@@ -211,8 +230,18 @@ function createStatsTracker(opts = {}) {
           if (!res.ok) {
             const msg = await res.text().catch(() => "");
             console.warn(`[stats] Firestore commit failed (${res.status}): ${msg.slice(0, 200)}`);
+            if (res.status >= 500 || res.status === 429) requeueBucket(day, b);
             ok = false;
+          } else if (leftoverHashes.length > 0) {
+            const cur = bucket(day);
+            for (const h of leftoverHashes) {
+              if (cur.hashes.size >= MAX_HASHES_PER_DAY) break;
+              cur.hashes.add(h);
+            }
           }
+        } catch (err) {
+          requeueBucket(day, b);
+          ok = false;
         } finally {
           clearTimeout(t);
         }

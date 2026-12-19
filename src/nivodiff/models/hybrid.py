@@ -63,9 +63,13 @@ def extract_fracture_diagnostics(pred: FracturePrediction, batch: SnowProfileBat
     log_ac_dom = torch.log(torch.clamp(trig.critical_crack_length[row_idx, dom], min=1.0e-3))
 
     valid = batch.mask.clone()
-    valid[:, 0] = False
-    ssk_inf = trig.skier_stability_mean.masked_fill(~valid, 1.0e3)
-    ac_inf = trig.critical_crack_length.masked_fill(~valid, 1.0e2)
+    if valid.shape[1] > 0:
+        valid[:, 0] = False
+    # Exclude layers outside the active candidate weak-layer window (zeroed in p_init_mean_depth)
+    active_wl = valid & (trig.p_init_mean_depth > 0.0)
+    use_mask = torch.where(active_wl.any(dim=-1, keepdim=True), active_wl, valid)
+    ssk_inf = trig.skier_stability_mean.masked_fill(~use_mask, 1.0e3)
+    ac_inf = trig.critical_crack_length.masked_fill(~use_mask, 1.0e2)
     log_ssk_min = torch.log(torch.clamp(ssk_inf.min(dim=-1).values, min=1.0e-3))
     log_ac_min = torch.log(torch.clamp(ac_inf.min(dim=-1).values, min=1.0e-3))
     max_p_prop = trig.p_prop_layer.max(dim=-1).values

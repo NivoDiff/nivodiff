@@ -449,16 +449,14 @@ def compute_winstral_sx(
     if len(h) != 8 or not np.all(np.isfinite(h)):
         return 0.0
     az = float(wind_from_deg) % 360.0
-    # Continuous index in [0, 8)
+    # Smooth each of the 8 compass sectors over a symmetric ~60 deg upwind window first,
+    # then linearly interpolate so Sx(az) is continuous and C^0-smooth across all 45 deg boundaries.
+    h_smooth = 0.6 * h + 0.2 * np.roll(h, 1) + 0.2 * np.roll(h, -1)
     f_idx = az / 45.0
     i0 = int(math.floor(f_idx)) % 8
     i1 = (i0 + 1) % 8
     frac = f_idx - math.floor(f_idx)
-    center = (1.0 - frac) * h[i0] + frac * h[i1]
-    left = h[(i0 - 1) % 8]
-    right = h[(i1 + 1) % 8]
-    # 0.6 center + 0.2 left + 0.2 right smooths over a ~60 deg upwind sector
-    return float(0.6 * center + 0.2 * left + 0.2 * right)
+    return float((1.0 - frac) * h_smooth[i0] + frac * h_smooth[i1])
 
 
 def compute_lee_alignment(aspect_deg: float, wind_from_deg: float) -> float:

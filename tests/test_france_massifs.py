@@ -37,6 +37,12 @@ def test_historical_and_modern_bera_aliases():
 
 
 def test_official_eaws_polygons_assign_all_36_centroids():
+    from pathlib import Path
+    import pytest
+
+    geojson = Path(__file__).resolve().parents[1] / "data" / "raw" / "terrain" / "FR_micro-regions.geojson"
+    if not geojson.exists():
+        pytest.skip("Optional EAWS FR_micro-regions.geojson cache not present in clean clone")
     keys = list(ALL_FRANCE_MASSIFS.keys())
     lons = np.array([ALL_FRANCE_MASSIFS[k].lon_center for k in keys], dtype=np.float64)
     lats = np.array([ALL_FRANCE_MASSIFS[k].lat_center for k in keys], dtype=np.float64)
