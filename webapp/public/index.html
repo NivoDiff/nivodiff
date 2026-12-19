@@ -578,9 +578,13 @@
       }
       const hasAltSplit = info.bera_r1 != null && info.bera_r2 != null && info.bera_r1 !== info.bera_r2 && info.bera_alt;
       const altSplitTxt = hasAltSplit ? ` · ${info.bera_r1} < ${info.bera_alt}m / ${info.bera_r2} > ${info.bera_alt}m` : "";
+      const ptValidYmd = info.bera_valid_date || "";
+      const ptDateLabel = formatShortFrDate(ptValidYmd || info.bera_date) || ptValidYmd || info.bera_date || "";
+      const expValidYmd = info.bra_expected_valid_date || state.expectedValidDate || "";
+      const isMassifLagging = state.scen === "live" && Boolean(ptValidYmd && expValidYmd && ptValidYmd < expValidYmd);
       document.getElementById("sel-tag").textContent = isRoute
         ? `Point critique de votre trace (${wpCount} jalons)`
-        : `${info.massif} · BRA ${info.danger}/5${altSplitTxt} (${state.scen === "d3" ? "Simu R3" : info.bera_date})`;
+        : `${info.massif} · BRA ${info.danger}/5${altSplitTxt} (${state.scen === "d3" ? "Simu R3" : ptDateLabel})`;
       document.getElementById("sel-title").textContent = `${info.massif} · ${info.z} m · ${info.slope}° ${info.aspect8}`;
 
       let vTxt, vCol;
@@ -633,9 +637,11 @@
       document.getElementById("plain-advice").textContent = advice;
       const braSumEl = document.getElementById("bra-summary");
       if (state.scen === "live" && info.bera_accidentel) {
-        const braDateLabel = formatShortFrDate(info.bera_valid_date || info.bera_date) || info.bera_valid_date || info.bera_date;
+        const lagNote = isMassifLagging
+          ? ` · bulletin du ${formatShortFrDate(expValidYmd)} pas encore publié par Météo-France`
+          : "";
         braSumEl.style.display = "block";
-        braSumEl.textContent = `BRA ${info.massif} (${braDateLabel}) : ${info.bera_accidentel}`;
+        braSumEl.textContent = `BRA ${info.massif} (${ptDateLabel}${lagNote}) : ${info.bera_accidentel}`;
       } else {
         braSumEl.style.display = "none";
         braSumEl.textContent = "";
@@ -1452,23 +1458,40 @@
 
     function applyBraSync(braSync, fallbackDate) {
       if (!braSync) return false;
+      state.expectedValidDate = braSync.expectedValidDate || "";
       const latest = braSync.latestValidDate || braSync.latestBulletinDate || fallbackDate || "";
+      const expShort = formatShortFrDate(braSync.expectedValidDate || "");
       const shortDate = formatShortFrDate(latest);
+      const activeN = Number(braSync.activeMassifCount || 0);
+      const upN = Number(braSync.upToDateCount || 0);
+      const isPartial = activeN > 0 && upN > 0 && upN < activeN;
       const isStale = braSync.upToDate === false;
-      const braLabel = shortDate
-        ? (isStale ? `BRA ${shortDate} (archive)` : `BRA ${shortDate}`)
-        : (isStale ? `BRA ${latest} (archive)` : `BRA ${latest}`);
+
+      let hdrLabel = shortDate ? `BRA ${shortDate}` : `BRA ${latest}`;
+      let btnLabel = hdrLabel;
+      if (isPartial) {
+        const targetDisp = expShort || shortDate || latest;
+        hdrLabel = `BRA ${targetDisp} (${upN}/${activeN} massifs)`;
+        btnLabel = `BRA ${targetDisp} (${upN}/${activeN})`;
+      } else if (isStale) {
+        const baseDisp = shortDate || latest;
+        hdrLabel = expShort ? `BRA ${baseDisp} (en attente ${expShort})` : `BRA ${baseDisp} (archive)`;
+        btnLabel = `BRA ${baseDisp} (archive)`;
+      }
+
       const scenBtn = document.getElementById("scen-live");
-      if (shortDate) {
-        scenBtn.textContent = braLabel;
+      if (shortDate || isPartial) {
+        scenBtn.textContent = btnLabel;
       }
       const hdr = document.getElementById("header-date");
-      hdr.textContent = braLabel;
+      hdr.textContent = hdrLabel;
       hdr.style.color = isStale ? "#fbbf24" : "";
       const spShort = state.snowpackDate ? formatShortFrDate(state.snowpackDate) : "";
-      hdr.title = spShort
-        ? `${braLabel} · Manteau neigeux simulé au ${spShort}`
-        : `${braLabel} · Mise à jour auto ~16h`;
+      hdr.title = isPartial
+        ? `Publication Météo-France en cours (${upN}/${activeN} massifs au ${expShort}) · MàJ auto toutes les 2 min`
+        : spShort
+          ? `${hdrLabel} · Manteau neigeux simulé au ${spShort}`
+          : `${hdrLabel} · Mise à jour auto ~16h`;
       const changed = braSync.version && braSync.version !== state.braVersion;
       if (braSync.version) state.braVersion = braSync.version;
       return changed;
@@ -1483,6 +1506,28 @@
       if (changed) refreshRiskLayer();
       inspectPoint(state.lastPt.lat, state.lastPt.lon, state.hasSharedPt);
     });
+
+    // Silently auto-refresh open tabs every 2 minutes when Météo-France publishes new regional BRA bulletins
+    setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const res = await fetch("/api/bra/status", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const changed = applyBraSync(data.braSync);
+        if (changed) {
+          if (Array.isArray(data.massifs)) {
+            const merged = data.massifs.map((m) => ({ ...(MASSIF_CATALOG[m.key] || {}), ...m }));
+            populateMassifSelect(merged);
+            updateMapHint();
+          }
+          refreshRiskLayer();
+          reevaluateCurrent();
+        }
+      } catch {
+        // Ignore transient offline error
+      }
+    }, 2 * 60 * 1000);
 
     // Viewport-clamped floating tooltip for all [data-tip] elements (desktop hover + mobile tap)
     (function initTooltips() {

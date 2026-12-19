@@ -439,6 +439,7 @@ function samplePoint(lat, lon, scen, group, tracked) {
     bera_date: liveM.date,
     bera_validite: liveM.date_validite || "",
     bera_valid_date: liveM.valid_date || (liveM.date_validite ? String(liveM.date_validite).slice(0, 10) : liveM.date),
+    bra_expected_valid_date: bra.getSyncSummary().expectedValidDate || "",
     bera_accidentel: liveM.accidentel || "",
     bera_titre: liveM.titre || "",
     bera_comment: liveM.commentaire || "",
@@ -1062,9 +1063,10 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
   return res.send(outBuf);
 });
 
-app.use((req, _res, next) => {
+app.use((req, res, next) => {
   if (req.method === "GET" && (req.path === "/" || req.path === "/index.html")) {
     stats.record("page", req);
+    res.set("Cache-Control", "no-cache, no-store, must-revalidate");
   }
   next();
 });

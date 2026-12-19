@@ -335,7 +335,11 @@ async function fetchFromLiveMfFiles(massifKeys, parisDate, maxAgeDays = 14) {
     const url = `${MF_LIVE_BRA_BASE}/BRA${code}.xml`;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const resp = await fetchWithTimeout(url, {}, 12000);
+        const resp = await fetchWithTimeout(
+          url,
+          { cache: "no-store", headers: { "Cache-Control": "no-cache", Pragma: "no-cache" } },
+          12000
+        );
         if (!resp.ok) {
           if (attempt === 0 && (resp.status >= 500 || resp.status === 429)) {
             await new Promise((r) => setTimeout(r, 400));
@@ -559,6 +563,34 @@ function computeRepresentativeValidDate(massifs) {
 }
 
 /**
+ * Compute per-massif coverage against expectedValidDate across active massifs (those with a real recent bulletin).
+ * Prevents staggered Météo-France regional offices (e.g. Grenoble vs Chamonix) from being left behind once >50% publish.
+ */
+function computeCoverageStats(massifs, expectedValidDate) {
+  const active = massifs.filter((m) => Boolean(getMassifValidDate(m)));
+  const laggingKeys = [];
+  let upToDateCount = 0;
+  for (const m of active) {
+    const vd = getMassifValidDate(m);
+    if (expectedValidDate && vd >= expectedValidDate) {
+      upToDateCount++;
+    } else {
+      laggingKeys.push(m.key);
+    }
+  }
+  const activeMassifCount = active.length;
+  const allUpToDate = activeMassifCount > 0 && upToDateCount === activeMassifCount;
+  return { activeMassifCount, upToDateCount, allUpToDate, laggingKeys };
+}
+
+function isInDailyPublishWindow(now = new Date()) {
+  const p = getParisNowParts(now);
+  const mins = p.hour * 60 + p.minute;
+  // Météo-France regional centres publish staggered bulletins between 15:45 and 19:00 Europe/Paris
+  return mins >= 15 * 60 + 45 && mins <= 19 * 60;
+}
+
+/**
  * Create a live BRA manager bound to the static baseline metadata.
  */
 function createBraManager(baseMeta) {
@@ -587,6 +619,7 @@ function createBraManager(baseMeta) {
     version: `base-${initValidDate || baseMeta.target_date || "init"}`,
     lastCheckedMs: 0,
     lastSuccessMs: 0,
+    lastMeteoMs: 0,
     lastCycleChecked: "",
     latestBulletinDate: computeRepresentativeBulletinDate(baseMassifs),
     latestValidDate: initValidDate,
@@ -600,7 +633,7 @@ function createBraManager(baseMeta) {
     const sig = state.liveMassifs
       .map(
         (m) =>
-          `${m.key}:${m.valid_date || m.date}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
+          `${m.key}:${m.valid_date || m.date}:${m.date_diffusion || ""}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
           `${m.snowline_n || 0}-${m.snowline_s || 0}:${m.aspects.join("")}:` +
           `${Math.round(m.snow72 || 0)}-${Math.round(m.wind_dir ?? 270)}-${Math.round((m.vw || 0) * 10)}`
       )
@@ -622,22 +655,23 @@ function createBraManager(baseMeta) {
     // New post-16h Paris cycle started!
     if (state.lastCycleChecked !== cycle.expectedValidDate) return true;
 
-    // If we don't yet have the expected bulletin validity date, re-check every 10 minutes
-    // (Météo-France publishes live XMLs around 16:00–16:15 Paris)
-    if (!state.latestValidDate || state.latestValidDate < cycle.expectedValidDate) {
-      return nowMs - state.lastCheckedMs >= 10 * 60 * 1000;
+    // Check per-massif completeness: even if >50% of massifs published, keep polling lagging offices (e.g. Isère/Pyrénées-Est)!
+    const cov = computeCoverageStats(state.liveMassifs, cycle.expectedValidDate);
+    if (!cov.allUpToDate) {
+      const intervalMs = isInDailyPublishWindow(now) ? 2 * 60 * 1000 : 15 * 60 * 1000;
+      return nowMs - state.lastCheckedMs >= intervalMs;
     }
 
-    // Even when up to date, re-check every 4 hours for potential Météo-France amendments or AROME updates
-    return nowMs - state.lastCheckedMs >= 4 * 3600 * 1000;
+    // Even when 100% up to date, re-check every 2 hours for potential Météo-France amendments or AROME updates
+    return nowMs - state.lastCheckedMs >= 2 * 3600 * 1000;
   }
 
   async function refreshNow({ force = false } = {}) {
     const now = new Date();
     const nowMs = now.getTime();
     if (state.inFlight) return state.inFlight;
-    // Rate-limit forced refreshes to avoid spamming Météo-France (min 60s between manual calls)
-    if (force && state.lastCheckedMs > 0 && nowMs - state.lastCheckedMs < 60 * 1000) {
+    // Rate-limit forced refreshes to avoid spamming Météo-France (min 30s between manual calls)
+    if (force && state.lastCheckedMs > 0 && nowMs - state.lastCheckedMs < 30 * 1000) {
       return getSyncSummary(now);
     }
     if (!force && !needsRefresh(now)) {
@@ -645,7 +679,16 @@ function createBraManager(baseMeta) {
     }
 
     const cycle = getExpectedBraCycle(now);
-    const massifKeys = baseMassifs.map((m) => m.key);
+    const allMassifKeys = baseMassifs.map((m) => m.key);
+    const covBefore = computeCoverageStats(state.liveMassifs, cycle.expectedValidDate);
+    // Partial fast-poll: if we already fetched this cycle and only a subset of massifs lag, re-fetch only the lagging ones!
+    const isPartialPoll =
+      !force &&
+      state.lastSuccessMs > 0 &&
+      state.lastCycleChecked === cycle.expectedValidDate &&
+      covBefore.laggingKeys.length > 0 &&
+      covBefore.laggingKeys.length < allMassifKeys.length;
+    const targetKeys = isPartialPoll ? covBefore.laggingKeys : allMassifKeys;
     const apiKey = (process.env.METEOFRANCE_API_KEY || "").trim();
 
     state.inFlight = (async () => {
@@ -658,15 +701,15 @@ function createBraManager(baseMeta) {
       try {
         // 1) Optional DPBRA API if an explicit API key is configured
         if (apiKey) {
-          const results = await Promise.all(massifKeys.map((mk) => fetchFromDpbraApi(mk, apiKey)));
-          massifKeys.forEach((mk, i) => {
+          const results = await Promise.all(targetKeys.map((mk) => fetchFromDpbraApi(mk, apiKey)));
+          targetKeys.forEach((mk, i) => {
             if (results[i]) fetched[mk] = results[i];
           });
           if (Object.keys(fetched).length > 0) sourceUsed = "meteofrance-dpbra";
         }
 
         // 2) Official Météo-France real-time XML feed (zero-key, live at ~16:00 Paris)
-        const missingAfterDpbra = massifKeys.filter((mk) => !fetched[mk]);
+        const missingAfterDpbra = targetKeys.filter((mk) => !fetched[mk]);
         if (missingAfterDpbra.length > 0) {
           const liveMf = await fetchFromLiveMfFiles(missingAfterDpbra, cycle.parisDate, 14);
           Object.assign(fetched, liveMf);
@@ -675,9 +718,9 @@ function createBraManager(baseMeta) {
           }
         }
 
-        // 3) Fallback to data.gouv.fr open archive only if live feed failed broadly (<10 massifs)
-        if (Object.keys(fetched).length < 10) {
-          const stillMissing = massifKeys.filter((mk) => !fetched[mk]);
+        // 3) Fallback to data.gouv.fr open archive only on full refresh if live feed failed broadly (<10 massifs)
+        if (!isPartialPoll && Object.keys(fetched).length < 10) {
+          const stillMissing = targetKeys.filter((mk) => !fetched[mk]);
           const arch = await fetchLatestFromDataGouv(stillMissing, cycle.parisDate, 6);
           Object.assign(fetched, arch);
           if (Object.keys(arch).length > 0) {
@@ -685,7 +728,10 @@ function createBraManager(baseMeta) {
           }
         }
 
-        const arome = await fetchLiveAromeSummary(massifKeys);
+        // Refresh 72h AROME summary on full sync or every 30 min (avoid needless calls during 2-min lagging BRA polls)
+        const shouldFetchArome = !isPartialPoll || nowMs - state.lastMeteoMs >= 30 * 60 * 1000;
+        const arome = shouldFetchArome ? await fetchLiveAromeSummary(allMassifKeys) : {};
+        if (Object.keys(arome).length > 0) state.lastMeteoMs = Date.now();
         const updatedCount = Object.keys(fetched).length;
 
         if (updatedCount > 0 || Object.keys(arome).length > 0) {
@@ -694,7 +740,14 @@ function createBraManager(baseMeta) {
             const bRaw = fetched[bm.key];
             const prevValid = getMassifValidDate(prev);
             const rawValid = getMassifValidDate(bRaw);
-            const b = bRaw && (!prevValid || (rawValid && rawValid >= prevValid)) ? bRaw : null;
+            const isNewerOrAmended =
+              bRaw &&
+              (!prevValid ||
+                (rawValid && rawValid > prevValid) ||
+                (rawValid &&
+                  rawValid === prevValid &&
+                  (!prev.date_diffusion || !bRaw.date_diffusion || bRaw.date_diffusion >= prev.date_diffusion)));
+            const b = isNewerOrAmended ? bRaw : null;
             const met = arome[bm.key];
             const merged = {
               ...prev,
@@ -711,6 +764,7 @@ function createBraManager(baseMeta) {
                     date: b.date || prev.date,
                     date_bulletin: b.date_bulletin || prev.date_bulletin || "",
                     date_validite: b.date_validite || prev.date_validite || "",
+                    date_diffusion: b.date_diffusion || prev.date_diffusion || "",
                     aspects: b.aspects,
                     accidentel: b.accidentel || prev.accidentel || "",
                     titre: b.titre || prev.titre || "",
@@ -735,12 +789,15 @@ function createBraManager(baseMeta) {
           state.latestBulletinDate = computeRepresentativeBulletinDate(state.liveMassifs);
           state.latestValidDate = computeRepresentativeValidDate(state.liveMassifs);
           state.source = sourceUsed;
-          state.meteoUpdated = Object.keys(arome).length > 0;
+          state.meteoUpdated = state.meteoUpdated || Object.keys(arome).length > 0;
           state.lastSuccessMs = Date.now();
           state.status = updatedCount > 0 ? "ok" : "meteo_only";
           state.version = computeVersion();
+          const covAfter = computeCoverageStats(state.liveMassifs, cycle.expectedValidDate);
           console.log(
-            `[BRA Sync] Updated ${updatedCount}/${massifKeys.length} massifs (valid=${state.latestValidDate}, issued=${state.latestBulletinDate}, source=${state.source}, version=${state.version})`
+            `[BRA Sync] ${isPartialPoll ? "Partial" : "Full"} checked ${updatedCount}/${targetKeys.length} ` +
+              `(upToDate=${covAfter.upToDateCount}/${covAfter.activeMassifCount} for ${cycle.expectedValidDate}, ` +
+              `source=${state.source}, version=${state.version})`
           );
         } else {
           state.status = "fallback_baseline";
@@ -766,6 +823,7 @@ function createBraManager(baseMeta) {
 
   function getSyncSummary(now = new Date()) {
     const cycle = getExpectedBraCycle(now);
+    const cov = computeCoverageStats(state.liveMassifs, cycle.expectedValidDate);
     const nextSchedule = cycle.after16h
       ? `${addDaysYmd(cycle.parisDate, 1)} 16:05 (Europe/Paris)`
       : `${cycle.parisDate} 16:05 (Europe/Paris)`;
@@ -782,18 +840,23 @@ function createBraManager(baseMeta) {
       source: state.source,
       meteoUpdated: state.meteoUpdated,
       status: state.status,
-      upToDate: Boolean(state.latestValidDate) && state.latestValidDate >= cycle.expectedValidDate,
+      activeMassifCount: cov.activeMassifCount,
+      upToDateCount: cov.upToDateCount,
+      allUpToDate: cov.allUpToDate,
+      laggingMassifs: cov.laggingKeys,
+      upToDate: cov.allUpToDate,
     };
   }
 
   // Lightweight background timer while instance is warm (unref'd so Cloud Run scales to zero cleanly)
   const timer = setInterval(() => {
     maybeTriggerBackgroundRefresh();
-  }, 10 * 60 * 1000);
+  }, 2 * 60 * 1000);
   if (typeof timer.unref === "function") timer.unref();
 
   return {
     state,
+    needsRefresh,
     refreshNow,
     maybeTriggerBackgroundRefresh,
     getSyncSummary,
@@ -810,5 +873,6 @@ module.exports = {
   getMassifValidDate,
   computeRepresentativeBulletinDate,
   computeRepresentativeValidDate,
+  computeCoverageStats,
   createBraManager,
 };
