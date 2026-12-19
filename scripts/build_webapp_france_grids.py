@@ -1326,7 +1326,7 @@ def main() -> None:
             "alt": int(b.get("alt", 2000)),
             "loc1": b.get("loc1", ""),
             "loc2": b.get("loc2", ""),
-            "date": b.get("date", target_day.isoformat()),
+            "date": b.get("date", ""),
             "date_validite": b.get("date_validite", ""),
             "aspects": aspects,
             "crit": set(aspects),
@@ -1351,7 +1351,8 @@ def main() -> None:
         regions_meta.append(rm)
 
     print("3/3 Writing france_meta.json...", flush=True)
-    latest_date = max((m["date"] for m in m_meta.values()), default=target_day.isoformat())
+    real_dates = sorted(m["date"] for m in m_meta.values() if m["date"])
+    latest_date = real_dates[len(real_dates) // 2] if real_dates else ""
     cal_blk = calib.get("calibration_nested_2a_bra") or calib["b9_calibrated_nested_oof"]
     meta = {
         "stride": 12,

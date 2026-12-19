@@ -1454,13 +1454,16 @@
       if (!braSync) return false;
       const latest = braSync.latestBulletinDate || fallbackDate || "";
       const shortDate = formatShortFrDate(latest);
+      const isStale = braSync.upToDate === false;
+      const scenBtn = document.getElementById("scen-live");
       if (shortDate) {
-        document.getElementById("scen-live").textContent = `BRA ${shortDate} (auto)`;
+        scenBtn.textContent = isStale ? `BRA ${shortDate} (archive)` : `BRA ${shortDate} (auto)`;
       }
       const spShort = state.snowpackDate ? formatShortFrDate(state.snowpackDate) : "";
-      document.getElementById("header-date").textContent = spShort
-        ? `BRA ${shortDate || latest} · Neige ${spShort}`
-        : `BRA ${shortDate || latest} · MàJ auto ~16h`;
+      const braLabel = isStale ? `BRA ${shortDate || latest} (archive)` : `BRA ${shortDate || latest}`;
+      const hdr = document.getElementById("header-date");
+      hdr.textContent = spShort ? `${braLabel} · Neige ${spShort}` : `${braLabel} · MàJ auto ~16h`;
+      hdr.style.color = isStale ? "#fbbf24" : "";
       const changed = braSync.version && braSync.version !== state.braVersion;
       if (braSync.version) state.braVersion = braSync.version;
       return changed;

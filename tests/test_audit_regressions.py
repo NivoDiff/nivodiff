@@ -442,6 +442,15 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
       assert.ok(html.includes('qs.get("group") : "large_spaced"'), "state.group default should be large_spaced");
       assert.ok(html.includes('id="val-rr-cond"') && html.includes('id="route-sum-cond"') && html.includes('id="munter-factors-card"'));
 
+      // Missing/synthetic massif date must never spoof latestBulletinDate or upToDate
+      const { computeRepresentativeBulletinDate } = require("./bra_updater");
+      const mockMassifs = [
+        ...Array.from({ length: 35 }, () => ({ date: "2026-12-17", date_validite: "2026-12-18T18:00:00", accidentel: "ok" })),
+        { date: "2026-12-19", date_validite: "", accidentel: "" },
+      ];
+      assert.strictEqual(computeRepresentativeBulletinDate(mockMassifs), "2026-12-17");
+      assert.ok(html.includes("braSync.upToDate === false"), "UI should distinguish stale archive BRA from up-to-date BRA");
+
       console.log("ALL_NODE_TESTS_OK");
     })().catch((err) => {
       console.error(err);

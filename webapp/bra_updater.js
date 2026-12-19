@@ -467,6 +467,17 @@ async function fetchLiveAromeSummary(massifKeys) {
   return out;
 }
 
+function computeRepresentativeBulletinDate(massifs) {
+  // Prefer massifs that carry real bulletin metadata (date_validite or accidentel) so missing/fallback massifs never spoof the date.
+  const realDates = massifs
+    .filter((m) => m && m.date && (m.date_validite || m.accidentel))
+    .map((m) => m.date)
+    .sort();
+  const pool = realDates.length > 0 ? realDates : massifs.filter((m) => m && m.date).map((m) => m.date).sort();
+  if (pool.length === 0) return "";
+  return pool[Math.floor(pool.length / 2)];
+}
+
 /**
  * Create a live BRA manager bound to the static baseline metadata.
  */
@@ -492,7 +503,7 @@ function createBraManager(baseMeta) {
     lastCheckedMs: 0,
     lastSuccessMs: 0,
     lastCycleChecked: "",
-    latestBulletinDate: baseMassifs.reduce((acc, m) => (m.date > acc ? m.date : acc), ""),
+    latestBulletinDate: computeRepresentativeBulletinDate(baseMassifs),
     source: "baseline",
     status: "initial",
     meteoUpdated: false,
@@ -583,7 +594,8 @@ function createBraManager(baseMeta) {
           state.liveMassifs = baseMassifs.map((bm, idx) => {
             const prev = state.liveMassifs[idx] || bm;
             const bRaw = fetched[bm.key];
-            const b = bRaw && (!prev.date || (bRaw.date && bRaw.date >= prev.date)) ? bRaw : null;
+            const prevHasReal = Boolean(prev.date && (prev.date_validite || prev.accidentel));
+            const b = bRaw && (!prevHasReal || (bRaw.date && bRaw.date >= prev.date)) ? bRaw : null;
             const met = arome[bm.key];
             const merged = {
               ...prev,
@@ -620,7 +632,7 @@ function createBraManager(baseMeta) {
             return merged;
           });
           state.liveCritSets = state.liveMassifs.map((m) => new Set(m.aspects));
-          state.latestBulletinDate = state.liveMassifs.reduce((acc, m) => (m.date > acc ? m.date : acc), "");
+          state.latestBulletinDate = computeRepresentativeBulletinDate(state.liveMassifs);
           state.source = sourceUsed;
           state.meteoUpdated = Object.keys(arome).length > 0;
           state.lastSuccessMs = Date.now();
@@ -667,7 +679,7 @@ function createBraManager(baseMeta) {
       source: state.source,
       meteoUpdated: state.meteoUpdated,
       status: state.status,
-      upToDate: state.latestBulletinDate >= cycle.expectedBulletinDate,
+      upToDate: Boolean(state.latestBulletinDate) && state.latestBulletinDate >= cycle.expectedBulletinDate,
     };
   }
 
@@ -692,5 +704,6 @@ module.exports = {
   snowlineForAspect,
   dangerForElevation,
   getExpectedBraCycle,
+  computeRepresentativeBulletinDate,
   createBraManager,
 };
