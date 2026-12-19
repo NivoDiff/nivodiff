@@ -329,24 +329,39 @@ async function fetchFromLiveMfFiles(massifKeys, parisDate, maxAgeDays = 14) {
   const queue = massifKeys.filter((mk) => MASSIF_SPECS[mk]);
   let cursor = 0;
 
-  const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
-    while (cursor < queue.length) {
-      const mk = queue[cursor++];
-      const spec = MASSIF_SPECS[mk];
-      const code = String(spec.id).padStart(2, "0");
-      const url = `${MF_LIVE_BRA_BASE}/BRA${code}.xml`;
+  async function fetchOne(mk) {
+    const spec = MASSIF_SPECS[mk];
+    const code = String(spec.id).padStart(2, "0");
+    const url = `${MF_LIVE_BRA_BASE}/BRA${code}.xml`;
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const resp = await fetchWithTimeout(url, {}, 8000);
-        if (!resp.ok) continue;
+        const resp = await fetchWithTimeout(url, {}, 12000);
+        if (!resp.ok) {
+          if (attempt === 0 && (resp.status >= 500 || resp.status === 429)) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          return;
+        }
         const xml = await resp.text();
         const parsed = parseBeraXml(xml);
         const validYmd = getMassifValidDate(parsed);
         if (parsed && validYmd && validYmd >= minValidYmd) {
           found[mk] = parsed;
         }
+        return;
       } catch {
-        // Ignore single-massif transient error; fallback chain handles it
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
       }
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(5, queue.length) }, async () => {
+    while (cursor < queue.length) {
+      const mk = queue[cursor++];
+      await fetchOne(mk);
     }
   });
   await Promise.all(workers);
