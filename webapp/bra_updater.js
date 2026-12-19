@@ -517,8 +517,9 @@ async function fetchLiveAromeSummary(massifKeys) {
           const sf = Number(h.snowfall?.[i] || 0);
           const pr = Number(h.precipitation?.[i] || 0);
           const ta = Number(h.temperature_2m?.[i] ?? 0);
-          const snowMm = sf > 0 ? sf * 10 : ta <= 1.0 ? pr : 0;
-          snow72 += Math.max(0, snowMm);
+          // Open-Meteo snowfall is in cm (1 cm fresh snow ≈ 1 mm SWE); fall back to cold precip (mm) if snowfall missing
+          const snowCm = sf > 0 ? sf : ta <= 1.0 ? pr : 0;
+          snow72 += Math.max(0, snowCm);
           const vw = Math.max(0, Number(h.wind_speed_10m?.[i] || 0));
           if (vw > vwMax) vwMax = vw;
           const wd = Number(h.wind_direction_10m?.[i] || 0);

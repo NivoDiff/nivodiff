@@ -70,6 +70,66 @@ function d3RefProb(reg, zElev) {
   return curve[i0] + (curve[i0 + 1] - curve[i0]) * t;
 }
 
+/**
+ * Compute the empirical median baseline probability pBase per (massifIndex, elevationBand) at startup.
+ * Anchors within-massif modulation mPhys around 1.00 for every massif and elevation band,
+ * eliminating systematic upward/downward bias against global BERA_REF_PROB constants.
+ */
+function computeLiveBaseRefTable(buf, ny, nx, stride, baseMassifs) {
+  const nMassifs = baseMassifs.length;
+  const hists = new Array(nMassifs * 2);
+  const counts = new Uint32Array(nMassifs * 2);
+  const total = ny * nx;
+  for (let i = 0; i < total; i++) {
+    const o = i * stride;
+    const mi = buf[o + 5];
+    if (mi >= nMassifs) continue;
+    const z = buf[o] | (buf[o + 1] << 8);
+    if (z < 1200) continue;
+    const m = baseMassifs[mi];
+    const hasSplit = Boolean(m && m.alt && m.r1 != null && m.r2 != null && m.r1 !== m.r2);
+    const band = hasSplit && z >= m.alt ? 1 : 0;
+    const key = mi * 2 + band;
+    let h = hists[key];
+    if (!h) {
+      h = new Uint32Array(256);
+      hists[key] = h;
+    }
+    h[buf[o + 6]]++;
+    counts[key]++;
+  }
+  const table = new Float64Array(nMassifs * 2);
+  for (let key = 0; key < nMassifs * 2; key++) {
+    const n = counts[key];
+    const h = hists[key];
+    if (!h || n < 50) continue;
+    const half = n >> 1;
+    let acc = 0;
+    for (let v = 0; v < 256; v++) {
+      acc += h[v];
+      if (acc >= half) {
+        table[key] = Math.max(0.015, Math.min(0.49, v / 500.0));
+        break;
+      }
+    }
+  }
+  // Cross-fill any empty split band from the massif's sibling band
+  for (let mi = 0; mi < nMassifs; mi++) {
+    if (table[mi * 2] === 0 && table[mi * 2 + 1] > 0) table[mi * 2] = table[mi * 2 + 1];
+    if (table[mi * 2 + 1] === 0 && table[mi * 2] > 0) table[mi * 2 + 1] = table[mi * 2];
+  }
+  return table;
+}
+
+function liveBaseRefProb(reg, mIdx, baseM, zElev) {
+  const hasSplit = Boolean(baseM && baseM.alt && baseM.r1 != null && baseM.r2 != null && baseM.r1 !== baseM.r2);
+  const band = hasSplit && zElev >= baseM.alt ? 1 : 0;
+  const v = reg.pLiveRefTable ? reg.pLiveRefTable[mIdx * 2 + band] : 0;
+  if (v > 0) return v;
+  const dBase = dangerForElevation(baseM, zElev);
+  return BERA_REF_PROB[Math.max(1, Math.min(5, Math.round(dBase)))] || 0.114;
+}
+
 // Load all regional binary terrain+NivoDiff grids (+ optional ~60 m slope/aspect grids) into memory
 const REGIONS = Array.isArray(META.regions)
   ? META.regions.map((r) => {
@@ -109,6 +169,7 @@ const REGIONS = Array.isArray(META.regions)
         cOff,
         buf,
         pD3Curve: computeD3RefCurve(buf, r.ny, r.nx, stride),
+        pLiveRefTable: computeLiveBaseRefTable(buf, r.ny, r.nx, stride, META.massifs || []),
         hrBuf,
         hrNy,
         hrNx,
@@ -137,6 +198,7 @@ const REGIONS = Array.isArray(META.regions)
           cOff: 0,
           buf,
           pD3Curve: computeD3RefCurve(buf, META.ny, META.nx, stride),
+          pLiveRefTable: computeLiveBaseRefTable(buf, META.ny, META.nx, stride, META.massifs || []),
           hrBuf: null,
           hrNy: 0,
           hrNx: 0,
@@ -251,25 +313,32 @@ function priorShiftProb(pSource) {
   return oddsT / (1 + oddsT);
 }
 
-function computePixelLiveRisk(pBase, dBase, critWBase, dLive, critWLive, asp, sx, baseM, liveM) {
-  const lvlBase = Math.max(1, Math.min(5, Math.round(dBase)));
+function computePixelLiveRisk(pBase, pRefBaseIn, critWBase, dLive, critWLive, asp, sx, baseM, liveM) {
   const lvlLive = Math.max(1, Math.min(5, Math.round(dLive)));
-  const pRefBase = BERA_REF_PROB[lvlBase] || 0.114;
+  const pRefBase = Math.max(0.015, Math.min(0.49, pRefBaseIn || 0.114));
   const pRefLive = BERA_REF_PROB[lvlLive] || 0.114;
   const pc = pBase < 1e-4 ? 1e-4 : pBase > 0.999 ? 0.999 : pBase;
 
   const mPhys = (pc / (1 - pc)) / (pRefBase / (1 - pRefBase));
 
-  const dCrit = critWLive - critWBase;
-  const mAspect = dCrit === 0 ? 1.0 : Math.pow(1.18, dCrit);
+  // Center the rose-change adjustment so changing the number of critical aspects shifts relative contrast
+  // across orientations without pushing the massif-wide mean above or below the official BRA level.
+  const baseCritFrac = Array.isArray(baseM.aspects) && baseM.aspects.length ? baseM.aspects.length / 8 : 1;
+  const liveCritFrac = Array.isArray(liveM.aspects) && liveM.aspects.length ? liveM.aspects.length / 8 : 1;
+  const dCritCentered = (critWLive - critWBase) - (liveCritFrac - baseCritFrac);
+  const mAspect = Math.abs(dCritCentered) < 1e-6 ? 1.0 : Math.pow(1.18, dCritCentered);
 
+  // Zero-mean live wind-drift redistribution: scours windward/exposed slopes (<1) and loads leeward/sheltered slopes (>1)
+  // without double-counting the massif-wide snowfall already embedded in Météo-France's BRA level.
   let mMeteo = 1.0;
-  const dSnow = Math.max(0, (liveM.snow72 || 0) - (baseM.snow72 || 0));
-  if (dSnow > 0.5) {
-    const lee = -Math.cos(((asp - (liveM.wind_dir ?? baseM.wind_dir ?? 270)) * Math.PI) / 180);
-    const sxBoost = sx > 0 ? 1.25 : 0.85;
-    const windBoost = (liveM.vw || 0) >= 8 ? 1.20 : 1.0;
-    const deltaLog = Math.min(0.45, 0.008 * dSnow * Math.max(0, lee + 0.25) * sxBoost * windBoost);
+  const vwLive = Number(liveM.vw || 0);
+  const snowLive = Number(liveM.snow72 || 0);
+  if (vwLive > 4.0 && snowLive > 1.0) {
+    const lee = -Math.cos(((asp - (liveM.wind_dir ?? baseM.wind_dir ?? 270)) * Math.PI) / 180); // [-1, +1]
+    const sxNorm = Math.max(-1, Math.min(1, sx / 25.0)); // [-1, +1]
+    const windFactor = Math.max(0, Math.min(1, (vwLive - 4.0) / 10.0));
+    const snowFactor = Math.max(0, Math.min(1, snowLive / 30.0));
+    const deltaLog = Math.max(-0.25, Math.min(0.25, 0.22 * windFactor * snowFactor * (0.65 * lee + 0.35 * sxNorm)));
     mMeteo = Math.exp(deltaLog);
   }
 
@@ -399,11 +468,11 @@ function samplePoint(lat, lon, scen, group, tracked) {
     const oddsLive = (pRefLive / (1 - pRefLive)) * mLocal;
     pLive = oddsLive / (1 + oddsLive);
   } else {
-    const dBase = dangerForElevation(baseM, z);
+    const pRefBase = liveBaseRefProb(reg, rawMIdx, baseM, z);
     const critWBase = aspectCritWeight(asp, bra.state.baseCritSets[rawMIdx]);
     danger = dangerForElevation(liveM, z);
     critW = aspectCritWeight(asp, bra.state.liveCritSets[rawMIdx]);
-    const res = computePixelLiveRisk(p9, dBase, critWBase, danger, critW, asp, sx, baseM, liveM);
+    const res = computePixelLiveRisk(p9, pRefBase, critWBase, danger, critW, asp, sx, baseM, liveM);
     dLocal = res.dLocal;
     dLocalRaw = res.dLocalRaw;
     mLocal = res.mLocal;
@@ -1014,11 +1083,11 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
           if (dLocal < 1.0) dLocal = 1.0;
           else if (dLocal > 5.0) dLocal = 5.0;
         } else {
-          const dBase = dangerForElevation(baseM, zElev);
+          const pRefBase = liveBaseRefProb(reg, mIdx, baseM, zElev);
           const critWBase = aspectCritWeight(asp, baseCritSets[mIdx]);
           dBera = dBeraQuick;
           critW = aspectCritWeight(asp, liveCritSets[mIdx]);
-          const res = computePixelLiveRisk(p9, dBase, critWBase, dBera, critW, asp, sx, baseM, liveM);
+          const res = computePixelLiveRisk(p9, pRefBase, critWBase, dBera, critW, asp, sx, baseM, liveM);
           mLocal = res.mLocal;
           dLocal = res.dLocal;
         }

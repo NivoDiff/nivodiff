@@ -237,7 +237,8 @@ def fetch_live_arome_all36() -> Dict[str, Dict[str, float]]:
                 # Last 72h
                 n_h = min(72, len(ta))
                 ta, pr, sf, vw, wd = ta[-n_h:], pr[-n_h:], sf[-n_h:], vw[-n_h:], wd[-n_h:]
-                snow_h = np.where(sf > 0, sf * 10.0, np.where(ta <= 1.0, pr, 0.0))
+                # Open-Meteo snowfall is in cm (1 cm fresh snow ≈ 1 mm SWE)
+                snow_h = np.where(sf > 0, sf, np.where(ta <= 1.0, pr, 0.0))
                 snow24 = float(np.sum(snow_h[-24:]))
                 snow72 = float(np.sum(snow_h))
                 vw_mean = float(np.mean(vw))

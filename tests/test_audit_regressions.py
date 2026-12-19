@@ -475,6 +475,22 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
         assert.ok(!html.includes(': info.bera_date})'), "#sel-tag must NOT display raw issue date bera_date");
         assert.ok(!html.includes('id="btn-refresh-bra"'), "Manual BRA refresh button must be removed from UI");
         assert.ok(html.includes('fetch("/api/bra/status"'), "Open tabs should auto-poll /api/bra/status");
+
+        // Live local risk modulation must stay centered on official BRA level across aspects (no systematic +0.8..+1.0 inflation)
+        const { computePixelLiveRisk } = require("./server");
+        const baseM = { aspects: ["N", "NE", "NW"], snow72: 10, vw: 2, wind_dir: 220 };
+        const liveM = { aspects: ["N", "NE", "E", "SE", "S", "SW", "W", "NW"], snow72: 25, vw: 12, wind_dir: 160 };
+        const pMed = 0.116;
+        const leeRes = computePixelLiveRisk(pMed, pMed, 1.0, 3, 1.0, 340, 25, baseM, liveM);
+        const windRes = computePixelLiveRisk(pMed, pMed, 0.0, 3, 1.0, 160, -15, baseM, liveM);
+        // Zero-mean check across all 8 aspects at neutral Sx=0: geometric mean of mLocal must stay close to 1.0
+        const logSum = [0, 45, 90, 135, 180, 225, 270, 315].reduce((acc, a) => {
+          const cwB = [0, 45, 315].includes(a) ? 1 : 0;
+          return acc + Math.log2(computePixelLiveRisk(pMed, pMed, cwB, 3, 1.0, a, 0, baseM, liveM).mLocal);
+        }, 0);
+        assert.ok(Math.abs(logSum / 8) < 0.02, `Live mLocal mean log2 bias too large: ${logSum / 8}`);
+        assert.ok(leeRes.dLocal > windRes.dLocal - 0.05 && leeRes.dLocal < 3.6, `Expected realistic leeward dLocal in BRA 3, got ${leeRes.dLocal}`);
+        assert.ok(windRes.dLocal < 3.2, `Windward scoured slope must not jump near BRA 4, got ${windRes.dLocal}`);
       }
 
       console.log("ALL_NODE_TESTS_OK");
