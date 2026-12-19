@@ -219,10 +219,9 @@
           <img src="/icon-192.png" alt="Logo NivoDiff" width="30" height="30" style="width:30px;height:30px;border-radius:7px;flex-shrink:0;border:1px solid var(--border);" />
           <div style="min-width:0;">
             <div style="font-size:16px;font-weight:700;letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">NivoDiff · Massifs Français</div>
-            <div class="muted" id="header-date" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Synchro BRA auto (~16h)…</div>
+            <div class="muted" id="header-date" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Chargement du BRA…</div>
           </div>
         </div>
-        <button id="btn-refresh-bra" class="pill" title="Recharger le dernier BRA Météo-France" onclick="manualRefreshBra()">↻</button>
       </div>
 
       <!-- Trace & GPX Action Bar -->
@@ -241,9 +240,9 @@
       <!-- Scenario & Basemap Controls -->
       <div class="card" style="display:flex;flex-direction:column;gap:10px;">
         <div>
-          <div class="muted has-tip" style="margin-bottom:4px;" data-tip="Choisis entre le BRA officiel du jour (mis à jour auto après 16h) et une simulation de chute de neige ventée (Risque 3).">Conditions météo / BRA<span class="tip-q">?</span></div>
+          <div class="muted has-tip" style="margin-bottom:4px;" data-tip="Choisis entre le BRA officiel Météo-France (mis à jour automatiquement vers 16h) et une simulation de chute de neige ventée (Risque 3).">Conditions météo / BRA<span class="tip-q">?</span></div>
           <div class="seg seg-2">
-            <button id="scen-live" class="active" data-tip="Vrai BRA Météo-France du jour + vent et neige des dernières 72 h (AROME), mis à jour automatiquement chaque jour vers 16h." onclick="setScenario('live')">BRA du jour (auto)</button>
+            <button id="scen-live" class="active" data-tip="Vrai BRA Météo-France + vent et neige des dernières 72 h (AROME), mis à jour automatiquement chaque jour vers 16h." onclick="setScenario('live')">BRA du jour</button>
             <button id="scen-d3" data-tip="Scénario fictif pour anticiper : +42 cm de neige fraîche ventée (Risque 3 partout au-dessus de la limite d'enneigement)." onclick="setScenario('d3')">Simu Risque 3</button>
           </div>
         </div>
@@ -634,8 +633,9 @@
       document.getElementById("plain-advice").textContent = advice;
       const braSumEl = document.getElementById("bra-summary");
       if (state.scen === "live" && info.bera_accidentel) {
+        const braDateLabel = formatShortFrDate(info.bera_valid_date || info.bera_date) || info.bera_valid_date || info.bera_date;
         braSumEl.style.display = "block";
-        braSumEl.textContent = `BRA ${info.massif} (${info.bera_date}) : ${info.bera_accidentel}`;
+        braSumEl.textContent = `BRA ${info.massif} (${braDateLabel}) : ${info.bera_accidentel}`;
       } else {
         braSumEl.style.display = "none";
         braSumEl.textContent = "";
@@ -1452,41 +1452,27 @@
 
     function applyBraSync(braSync, fallbackDate) {
       if (!braSync) return false;
-      const latest = braSync.latestBulletinDate || fallbackDate || "";
+      const latest = braSync.latestValidDate || braSync.latestBulletinDate || fallbackDate || "";
       const shortDate = formatShortFrDate(latest);
       const isStale = braSync.upToDate === false;
+      const braLabel = shortDate
+        ? (isStale ? `BRA ${shortDate} (archive)` : `BRA ${shortDate}`)
+        : (isStale ? `BRA ${latest} (archive)` : `BRA ${latest}`);
       const scenBtn = document.getElementById("scen-live");
       if (shortDate) {
-        scenBtn.textContent = isStale ? `BRA ${shortDate} (archive)` : `BRA ${shortDate} (auto)`;
+        scenBtn.textContent = braLabel;
       }
-      const spShort = state.snowpackDate ? formatShortFrDate(state.snowpackDate) : "";
-      const braLabel = isStale ? `BRA ${shortDate || latest} (archive)` : `BRA ${shortDate || latest}`;
       const hdr = document.getElementById("header-date");
-      hdr.textContent = spShort ? `${braLabel} · Neige ${spShort}` : `${braLabel} · MàJ auto ~16h`;
+      hdr.textContent = braLabel;
       hdr.style.color = isStale ? "#fbbf24" : "";
+      const spShort = state.snowpackDate ? formatShortFrDate(state.snowpackDate) : "";
+      hdr.title = spShort
+        ? `${braLabel} · Manteau neigeux simulé au ${spShort}`
+        : `${braLabel} · Mise à jour auto ~16h`;
       const changed = braSync.version && braSync.version !== state.braVersion;
       if (braSync.version) state.braVersion = braSync.version;
       return changed;
     }
-
-    window.manualRefreshBra = async () => {
-      const btn = document.getElementById("btn-refresh-bra");
-      btn.disabled = true;
-      btn.textContent = "…";
-      try {
-        const res = await fetch("/api/bra/refresh", { method: "POST" });
-        const data = await res.json();
-        const changed = applyBraSync(data.braSync);
-        if (data.massifs) { populateMassifSelect(data.massifs); updateMapHint(); }
-        if (changed) refreshRiskLayer();
-        reevaluateCurrent();
-      } catch {
-        // Silent fallback to current loaded BRA
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "↻";
-      }
-    };
 
     // Load live BRA metadata
     fetch("/api/meta").then((r) => r.json()).then((meta) => {

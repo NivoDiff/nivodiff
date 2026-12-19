@@ -5,14 +5,16 @@
  *
  * - Runs zero-cost inside the Cloud Run Node.js server (no Cloud Scheduler or extra GCP services needed).
  * - Targets Météo-France's daily ~16:00 Europe/Paris publication cycle:
- *     * Before 16:00 Paris on day D -> expects bulletin from D-1 (valid today until 18:00).
- *     * At/after 16:00 Paris on day D -> expects bulletin from D (valid tomorrow until 18:00).
+ *     * Before 16:00 Paris on day D -> expects bulletin valid for D (issued D-1 at ~16:00).
+ *     * At/after 16:00 Paris on day D -> expects bulletin valid for D+1 (issued D at ~16:00).
  * - Fetches official Météo-France XML from:
- *     1) Optional instant-16h DPBRA API if process.env.METEOFRANCE_API_KEY is set.
- *     2) Free, zero-key official Météo-France open archive on files.data.gouv.fr.
- * - Also pulls lightweight 72h AROME wind/snow summary from Open-Meteo (1 batched HTTP call).
+ *     1) Optional DPBRA API if process.env.METEOFRANCE_API_KEY is set.
+ *     2) Official Météo-France live XML feed (api.meteofrance.com/files/mountain/bulletins/BRA<id>.xml, zero-key, real-time ~16h).
+ *     3) Fallback to Météo-France open archive on files.data.gouv.fr.
+ * - Also pulls lightweight 72h AROME wind/snow summary from Open-Meteo (2 batched HTTP calls).
  */
 
+const MF_LIVE_BRA_BASE = "https://api.meteofrance.com/files/mountain/bulletins";
 const BRA_ARCHIVE_BASE = "https://files.data.gouv.fr/meteofrance/data/BULLETIN/BRA";
 const DPBRA_API_BASE = "https://public-api.meteofrance.fr/public/DPBRA/v1/massif/BRA";
 const OPEN_METEO_MF_URL = "https://api.open-meteo.com/v1/meteofrance";
@@ -113,18 +115,36 @@ function addDaysYmd(ymd, deltaDays) {
 }
 
 /**
- * Returns the expected BRA bulletin issue date ("YYYY-MM-DD") for the current Paris wall-clock time.
- * Météo-France publishes around 16:00 Paris time.
+ * Returns the expected BRA bulletin issue date and validity date ("YYYY-MM-DD") for Paris time.
+ * Météo-France publishes around 16:00 Paris time for the next day (e.g. Dec 18 16:00 -> valid Dec 19).
  */
 function getExpectedBraCycle(now = new Date()) {
   const p = getParisNowParts(now);
   const after16h = p.hour > 16 || (p.hour === 16 && p.minute >= 0);
+  const expectedBulletinDate = after16h ? p.dateStr : addDaysYmd(p.dateStr, -1);
+  const expectedValidDate = after16h ? addDaysYmd(p.dateStr, 1) : p.dateStr;
   return {
     parisDate: p.dateStr,
     parisTime: `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`,
     after16h,
-    expectedBulletinDate: after16h ? p.dateStr : addDaysYmd(p.dateStr, -1),
+    expectedBulletinDate,
+    expectedValidDate,
   };
+}
+
+/**
+ * Canonical BRA validity date ("YYYY-MM-DD") for a massif record.
+ * A bulletin issued Dec 18 at 16:00 has DATEVALIDITE="2026-12-19T18:00:00" -> "2026-12-19".
+ */
+function getMassifValidDate(m) {
+  if (!m) return "";
+  if (m.date_validite && String(m.date_validite).length >= 10) {
+    return String(m.date_validite).slice(0, 10);
+  }
+  if (m.date && String(m.date).length >= 10 && m.accidentel) {
+    return addDaysYmd(String(m.date).slice(0, 10), 1);
+  }
+  return "";
 }
 
 function parseXmlAttr(tagStr, attrName) {
@@ -296,6 +316,41 @@ async function fetchFromDpbraApi(massifKey, apiKey) {
   if (!resp.ok) return null;
   const xml = await resp.text();
   return parseBeraXml(xml);
+}
+
+/**
+ * Fetch real-time official Météo-France BRA XMLs from api.meteofrance.com/files/mountain/bulletins/BRA<id>.xml.
+ * Zero API key required; updated live around 16:00 Europe/Paris.
+ * Rejects stale/discontinued bulletins older than maxAgeDays (e.g. discontinued Andorra XML from prior season).
+ */
+async function fetchFromLiveMfFiles(massifKeys, parisDate, maxAgeDays = 14) {
+  const found = {};
+  const minValidYmd = addDaysYmd(parisDate, -maxAgeDays);
+  const queue = massifKeys.filter((mk) => MASSIF_SPECS[mk]);
+  let cursor = 0;
+
+  const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
+    while (cursor < queue.length) {
+      const mk = queue[cursor++];
+      const spec = MASSIF_SPECS[mk];
+      const code = String(spec.id).padStart(2, "0");
+      const url = `${MF_LIVE_BRA_BASE}/BRA${code}.xml`;
+      try {
+        const resp = await fetchWithTimeout(url, {}, 8000);
+        if (!resp.ok) continue;
+        const xml = await resp.text();
+        const parsed = parseBeraXml(xml);
+        const validYmd = getMassifValidDate(parsed);
+        if (parsed && validYmd && validYmd >= minValidYmd) {
+          found[mk] = parsed;
+        }
+      } catch {
+        // Ignore single-massif transient error; fallback chain handles it
+      }
+    }
+  });
+  await Promise.all(workers);
+  return found;
 }
 
 async function listAvailableDaysForMonth(yyyy, mm) {
@@ -478,32 +533,48 @@ function computeRepresentativeBulletinDate(massifs) {
   return pool[Math.floor(pool.length / 2)];
 }
 
+function computeRepresentativeValidDate(massifs) {
+  // Canonical validity date (e.g. Dec 18 16:00 bulletin -> "2026-12-19"), median across real bulletins.
+  const validDates = massifs
+    .map((m) => getMassifValidDate(m))
+    .filter(Boolean)
+    .sort();
+  if (validDates.length === 0) return "";
+  return validDates[Math.floor(validDates.length / 2)];
+}
+
 /**
  * Create a live BRA manager bound to the static baseline metadata.
  */
 function createBraManager(baseMeta) {
-  const baseMassifs = baseMeta.massifs.map((m) => ({
-    ...m,
-    aspects: Array.isArray(m.aspects) ? m.aspects.slice() : ASPECTS_8.slice(),
-    loc1: m.loc1 || "",
-    loc2: m.loc2 || "",
-    accidentel: m.accidentel || "",
-    titre: m.titre || "",
-    snowline_n: m.snowline_n || 0,
-    snowline_s: m.snowline_s || 0,
-  }));
+  const baseMassifs = baseMeta.massifs.map((m) => {
+    const rec = {
+      ...m,
+      aspects: Array.isArray(m.aspects) ? m.aspects.slice() : ASPECTS_8.slice(),
+      loc1: m.loc1 || "",
+      loc2: m.loc2 || "",
+      accidentel: m.accidentel || "",
+      titre: m.titre || "",
+      snowline_n: m.snowline_n || 0,
+      snowline_s: m.snowline_s || 0,
+    };
+    rec.valid_date = getMassifValidDate(rec);
+    return rec;
+  });
   const baseCritSets = baseMassifs.map((m) => new Set(m.aspects));
 
+  const initValidDate = computeRepresentativeValidDate(baseMassifs);
   const state = {
     baseMassifs,
     baseCritSets,
     liveMassifs: baseMassifs.map((m) => ({ ...m, aspects: m.aspects.slice() })),
     liveCritSets: baseMassifs.map((m) => new Set(m.aspects)),
-    version: `base-${baseMeta.target_date || "init"}`,
+    version: `base-${initValidDate || baseMeta.target_date || "init"}`,
     lastCheckedMs: 0,
     lastSuccessMs: 0,
     lastCycleChecked: "",
     latestBulletinDate: computeRepresentativeBulletinDate(baseMassifs),
+    latestValidDate: initValidDate,
     source: "baseline",
     status: "initial",
     meteoUpdated: false,
@@ -514,7 +585,7 @@ function createBraManager(baseMeta) {
     const sig = state.liveMassifs
       .map(
         (m) =>
-          `${m.key}:${m.date}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
+          `${m.key}:${m.valid_date || m.date}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
           `${m.snowline_n || 0}-${m.snowline_s || 0}:${m.aspects.join("")}:` +
           `${Math.round(m.snow72 || 0)}-${Math.round(m.wind_dir ?? 270)}-${Math.round((m.vw || 0) * 10)}`
       )
@@ -525,7 +596,7 @@ function createBraManager(baseMeta) {
       h ^= sig.charCodeAt(i);
       h = Math.imul(h, 16777619);
     }
-    return `${state.latestBulletinDate || "base"}-${(h >>> 0).toString(36)}`;
+    return `${state.latestValidDate || state.latestBulletinDate || "base"}-${(h >>> 0).toString(36)}`;
   }
 
   function needsRefresh(now = new Date()) {
@@ -534,16 +605,16 @@ function createBraManager(baseMeta) {
     if (state.lastCheckedMs === 0) return true;
 
     // New post-16h Paris cycle started!
-    if (state.lastCycleChecked !== cycle.expectedBulletinDate) return true;
+    if (state.lastCycleChecked !== cycle.expectedValidDate) return true;
 
-    // If we don't yet have today's expected bulletin, re-check every 20 minutes
-    // (Météo-France publishes around 16:00–16:30 Paris and data.gouv.fr syncs shortly after)
-    if (state.latestBulletinDate < cycle.expectedBulletinDate) {
-      return nowMs - state.lastCheckedMs >= 20 * 60 * 1000;
+    // If we don't yet have the expected bulletin validity date, re-check every 10 minutes
+    // (Météo-France publishes live XMLs around 16:00–16:15 Paris)
+    if (!state.latestValidDate || state.latestValidDate < cycle.expectedValidDate) {
+      return nowMs - state.lastCheckedMs >= 10 * 60 * 1000;
     }
 
-    // Even when up to date, re-check every 6 hours for potential Météo-France amendments or AROME updates
-    return nowMs - state.lastCheckedMs >= 6 * 3600 * 1000;
+    // Even when up to date, re-check every 4 hours for potential Météo-France amendments or AROME updates
+    return nowMs - state.lastCheckedMs >= 4 * 3600 * 1000;
   }
 
   async function refreshNow({ force = false } = {}) {
@@ -564,12 +635,13 @@ function createBraManager(baseMeta) {
 
     state.inFlight = (async () => {
       state.lastCheckedMs = Date.now();
-      state.lastCycleChecked = cycle.expectedBulletinDate;
+      state.lastCycleChecked = cycle.expectedValidDate;
 
       let fetched = {};
       let sourceUsed = state.source;
 
       try {
+        // 1) Optional DPBRA API if an explicit API key is configured
         if (apiKey) {
           const results = await Promise.all(massifKeys.map((mk) => fetchFromDpbraApi(mk, apiKey)));
           massifKeys.forEach((mk, i) => {
@@ -578,12 +650,23 @@ function createBraManager(baseMeta) {
           if (Object.keys(fetched).length > 0) sourceUsed = "meteofrance-dpbra";
         }
 
-        const missingKeys = massifKeys.filter((mk) => !fetched[mk]);
-        if (missingKeys.length > 0) {
-          const arch = await fetchLatestFromDataGouv(missingKeys, cycle.parisDate, 6);
+        // 2) Official Météo-France real-time XML feed (zero-key, live at ~16:00 Paris)
+        const missingAfterDpbra = massifKeys.filter((mk) => !fetched[mk]);
+        if (missingAfterDpbra.length > 0) {
+          const liveMf = await fetchFromLiveMfFiles(missingAfterDpbra, cycle.parisDate, 14);
+          Object.assign(fetched, liveMf);
+          if (Object.keys(liveMf).length > 0) {
+            sourceUsed = sourceUsed === "meteofrance-dpbra" ? "dpbra+meteofrance-live" : "meteofrance-live";
+          }
+        }
+
+        // 3) Fallback to data.gouv.fr open archive only if live feed failed broadly (<10 massifs)
+        if (Object.keys(fetched).length < 10) {
+          const stillMissing = massifKeys.filter((mk) => !fetched[mk]);
+          const arch = await fetchLatestFromDataGouv(stillMissing, cycle.parisDate, 6);
           Object.assign(fetched, arch);
           if (Object.keys(arch).length > 0) {
-            sourceUsed = sourceUsed === "meteofrance-dpbra" ? "dpbra+data.gouv.fr" : "meteofrance-data.gouv.fr";
+            sourceUsed = "meteofrance-data.gouv.fr";
           }
         }
 
@@ -594,8 +677,9 @@ function createBraManager(baseMeta) {
           state.liveMassifs = baseMassifs.map((bm, idx) => {
             const prev = state.liveMassifs[idx] || bm;
             const bRaw = fetched[bm.key];
-            const prevHasReal = Boolean(prev.date && (prev.date_validite || prev.accidentel));
-            const b = bRaw && (!prevHasReal || (bRaw.date && bRaw.date >= prev.date)) ? bRaw : null;
+            const prevValid = getMassifValidDate(prev);
+            const rawValid = getMassifValidDate(bRaw);
+            const b = bRaw && (!prevValid || (rawValid && rawValid >= prevValid)) ? bRaw : null;
             const met = arome[bm.key];
             const merged = {
               ...prev,
@@ -629,17 +713,19 @@ function createBraManager(baseMeta) {
                   }
                 : {}),
             };
+            merged.valid_date = getMassifValidDate(merged);
             return merged;
           });
           state.liveCritSets = state.liveMassifs.map((m) => new Set(m.aspects));
           state.latestBulletinDate = computeRepresentativeBulletinDate(state.liveMassifs);
+          state.latestValidDate = computeRepresentativeValidDate(state.liveMassifs);
           state.source = sourceUsed;
           state.meteoUpdated = Object.keys(arome).length > 0;
           state.lastSuccessMs = Date.now();
           state.status = updatedCount > 0 ? "ok" : "meteo_only";
           state.version = computeVersion();
           console.log(
-            `[BRA Sync] Updated ${updatedCount}/${massifKeys.length} massifs (latest=${state.latestBulletinDate}, source=${state.source}, version=${state.version})`
+            `[BRA Sync] Updated ${updatedCount}/${massifKeys.length} massifs (valid=${state.latestValidDate}, issued=${state.latestBulletinDate}, source=${state.source}, version=${state.version})`
           );
         } else {
           state.status = "fallback_baseline";
@@ -670,6 +756,8 @@ function createBraManager(baseMeta) {
       : `${cycle.parisDate} 16:05 (Europe/Paris)`;
     return {
       version: state.version,
+      latestValidDate: state.latestValidDate,
+      expectedValidDate: cycle.expectedValidDate,
       latestBulletinDate: state.latestBulletinDate,
       expectedBulletinDate: cycle.expectedBulletinDate,
       parisTime: `${cycle.parisDate} ${cycle.parisTime}`,
@@ -679,14 +767,14 @@ function createBraManager(baseMeta) {
       source: state.source,
       meteoUpdated: state.meteoUpdated,
       status: state.status,
-      upToDate: Boolean(state.latestBulletinDate) && state.latestBulletinDate >= cycle.expectedBulletinDate,
+      upToDate: Boolean(state.latestValidDate) && state.latestValidDate >= cycle.expectedValidDate,
     };
   }
 
   // Lightweight background timer while instance is warm (unref'd so Cloud Run scales to zero cleanly)
   const timer = setInterval(() => {
     maybeTriggerBackgroundRefresh();
-  }, 30 * 60 * 1000);
+  }, 10 * 60 * 1000);
   if (typeof timer.unref === "function") timer.unref();
 
   return {
@@ -704,6 +792,8 @@ module.exports = {
   snowlineForAspect,
   dangerForElevation,
   getExpectedBraCycle,
+  getMassifValidDate,
   computeRepresentativeBulletinDate,
+  computeRepresentativeValidDate,
   createBraManager,
 };

@@ -442,14 +442,22 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
       assert.ok(html.includes('qs.get("group") : "large_spaced"'), "state.group default should be large_spaced");
       assert.ok(html.includes('id="val-rr-cond"') && html.includes('id="route-sum-cond"') && html.includes('id="munter-factors-card"'));
 
-      // Missing/synthetic massif date must never spoof latestBulletinDate or upToDate
-      const { computeRepresentativeBulletinDate } = require("./bra_updater");
+      // Missing/synthetic massif date must never spoof latestBulletinDate / latestValidDate, and validity date must be unified
+      const { computeRepresentativeBulletinDate, computeRepresentativeValidDate, getExpectedBraCycle } = require("./bra_updater");
       const mockMassifs = [
-        ...Array.from({ length: 35 }, () => ({ date: "2026-12-17", date_validite: "2026-12-18T18:00:00", accidentel: "ok" })),
-        { date: "2026-12-19", date_validite: "", accidentel: "" },
+        ...Array.from({ length: 35 }, () => ({ date: "2026-12-18", date_validite: "2026-12-19T18:00:00", accidentel: "ok" })),
+        { date: "2026-12-20", date_validite: "", accidentel: "" },
       ];
-      assert.strictEqual(computeRepresentativeBulletinDate(mockMassifs), "2026-12-17");
+      assert.strictEqual(computeRepresentativeBulletinDate(mockMassifs), "2026-12-18");
+      assert.strictEqual(computeRepresentativeValidDate(mockMassifs), "2026-12-19");
+      // Before 16:00 Paris (15:30 CET = 14:30 UTC): expected active BRA is valid today (Dec 19)
+      assert.strictEqual(getExpectedBraCycle(new Date("2026-12-19T14:30:00Z")).expectedValidDate, "2026-12-19");
+      // After 16:00 Paris (16:05 CET = 15:05 UTC): expected active BRA is valid tomorrow (Dec 20)
+      assert.strictEqual(getExpectedBraCycle(new Date("2026-12-19T15:05:00Z")).expectedValidDate, "2026-12-20");
       assert.ok(html.includes("braSync.upToDate === false"), "UI should distinguish stale archive BRA from up-to-date BRA");
+      assert.ok(html.includes("braSync.latestValidDate"), "UI header/button should display canonical validity date");
+      assert.ok(html.includes("info.bera_valid_date"), "UI point card should display canonical validity date");
+      assert.ok(!html.includes('id="btn-refresh-bra"'), "Manual BRA refresh button must be removed from UI");
 
       console.log("ALL_NODE_TESTS_OK");
     })().catch((err) => {

@@ -438,6 +438,7 @@ function samplePoint(lat, lon, scen, group, tracked) {
     mountain: liveM.mountain || "",
     bera_date: liveM.date,
     bera_validite: liveM.date_validite || "",
+    bera_valid_date: liveM.valid_date || (liveM.date_validite ? String(liveM.date_validite).slice(0, 10) : liveM.date),
     bera_accidentel: liveM.accidentel || "",
     bera_titre: liveM.titre || "",
     bera_comment: liveM.commentaire || "",
@@ -494,7 +495,7 @@ app.get("/api/meta", async (req, res) => {
   res.set("Cache-Control", "no-store");
   res.json({
     ...META,
-    target_date: braSync.latestBulletinDate || META.target_date,
+    target_date: braSync.latestValidDate || braSync.latestBulletinDate || META.target_date,
     massifs: bra.state.liveMassifs,
     braSync,
   });
@@ -510,6 +511,7 @@ app.get("/api/bra/status", (_req, res) => {
       name: m.name,
       mountain: m.mountain || "",
       date: m.date,
+      valid_date: m.valid_date || "",
       validite: m.date_validite || "",
       r1: m.r1,
       r2: m.r2,

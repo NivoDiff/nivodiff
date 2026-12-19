@@ -81,18 +81,29 @@ jobs:
           cd webapp && npm ci --omit=dev
           cd .. && pytest tests/test_audit_regressions.py -q
 
+      - name: Check GCP deploy credentials
+        id: gcp_auth_check
+        env:
+          GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
+        run: |
+          if [ -n "$GCP_CREDENTIALS_JSON" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Authenticate to Google Cloud
-        if: ${{ secrets.GCP_CREDENTIALS_JSON != '' }}
+        if: ${{ steps.gcp_auth_check.outputs.configured == 'true' }}
         uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
 
       - name: Set up gcloud CLI
-        if: ${{ secrets.GCP_CREDENTIALS_JSON != '' }}
+        if: ${{ steps.gcp_auth_check.outputs.configured == 'true' }}
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Deploy updated grids to Cloud Run
-        if: ${{ secrets.GCP_CREDENTIALS_JSON != '' }}
+        if: ${{ steps.gcp_auth_check.outputs.configured == 'true' }}
         env:
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
         run: |

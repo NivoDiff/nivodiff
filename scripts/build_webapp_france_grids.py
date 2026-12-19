@@ -121,41 +121,80 @@ def _bilinear_resize(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
 
 
 def fetch_latest_bra_all36(target_day: date) -> Dict[str, Dict[str, Any]]:
-    """Fetch most recent official BRA XML for all 36 French massifs (up to 7 days lookback)."""
+    """Fetch most recent official BRA XML for all 36 French massifs.
+
+    Tries Météo-France's official live XML feed first (api.meteofrance.com/files/mountain/bulletins/BRA<id>.xml,
+    zero-key, real-time ~16:00 Paris) with a 14-day freshness guard, then falls back to data.gouv.fr archive.
+    """
     cache_dir = ROOT / "data" / "raw" / "bera"
     remaining = set(ALL_MASSIF_KEYS)
     found: Dict[str, Dict[str, Any]] = {}
+    min_valid_str = (target_day - timedelta(days=14)).isoformat()
 
-    for delta in range(0, 8):
-        if not remaining:
-            break
-        d = target_day - timedelta(days=delta)
+    # 1) Official live Météo-France XML feed (zero-key, real-time)
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": "nivodiff-france-builder/1.0"})
+    for mk in sorted(remaining):
+        cfg = ALL_FRANCE_MASSIFS[mk]
+        url = f"https://api.meteofrance.com/files/mountain/bulletins/BRA{cfg.bera_code:02d}.xml"
         try:
-            paths = fetch_bera_day(d, massif_names=sorted(remaining), cache_dir=cache_dir, timeout=20.0)
+            r = sess.get(url, timeout=8.0)
+            if r.status_code != 200:
+                continue
+            rec = parse_bera_xml(r.content)
+            valid_ymd = (rec.date_validite or "")[:10]
+            if not valid_ymd or valid_ymd < min_valid_str:
+                continue
+            found[mk] = {
+                "r1": int(rec.risque_1 or rec.risque_maxi or 2),
+                "r2": int(rec.risque_2 or rec.risque_maxi or 2),
+                "rmax": int(rec.risque_maxi or 2),
+                "alt": int(rec.altitude_limit or 2000),
+                "loc1": rec.loc_1 or "",
+                "loc2": rec.loc_2 or "",
+                "date": (rec.date_bulletin or "")[:10],
+                "date_validite": rec.date_validite or "",
+                "aspects": sorted([a for a, v in rec.aspects.items() if v]) or list(ASPECTS_8),
+                "snowline_n": int(rec.limite_neige_nord or 0),
+                "snowline_s": int(rec.limite_neige_sud or 0),
+                "accidentel": rec.texte_accidentel or "",
+            }
+            remaining.remove(mk)
         except Exception:
             continue
-        for p in paths:
+
+    # 2) Fallback to data.gouv.fr archive only if live feed missed massifs broadly
+    if len(found) < 10:
+        for delta in range(0, 8):
+            if not remaining:
+                break
+            d = target_day - timedelta(days=delta)
             try:
-                rec = parse_bera_xml(p.read_bytes())
-                mk = rec.massif_key
-                if mk in remaining:
-                    found[mk] = {
-                        "r1": int(rec.risque_1 or rec.risque_maxi or 2),
-                        "r2": int(rec.risque_2 or rec.risque_maxi or 2),
-                        "rmax": int(rec.risque_maxi or 2),
-                        "alt": int(rec.altitude_limit or 2000),
-                        "loc1": rec.loc_1 or "",
-                        "loc2": rec.loc_2 or "",
-                        "date": (rec.date_bulletin or "")[:10] or d.isoformat(),
-                        "date_validite": rec.date_validite or "",
-                        "aspects": sorted([a for a, v in rec.aspects.items() if v]) or list(ASPECTS_8),
-                        "snowline_n": int(rec.limite_neige_nord or 0),
-                        "snowline_s": int(rec.limite_neige_sud or 0),
-                        "accidentel": rec.texte_accidentel or "",
-                    }
-                    remaining.remove(mk)
+                paths = fetch_bera_day(d, massif_names=sorted(remaining), cache_dir=cache_dir, timeout=20.0)
             except Exception:
                 continue
+            for p in paths:
+                try:
+                    rec = parse_bera_xml(p.read_bytes())
+                    mk = rec.massif_key
+                    if mk in remaining:
+                        found[mk] = {
+                            "r1": int(rec.risque_1 or rec.risque_maxi or 2),
+                            "r2": int(rec.risque_2 or rec.risque_maxi or 2),
+                            "rmax": int(rec.risque_maxi or 2),
+                            "alt": int(rec.altitude_limit or 2000),
+                            "loc1": rec.loc_1 or "",
+                            "loc2": rec.loc_2 or "",
+                            "date": (rec.date_bulletin or "")[:10] or d.isoformat(),
+                            "date_validite": rec.date_validite or "",
+                            "aspects": sorted([a for a, v in rec.aspects.items() if v]) or list(ASPECTS_8),
+                            "snowline_n": int(rec.limite_neige_nord or 0),
+                            "snowline_s": int(rec.limite_neige_sud or 0),
+                            "accidentel": rec.texte_accidentel or "",
+                        }
+                        remaining.remove(mk)
+                except Exception:
+                    continue
 
     print(f"  Latest live BRA fetched for {len(found)}/36 massifs (missing={sorted(remaining)})", flush=True)
     return found
