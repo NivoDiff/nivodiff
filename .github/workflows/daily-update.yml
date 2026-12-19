@@ -88,11 +88,11 @@ jobs:
             PYTHONPATH=. python scripts/build_hr_topo.py
           fi
 
-      - name: Install webapp dependencies & run non-regression suite
+      - name: Install webapp dependencies & run non-regression & 36-massif grid invariant suite
         if: ${{ steps.ckpt_setup.outputs.ready == 'true' }}
         run: |
           cd webapp && npm ci --omit=dev
-          cd .. && pytest tests/test_audit_regressions.py -q
+          cd .. && PYTHONPATH=. pytest tests/test_audit_regressions.py tests/test_grid_invariants.py -q
 
       - name: Check GCP deploy credentials
         id: gcp_auth_check
