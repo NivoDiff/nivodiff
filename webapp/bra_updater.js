@@ -905,6 +905,7 @@ function createBraManager(baseMeta) {
       nextAutoRefreshParis: nextSchedule,
       lastCheckedIso: state.lastCheckedMs ? new Date(state.lastCheckedMs).toISOString() : null,
       lastSuccessIso: state.lastSuccessMs ? new Date(state.lastSuccessMs).toISOString() : null,
+      lastMeteoIso: state.lastMeteoMs ? new Date(state.lastMeteoMs).toISOString() : null,
       source: state.source,
       meteoUpdated: state.meteoUpdated,
       status: state.status,

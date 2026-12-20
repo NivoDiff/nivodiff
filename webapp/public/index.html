@@ -1530,14 +1530,37 @@
         scenBtn.textContent = btnLabel;
       }
       const hdr = document.getElementById("header-date");
-      hdr.textContent = hdrLabel;
+      let meteoTag = "";
+      let meteoFull = "";
+      const meteoIso = braSync.lastMeteoIso || (braSync.meteoUpdated ? braSync.lastSuccessIso : null);
+      if (meteoIso) {
+        const dt = new Date(meteoIso);
+        if (!Number.isNaN(dt.getTime())) {
+          const hm = new Intl.DateTimeFormat("fr-FR", {
+            timeZone: "Europe/Paris",
+            hour: "2-digit",
+            minute: "2-digit",
+          }).format(dt).replace(":", "h");
+          const dStr = new Intl.DateTimeFormat("fr-FR", {
+            timeZone: "Europe/Paris",
+            day: "numeric",
+            month: "short",
+          }).format(dt);
+          meteoTag = ` · Météo ${hm}`;
+          meteoFull = `Météo vent/neige AROME actualisée le ${dStr} à ${hm} (toutes les 2 h)`;
+        }
+      }
+      hdr.textContent = `${hdrLabel}${meteoTag}`;
       hdr.style.color = isStale ? "#fbbf24" : "";
       const spShort = state.snowpackDate ? formatShortFrDate(state.snowpackDate) : "";
-      hdr.title = isPartial
-        ? `Publication Météo-France en cours (${upN}/${activeN} massifs au ${expShort}) · MàJ auto toutes les 2 min`
-        : spShort
-          ? `${hdrLabel} · Manteau neigeux simulé au ${spShort}`
-          : `${hdrLabel} · Mise à jour auto ~16h`;
+      const tipParts = [
+        isPartial
+          ? `Publication Météo-France en cours (${upN}/${activeN} massifs au ${expShort}) · MàJ auto toutes les 2 min`
+          : hdrLabel,
+      ];
+      if (meteoFull) tipParts.push(meteoFull);
+      if (spShort) tipParts.push(`Manteau neigeux SNOWPACK simulé au ${spShort}`);
+      hdr.title = tipParts.join(" · ");
       const changed = braSync.version && braSync.version !== state.braVersion;
       if (braSync.version) state.braVersion = braSync.version;
       return changed;

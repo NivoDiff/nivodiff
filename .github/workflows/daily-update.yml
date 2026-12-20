@@ -14,6 +14,9 @@ name: Daily SNOWPACK & Grid Refresh
 
 on:
   schedule:
+    # 05:30 Paris (winter) — captures overnight AROME snowfall & wind before morning departures
+    - cron: "30 4 * * *"
+    # 17:30 Paris (winter) — right after Météo-France's 16:00 BRA publication for next-day planning
     - cron: "30 16 * * *"
   workflow_dispatch:
 
