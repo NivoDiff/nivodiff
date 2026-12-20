@@ -72,10 +72,16 @@ jobs:
           NIVODIFF_CKPT_URL: ${{ secrets.NIVODIFF_CKPT_URL }}
         run: |
           mkdir -p data/processed
-          if [ -n "$NIVODIFF_CKPT_URL" ] && [ ! -f data/processed/nivodiff_france_9y_v3_calibrated.pt ]; then
-            curl -fsSL "$NIVODIFF_CKPT_URL" -o data/processed/nivodiff_france_9y_v3_calibrated.pt
+          if [ -n "$NIVODIFF_CKPT_URL" ]; then
+            case "$NIVODIFF_CKPT_URL" in
+              *v4*) CKPT_DST="data/processed/nivodiff_france_9y_v4_calibrated.pt" ;;
+              *)    CKPT_DST="data/processed/nivodiff_france_9y_v3_calibrated.pt" ;;
+            esac
+            if [ ! -f "$CKPT_DST" ]; then
+              curl -fsSL "$NIVODIFF_CKPT_URL" -o "$CKPT_DST"
+            fi
           fi
-          if [ -f data/processed/nivodiff_france_9y_v3_calibrated.pt ]; then
+          if [ -f data/processed/nivodiff_france_9y_v4_calibrated.pt ] || [ -f data/processed/nivodiff_france_9y_v3_calibrated.pt ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
             PYTHONPATH=. python scripts/download_france_terrain.py
           else

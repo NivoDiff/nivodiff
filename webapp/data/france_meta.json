@@ -1,8 +1,8 @@
 {
   "stride": 12,
-  "model_version": "NivoDiff v3",
+  "model_version": "NivoDiff v4 (Camptocamp + Skitour)",
   "target_date": "2026-12-20",
-  "snowpack_date": "2026-12-19",
+  "snowpack_date": "2026-12-20",
   "bounds": [
     41.68,
     46.42,
@@ -109,7 +109,7 @@
       ],
       "wind_dir": 210.0,
       "vw": 7.4,
-      "snow72": 6.1,
+      "snow72": 12.0,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "Nombreuses plaques à vent dans la neige fraiche."
@@ -143,9 +143,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 215.0,
+      "wind_dir": 213.0,
       "vw": 6.8,
-      "snow72": 20.8,
+      "snow72": 29.9,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "Nombreuses plaques à vent dans la neige fraiche."
@@ -179,9 +179,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 143.0,
-      "vw": 2.2,
-      "snow72": 3.1,
+      "wind_dir": 264.0,
+      "vw": 2.4,
+      "snow72": 6.6,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "Nombreuses plaques à vent dans la neige fraiche."
@@ -215,9 +215,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 184.0,
+      "wind_dir": 185.0,
       "vw": 6.9,
-      "snow72": 10.9,
+      "snow72": 16.9,
       "snowline_n": 1300,
       "snowline_s": 1400,
       "accidentel": "Nombreuses plaques à vent dans la neige fraiche."
@@ -253,7 +253,7 @@
       ],
       "wind_dir": 177.0,
       "vw": 6.7,
-      "snow72": 5.0,
+      "snow72": 11.9,
       "snowline_n": 1200,
       "snowline_s": 1400,
       "accidentel": "quelques nouvelles plaques dure et friables en formation"
@@ -288,8 +288,8 @@
         "W"
       ],
       "wind_dir": 157.0,
-      "vw": 8.5,
-      "snow72": 1.7,
+      "vw": 9.7,
+      "snow72": 15.1,
       "snowline_n": 1300,
       "snowline_s": 1400,
       "accidentel": "quelques nouvelles plaques dure et friables en formation"
@@ -320,9 +320,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 189.0,
+      "wind_dir": 190.0,
       "vw": 8.2,
-      "snow72": 5.9,
+      "snow72": 9.6,
       "snowline_n": 1500,
       "snowline_s": 1600,
       "accidentel": "Formation de nouvelles plaques à vent"
@@ -356,9 +356,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 216.0,
+      "wind_dir": 223.0,
       "vw": 3.9,
-      "snow72": 5.2,
+      "snow72": 8.6,
       "snowline_n": 1500,
       "snowline_s": 1600,
       "accidentel": "Surtout en altitude avec le vent fort qui accompagne les chutes de neige."
@@ -392,9 +392,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 136.0,
+      "wind_dir": 138.0,
       "vw": 11.5,
-      "snow72": 3.6,
+      "snow72": 8.5,
       "snowline_n": 1500,
       "snowline_s": 1600,
       "accidentel": "quelques nouvelles plaques dure et friables en formation"
@@ -430,7 +430,7 @@
       ],
       "wind_dir": 163.0,
       "vw": 8.8,
-      "snow72": 2.0,
+      "snow72": 13.7,
       "snowline_n": 1300,
       "snowline_s": 1500,
       "accidentel": "quelques nouvelles plaques dure et friables en formation"
@@ -464,9 +464,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 147.0,
-      "vw": 6.5,
-      "snow72": 8.5,
+      "wind_dir": 143.0,
+      "vw": 6.7,
+      "snow72": 12.9,
       "snowline_n": 1300,
       "snowline_s": 1600,
       "accidentel": "Nombreuse nouvelles plaques surtout secteur sud du massif"
@@ -500,9 +500,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 213.0,
+      "wind_dir": 216.0,
       "vw": 6.8,
-      "snow72": 9.1,
+      "snow72": 15.3,
       "snowline_n": 1600,
       "snowline_s": 1600,
       "accidentel": "Surtout en altitude avec le vent fort qui accompagne les chutes de neige."
@@ -536,9 +536,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 169.0,
+      "wind_dir": 172.0,
       "vw": 5.9,
-      "snow72": 15.8,
+      "snow72": 19.8,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "avalanches de plaque, plus nombreuses en altitude, faciles à déclencher"
@@ -569,9 +569,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 132.0,
+      "wind_dir": 136.0,
       "vw": 9.1,
-      "snow72": 12.3,
+      "snow72": 17.7,
       "snowline_n": 1500,
       "snowline_s": 1600,
       "accidentel": "Formation de nouvelles plaques à vent"
@@ -605,9 +605,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 190.0,
-      "vw": 11.2,
-      "snow72": 13.2,
+      "wind_dir": 194.0,
+      "vw": 11.3,
+      "snow72": 24.7,
       "snowline_n": 1600,
       "snowline_s": 1600,
       "accidentel": "Surtout en altitude avec le vent fort qui accompagne les chutes de neige."
@@ -638,9 +638,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 228.0,
+      "wind_dir": 229.0,
       "vw": 5.0,
-      "snow72": 14.0,
+      "snow72": 15.3,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "avalanches de plaque, nombreuses en altitude, faciles à déclencher"
@@ -674,9 +674,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 211.0,
-      "vw": 3.9,
-      "snow72": 3.4,
+      "wind_dir": 241.0,
+      "vw": 4.0,
+      "snow72": 7.8,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "avalanches de plaque, plus nombreuses en altitude, faciles à déclencher"
@@ -710,9 +710,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 174.0,
+      "wind_dir": 162.0,
       "vw": 7.3,
-      "snow72": 12.8,
+      "snow72": 21.7,
       "snowline_n": 1300,
       "snowline_s": 1300,
       "accidentel": "avalanches de plaque, plus nombreuses en altitude, faciles à déclencher"
@@ -743,9 +743,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 150.0,
-      "vw": 8.2,
-      "snow72": 24.1,
+      "wind_dir": 166.0,
+      "vw": 9.2,
+      "snow72": 41.8,
       "snowline_n": 1300,
       "snowline_s": 1300,
       "accidentel": "avalanches de plaque, nombreuses en altitude, faciles à déclencher"
@@ -779,9 +779,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 200.0,
-      "vw": 4.6,
-      "snow72": 7.8,
+      "wind_dir": 159.0,
+      "vw": 2.6,
+      "snow72": 15.4,
       "snowline_n": 1300,
       "snowline_s": 1300,
       "accidentel": "avalanches de plaque, plus nombreuses en altitude, faciles à déclencher"
@@ -812,9 +812,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 168.0,
-      "vw": 7.1,
-      "snow72": 9.6,
+      "wind_dir": 176.0,
+      "vw": 8.2,
+      "snow72": 12.7,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "nombreuses plaques faciles à déclencher au dessus de 2000 m, parfois volumineuses dans les ubacs."
@@ -845,9 +845,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 128.0,
-      "vw": 6.7,
-      "snow72": 25.2,
+      "wind_dir": 167.0,
+      "vw": 7.5,
+      "snow72": 29.4,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "nombreuses plaques faciles à déclencher au dessus de 2000 m, parfois volumineuses dans les ubacs."
@@ -878,9 +878,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 210.0,
-      "vw": 7.1,
-      "snow72": 32.3,
+      "wind_dir": 212.0,
+      "vw": 8.7,
+      "snow72": 37.0,
       "snowline_n": 1200,
       "snowline_s": 1200,
       "accidentel": "nombreuses plaques faciles à déclencher au dessus de 2000 m, parfois volumineuses dans les ubacs."
@@ -910,9 +910,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 233.0,
-      "vw": 9.1,
-      "snow72": 59.1,
+      "wind_dir": 231.0,
+      "vw": 8.9,
+      "snow72": 121.9,
       "snowline_n": 1500,
       "snowline_s": 1500,
       "accidentel": "plaques parfois épaisse en altitude."
@@ -942,9 +942,9 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 285.0,
-      "vw": 10.0,
-      "snow72": 98.0,
+      "wind_dir": 286.0,
+      "vw": 12.1,
+      "snow72": 186.6,
       "snowline_n": 1500,
       "snowline_s": 1500,
       "accidentel": "plaques en altitude."
@@ -978,9 +978,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 190.0,
+      "wind_dir": 199.0,
       "vw": 12.3,
-      "snow72": 30.3,
+      "snow72": 94.1,
       "snowline_n": 1700,
       "snowline_s": 2000,
       "accidentel": "plaques dures et friables."
@@ -1014,9 +1014,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 221.0,
+      "wind_dir": 227.0,
       "vw": 12.5,
-      "snow72": 13.6,
+      "snow72": 31.7,
       "snowline_n": 1700,
       "snowline_s": 1900,
       "accidentel": "plaques dures et friables."
@@ -1050,9 +1050,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 175.0,
-      "vw": 7.0,
-      "snow72": 3.2,
+      "wind_dir": 286.0,
+      "vw": 8.4,
+      "snow72": 20.0,
       "snowline_n": 1700,
       "snowline_s": 1900,
       "accidentel": "plaques dures et friables."
@@ -1088,7 +1088,7 @@
       ],
       "wind_dir": 206.0,
       "vw": 9.0,
-      "snow72": 7.7,
+      "snow72": 14.5,
       "snowline_n": 1800,
       "snowline_s": 2000,
       "accidentel": "plaques dures et friables."
@@ -1122,9 +1122,9 @@
         "SW",
         "W"
       ],
-      "wind_dir": 187.0,
+      "wind_dir": 213.0,
       "vw": 7.0,
-      "snow72": 11.1,
+      "snow72": 17.9,
       "snowline_n": 1800,
       "snowline_s": 2000,
       "accidentel": "plaques dures et friables."
@@ -1155,9 +1155,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 232.0,
+      "wind_dir": 251.0,
       "vw": 10.5,
-      "snow72": 3.2,
+      "snow72": 17.7,
       "snowline_n": 1700,
       "snowline_s": 2000,
       "accidentel": "En fin de journée et surtout soirée, formation de structures de plaques d'épaisseur limitée mais désormais suffisante pour être localement déclenchable par un randonner."
@@ -1188,9 +1188,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 231.0,
+      "wind_dir": 244.0,
       "vw": 11.2,
-      "snow72": 10.4,
+      "snow72": 10.8,
       "snowline_n": 1700,
       "snowline_s": 2000,
       "accidentel": "En fin de journée et surtout soirée, formation de structures de plaques d'épaisseur limitée mais désormais suffisante pour être localement déclenchable par un randonner."
@@ -1224,9 +1224,9 @@
         "W",
         "NW"
       ],
-      "wind_dir": 218.0,
+      "wind_dir": 267.0,
       "vw": 6.2,
-      "snow72": 17.0,
+      "snow72": 19.9,
       "snowline_n": 0,
       "snowline_s": 0,
       "accidentel": ""
@@ -1257,9 +1257,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 221.0,
+      "wind_dir": 225.0,
       "vw": 6.4,
-      "snow72": 6.6,
+      "snow72": 17.3,
       "snowline_n": 1700,
       "snowline_s": 2000,
       "accidentel": "En fin de journée et surtout soirée, formation de structures de plaques d'épaisseur limitée mais désormais suffisante pour être localement déclenchable par un randonner."
@@ -1290,9 +1290,9 @@
         "NW",
         "W"
       ],
-      "wind_dir": 200.0,
+      "wind_dir": 223.0,
       "vw": 8.3,
-      "snow72": 1.5,
+      "snow72": 2.2,
       "snowline_n": 1600,
       "snowline_s": 2000,
       "accidentel": "En fin de journée et surtout soirée, formation de structures de plaques d'épaisseur limitée mais désormais suffisante pour être localement déclenchable par un randonner."
@@ -1326,9 +1326,9 @@
         "W",
         "NW"
       ],
-      "wind_dir": 224.0,
-      "vw": 6.9,
-      "snow72": 5.6,
+      "wind_dir": 322.0,
+      "vw": 11.5,
+      "snow72": 3.0,
       "snowline_n": 1700,
       "snowline_s": 2000,
       "accidentel": "Rares plaques à vent en secteurs d'altitude en fin de journée."
@@ -1336,32 +1336,33 @@
   ],
   "calib": {
     "n": 6931,
-    "ece_cal": 0.00312,
-    "brier_cal": 0.09565,
+    "n_train_total": 21569,
+    "ece_cal": 0.00824,
+    "brier_cal": 0.09569,
     "bins": [
       [
-        4.5,
-        4.7,
+        4.6,
+        5.1,
         1386
       ],
       [
-        6.7,
-        6.3,
+        6.6,
+        5.8,
         1386
       ],
       [
-        9.5,
-        9.7,
+        9.4,
+        10.2,
         1386
       ],
       [
         13.8,
-        13.9,
+        14.5,
         1386
       ],
       [
-        22.1,
-        21.4,
+        21.9,
+        20.5,
         1387
       ]
     ]

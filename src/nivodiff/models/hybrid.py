@@ -133,6 +133,25 @@ def compute_analytical_fracture_features(
     return p_b3, X_phys
 
 
+def _blend_centered_log_odds(
+    p_primary: np.ndarray,
+    p_secondary: np.ndarray,
+    weight_secondary: float,
+    prior_logit_primary: float,
+    prior_logit_secondary: float,
+) -> np.ndarray:
+    """Combine two platform-specific probability heads via prior-centered log-odds (Bayes factors)."""
+    w = float(np.clip(weight_secondary, 0.0, 1.0))
+    if w <= 0.0:
+        return np.asarray(p_primary, dtype=np.float64).copy()
+    p1 = np.clip(np.asarray(p_primary, dtype=np.float64), 1e-5, 1.0 - 1.0e-5)
+    p2 = np.clip(np.asarray(p_secondary, dtype=np.float64), 1e-5, 1.0 - 1.0e-5)
+    l1 = np.log(p1 / (1.0 - p1)) - float(prior_logit_primary)
+    l2 = np.log(p2 / (1.0 - p2)) - float(prior_logit_secondary)
+    z = (1.0 - w) * l1 + w * l2 + float(prior_logit_primary)
+    return 1.0 / (1.0 + np.exp(-np.clip(z, -25.0, 25.0)))
+
+
 @dataclass
 class HybridLiveBundle:
     """Bundled live forecaster models (differentiable physics + hybrid GBDTs),
@@ -144,6 +163,12 @@ class HybridLiveBundle:
     scaler_scale: np.ndarray
     b8_gbdt: Optional[Any] = None
     b9_gbdt: Optional[Any] = None
+    b8_gbdt_skitour: Optional[Any] = None
+    b9_gbdt_skitour: Optional[Any] = None
+    b8_weight_skitour: float = 0.0
+    b9_weight_skitour: float = 0.0
+    prior_logit_c2c: float = -2.0708
+    prior_logit_skitour: float = -3.5418
     uses_native_stability: bool = False
     uses_surface_kinematics: bool = False
     uses_weac3: bool = False
@@ -155,6 +180,41 @@ class HybridLiveBundle:
     b8_weight_b4: float = 0.30
     b9_weight_bera: float = 0.50
     b9_weight_b4: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name, m_c, m_s in (
+            ("B8", self.b8_gbdt, self.b8_gbdt_skitour),
+            ("B9", self.b9_gbdt, self.b9_gbdt_skitour),
+        ):
+            if m_c is not None and m_s is not None:
+                nc = getattr(m_c, "n_features_in_", None)
+                ns = getattr(m_s, "n_features_in_", None)
+                if nc is not None and ns is not None and int(nc) != int(ns):
+                    raise ValueError(f"{name} head feature mismatch: primary expects {nc}, skitour expects {ns}")
+
+    def predict_b8_proba(self, X_hyb: np.ndarray) -> np.ndarray:
+        """Evaluate B8 GBDT (+ optional Skitour Bayes-factor head) on a 0%-BERA feature matrix."""
+        if self.b8_gbdt is None:
+            raise RuntimeError("HybridLiveBundle.predict_b8_proba called without b8_gbdt")
+        p_b8_g = self.b8_gbdt.predict_proba(X_hyb)[:, 1].astype(np.float64)
+        if self.b8_gbdt_skitour is not None and self.b8_weight_skitour > 0.0:
+            p_st8 = self.b8_gbdt_skitour.predict_proba(X_hyb)[:, 1].astype(np.float64)
+            p_b8_g = _blend_centered_log_odds(
+                p_b8_g, p_st8, self.b8_weight_skitour, self.prior_logit_c2c, self.prior_logit_skitour
+            )
+        return p_b8_g
+
+    def predict_b9_proba(self, X_full: np.ndarray) -> np.ndarray:
+        """Evaluate B9 GBDT (+ optional Skitour Bayes-factor head) on a pre-assembled full feature matrix."""
+        if self.b9_gbdt is None:
+            raise RuntimeError("HybridLiveBundle.predict_b9_proba called without b9_gbdt")
+        p_b9_g = self.b9_gbdt.predict_proba(X_full)[:, 1].astype(np.float64)
+        if self.b9_gbdt_skitour is not None and self.b9_weight_skitour > 0.0:
+            p_st9 = self.b9_gbdt_skitour.predict_proba(X_full)[:, 1].astype(np.float64)
+            p_b9_g = _blend_centered_log_odds(
+                p_b9_g, p_st9, self.b9_weight_skitour, self.prior_logit_c2c, self.prior_logit_skitour
+            )
+        return p_b9_g
 
     def predict_grid(
         self,
@@ -216,7 +276,7 @@ class HybridLiveBundle:
             X_hyb = np.hstack(parts).astype(np.float32)
 
         if self.b8_gbdt is not None and X_hyb is not None:
-            p_phys_gbdt = self.b8_gbdt.predict_proba(X_hyb)[:, 1].astype(np.float64)
+            p_phys_gbdt = self.predict_b8_proba(X_hyb)
             p_b8 = self.b8_weight_b4 * p_b4 + (1.0 - self.b8_weight_b4) * p_phys_gbdt
         else:
             p_phys_gbdt = p_b4.copy()
@@ -238,7 +298,8 @@ class HybridLiveBundle:
                 xb_all = np.hstack([xb_all, pad[:, : n_need - xb_all.shape[1]]])
             elif xb_all.shape[1] > n_need:
                 xb_all = xb_all[:, :n_need]
-            p_b9_g = self.b9_gbdt.predict_proba(np.hstack([X_hyb, xb_all]))[:, 1].astype(np.float64)
+            X_full = np.hstack([X_hyb, xb_all])
+            p_b9_g = self.predict_b9_proba(X_full)
             p_b9 = self.b9_weight_b4 * p_b4 + (1.0 - self.b9_weight_b4) * p_b9_g
         elif p_b1 is not None:
             p_b9 = self.b9_weight_bera * p_b1 + (1.0 - self.b9_weight_bera) * p_b8
