@@ -100,10 +100,12 @@ def test_sparse_ndhr_and_clamped_bicubic_no_overshoot_or_bleed() -> None:
 
 
 def test_ign_wmts_basemaps_and_slopes_present_in_frontend() -> None:
-    """Verify frontend exposes IGN Plan IGN v2, IGN Ortho, IGN 5 m mountain slopes, and z=16 native risk tiles."""
+    """Verify frontend exposes IGN Plan IGN v2, IGN Ortho, mutually exclusive Risk vs IGN 5 m slopes toggle, and z=16 native risk tiles."""
     html = (WEBAPP_DIR / "public" / "index.html").read_text(encoding="utf-8")
     assert "GEOGRAPHICALGRIDSYSTEMS.PLANIGNV2" in html
     assert "ORTHOIMAGERY.ORTHOPHOTOS" in html
     assert "GEOGRAPHICALGRIDSYSTEMS.SLOPES.MOUNTAIN" in html
-    assert 'id="chk-ign-slopes"' in html
+    assert 'id="overlay-risk"' in html
+    assert 'id="overlay-slopes"' in html
+    assert 'id="chk-ign-slopes"' not in html
     assert "maxNativeZoom: 16" in html

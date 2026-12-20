@@ -54,7 +54,6 @@
     .seg { display: grid; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
     .seg-2 { grid-template-columns: 1fr 1fr; }
     .seg-3 { grid-template-columns: 1fr 1fr 1fr; }
-    .seg-4 { grid-template-columns: repeat(4, 1fr); }
     button {
       font: inherit; color: var(--fg); background: transparent; border: none; border-radius: 6px;
       padding: 6px 8px; font-size: 12px; cursor: pointer; transition: background 0.15s;
@@ -249,20 +248,19 @@
         </div>
 
         <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;">
-          <div class="seg seg-4">
-            <button id="base-ign" class="active" data-tip="Plan IGN v2 (Géoplateforme IGN) : courbes de niveau, sentiers, refuges et sommets." onclick="setBasemap('ign')">Plan IGN</button>
-            <button id="base-ortho" data-tip="Photographies aériennes haute résolution (IGN)." onclick="setBasemap('ortho')">Ortho IGN</button>
-            <button id="base-otm" data-tip="Carte topographique OpenTopoMap (courbes de niveau et relief)." onclick="setBasemap('otm')">OSM Topo</button>
-            <button id="base-osm" data-tip="Carte OpenStreetMap standard." onclick="setBasemap('osm')">OSM</button>
+          <div class="seg seg-2">
+            <button id="overlay-risk" class="active" data-tip="Affiche le risque résiduel NivoDiff + Munter (plaques sèches, vent, forêt, coulées amont)." onclick="setOverlay('risk')">Risque NivoDiff</button>
+            <button id="overlay-slopes" data-tip="Affiche uniquement le calque officiel IGN des pentes > 30° / 35° / 40° / 45° au pas de 5 m (RGE ALTI), sans superposition avec le risque." onclick="setOverlay('slopes')">Pentes IGN 5 m</button>
           </div>
           <div class="row">
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;" class="muted has-tip" data-tip="Superpose le calque officiel IGN des pentes > 30° / 35° / 40° / 45° calculé au pas de 5 m (RGE ALTI).">
-              <input id="chk-ign-slopes" type="checkbox" style="width:14px;height:14px;accent-color:#f59e0b;" />
-              <span>Pentes IGN 5 m</span>
-            </label>
-            <label style="display:flex;align-items:center;gap:6px;" class="muted has-tip" data-tip="Règle la transparence des couleurs de risque par-dessus la carte.">
+            <div class="seg seg-3" style="flex:1;">
+              <button id="base-ign" class="active" data-tip="Plan IGN v2 (Géoplateforme IGN) : courbes de niveau, sentiers, refuges et sommets." onclick="setBasemap('ign')">Plan IGN</button>
+              <button id="base-ortho" data-tip="Photographies aériennes haute résolution (IGN)." onclick="setBasemap('ortho')">Ortho IGN</button>
+              <button id="base-otm" data-tip="Carte topographique OpenTopoMap (courbes de niveau et relief)." onclick="setBasemap('otm')">OSM Topo</button>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;" class="muted has-tip" data-tip="Règle la transparence de la couche affichée (Risque NivoDiff ou Pentes IGN 5 m).">
               Opacité
-              <input id="inp-opacity" type="range" min="15" max="90" value="68" style="width:68px;" />
+              <input id="inp-opacity" type="range" min="15" max="90" value="68" style="width:62px;" />
             </label>
           </div>
         </div>
@@ -394,7 +392,7 @@
       group: ["small_spaced", "large_spaced", "unspaced"].includes(qs.get("group")) ? qs.get("group") : "large_spaced",
       tracked: qs.get("tracked") === "1",
       showRunout: true,
-      showIgnSlopes: false,
+      overlay: "risk",
       basemap: "ign",
       opacity: 0.68,
       traceMode: false,
@@ -439,13 +437,9 @@
         maxZoom: 17,
         attribution: "Map data: &copy; OpenStreetMap contributors, SRTM | Style: &copy; OpenTopoMap (CC-BY-SA)",
       }),
-      osm: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        maxZoom: 19,
-        attribution: "&copy; OpenStreetMap contributors",
-      }),
     };
     const ignSlopesLayer = ignWmts("GEOGRAPHICALGRIDSYSTEMS.SLOPES.MOUNTAIN", "image/png", {
-      opacity: 0.55,
+      opacity: state.opacity,
       maxNativeZoom: 16,
       minZoom: 6,
     });
@@ -468,21 +462,28 @@
     }
 
     function refreshRiskLayer() {
-      if (riskTileLayer) map.removeLayer(riskTileLayer);
-      riskTileLayer = L.tileLayer(buildRiskTileUrl(), {
-        opacity: state.opacity,
-        maxNativeZoom: 16,
-        maxZoom: 16,
-        minZoom: 6,
-        tileSize: 256,
-      }).addTo(map);
+      if (riskTileLayer) { map.removeLayer(riskTileLayer); riskTileLayer = null; }
+      if (state.overlay === "slopes") {
+        ignSlopesLayer.setOpacity(state.opacity);
+        if (!map.hasLayer(ignSlopesLayer)) ignSlopesLayer.addTo(map);
+        ignSlopesLayer.bringToFront();
+      } else {
+        if (map.hasLayer(ignSlopesLayer)) map.removeLayer(ignSlopesLayer);
+        riskTileLayer = L.tileLayer(buildRiskTileUrl(), {
+          opacity: state.opacity,
+          maxNativeZoom: 16,
+          maxZoom: 16,
+          minZoom: 6,
+          tileSize: 256,
+        }).addTo(map);
+      }
       updateLegend();
     }
 
     function updateMapHint() {
       const hint = document.getElementById("map-hint");
       if (!hint) return;
-      if (state.scen !== "live" || state.group !== "small_spaced") {
+      if (state.overlay !== "risk" || state.scen !== "live" || state.group !== "small_spaced") {
         hint.style.display = "none";
         return;
       }
@@ -545,6 +546,18 @@
 
     function updateLegend() {
       const el = document.getElementById("map-legend");
+      if (state.overlay === "slopes") {
+        el.innerHTML = `
+          <span class="muted">Pentes IGN 5 m (RGE ALTI) :</span>
+          <span><i class="dot" style="background:#facc15;"></i>30–35°</span>
+          <span><i class="dot" style="background:#fb923c;"></i>35–40°</span>
+          <span><i class="dot" style="background:#ef4444;"></i>40–45°</span>
+          <span><i class="dot" style="background:#a855f7;"></i>&gt;45°</span>
+        `;
+        updateConditionReminders();
+        updateMapHint();
+        return;
+      }
       const cond = getReductionCondition();
       const runoutChip = state.showRunout
         ? `<span><i class="dot" style="background:repeating-linear-gradient(45deg,#38bdf8 0 2px,transparent 2px 5px);border:1px solid #38bdf8;"></i>Coulée amont</span>`
@@ -1247,6 +1260,7 @@
 
     function syncButtons() {
       ["live", "d3"].forEach((k) => document.getElementById(`scen-${k}`).classList.toggle("active", state.scen === k));
+      ["risk", "slopes"].forEach((k) => document.getElementById(`overlay-${k}`).classList.toggle("active", state.overlay === k));
       Object.keys(BASEMAPS).forEach((k) => document.getElementById(`base-${k}`).classList.toggle("active", state.basemap === k));
       ["small_spaced", "large_spaced", "unspaced"].forEach((k) => document.getElementById(`grp-${k}`).classList.toggle("active", state.group === k));
       updateConditionReminders();
@@ -1284,6 +1298,12 @@
 
     window.setScenario = (s) => { state.scen = s; syncButtons(); refreshRiskLayer(); reevaluateCurrent(); };
     window.setGroup = (g) => { state.group = g; syncButtons(); refreshRiskLayer(); reevaluateCurrent(); };
+    window.setOverlay = (ov) => {
+      if (ov !== "risk" && ov !== "slopes") return;
+      state.overlay = ov;
+      syncButtons();
+      refreshRiskLayer();
+    };
     window.setBasemap = (b) => {
       if (!BASEMAPS[b]) return;
       state.basemap = b;
@@ -1291,8 +1311,8 @@
         if (k === b) { if (!map.hasLayer(lyr)) lyr.addTo(map); }
         else if (map.hasLayer(lyr)) map.removeLayer(lyr);
       });
-      if (state.showIgnSlopes && map.hasLayer(ignSlopesLayer)) ignSlopesLayer.bringToFront();
-      if (riskTileLayer) riskTileLayer.bringToFront();
+      if (state.overlay === "slopes" && map.hasLayer(ignSlopesLayer)) ignSlopesLayer.bringToFront();
+      else if (riskTileLayer) riskTileLayer.bringToFront();
       syncButtons();
     };
     window.flyToMassif = (k) => {
@@ -1454,7 +1474,8 @@
 
     document.getElementById("inp-opacity").addEventListener("input", (e) => {
       state.opacity = Number(e.target.value) / 100;
-      if (riskTileLayer) riskTileLayer.setOpacity(state.opacity);
+      if (state.overlay === "slopes") ignSlopesLayer.setOpacity(state.opacity);
+      else if (riskTileLayer) riskTileLayer.setOpacity(state.opacity);
     });
     document.getElementById("chk-tracked").addEventListener("change", (e) => {
       state.tracked = e.target.checked;
@@ -1464,15 +1485,6 @@
     document.getElementById("chk-runout").addEventListener("change", (e) => {
       state.showRunout = e.target.checked;
       refreshRiskLayer();
-    });
-    document.getElementById("chk-ign-slopes").addEventListener("change", (e) => {
-      state.showIgnSlopes = e.target.checked;
-      if (state.showIgnSlopes) {
-        if (!map.hasLayer(ignSlopesLayer)) ignSlopesLayer.addTo(map);
-        if (riskTileLayer) riskTileLayer.bringToFront();
-      } else if (map.hasLayer(ignSlopesLayer)) {
-        map.removeLayer(ignSlopesLayer);
-      }
     });
 
     map.on("moveend", updateMapHint);
