@@ -410,25 +410,41 @@ def run_stage_mepra(s2m_dir: Path, *, force_extract: bool = False) -> Dict[str, 
             sk_pro = extract_s2m_pro_for_outings(pro_files, sk8, target_slope=40.0)
             sk_pro.to_parquet(S2M_PRO_CACHE_SKITOUR, index=False)
 
-        if "y_task_b" in sk8.columns:
-            keep_skb = sk8["y_task_b"].notna().to_numpy()
-            y_skb = sk8.loc[keep_skb, "y_task_b"].astype(int).to_numpy()
-            bera_skb = sk8.loc[keep_skb, "bera_danger_at_site"].fillna(sk8.loc[keep_skb, "bera_risque_maxi"]).fillna(2).to_numpy(dtype=np.float64)
-            report["skitour_task_b"] = {
-                "n": int(len(y_skb)),
-                "pos": int(y_skb.sum()),
-                "s2m_matched": int(sk_pro.loc[keep_skb, "s2m_matched"].sum()),
-                "BERA_site": _score_predictions(y_skb, bera_skb),
-                "MEPRA_ACC_LEV_aspect": _score_predictions(
-                    y_skb, sk_pro.loc[keep_skb, "s2m_ACC_LEV"].to_numpy(dtype=np.float64), ref_scores=bera_skb
-                ),
-                "MEPRA_ACC_LEV_max_aspect": _score_predictions(
-                    y_skb, sk_pro.loc[keep_skb, "s2m_ACC_LEV_max_aspect"].to_numpy(dtype=np.float64), ref_scores=bera_skb
-                ),
-                "MEPRA_NAT_LEV_aspect": _score_predictions(
-                    y_skb, sk_pro.loc[keep_skb, "s2m_NAT_LEV"].to_numpy(dtype=np.float64), ref_scores=bera_skb
-                ),
-            }
+        sk_strict_pos = sk8["has_accidental_avalanche"].fillna(False) | sk8["has_danger_sign"].fillna(False)
+        sk_strict_neg = sk8["has_no_avalanche_sign"].fillna(False)
+        sk_not_dup = ~sk8["is_c2c_likely_dup"].fillna(False) if "is_c2c_likely_dup" in sk8.columns else True
+        keep_skb = ((sk_strict_pos | sk_strict_neg) & sk_not_dup).to_numpy()
+        y_skb = sk_strict_pos.loc[keep_skb].astype(int).to_numpy()
+        bera_skb = (
+            sk8.loc[keep_skb, "bera_danger_at_site"]
+            .fillna(sk8.loc[keep_skb, "bera_risque_maxi"])
+            .fillna(2)
+            .to_numpy(dtype=np.float64)
+        )
+        report["skitour_task_b"] = {
+            "n": int(len(y_skb)),
+            "pos": int(y_skb.sum()),
+            "s2m_matched": int(sk_pro.loc[keep_skb, "s2m_matched"].sum()),
+            "BERA_site": _score_predictions(y_skb, bera_skb),
+            "MEPRA_ACC_LEV_aspect": _score_predictions(
+                y_skb, sk_pro.loc[keep_skb, "s2m_ACC_LEV"].to_numpy(dtype=np.float64), ref_scores=bera_skb
+            ),
+            "MEPRA_ACC_LEV_max_aspect": _score_predictions(
+                y_skb, sk_pro.loc[keep_skb, "s2m_ACC_LEV_max_aspect"].to_numpy(dtype=np.float64), ref_scores=bera_skb
+            ),
+            "MEPRA_NAT_LEV_aspect": _score_predictions(
+                y_skb, sk_pro.loc[keep_skb, "s2m_NAT_LEV"].to_numpy(dtype=np.float64), ref_scores=bera_skb
+            ),
+            "MEPRA_NAT_LEV_max_aspect": _score_predictions(
+                y_skb, sk_pro.loc[keep_skb, "s2m_NAT_LEV_max_aspect"].to_numpy(dtype=np.float64), ref_scores=bera_skb
+            ),
+            "Crocus_SD_3DY": _score_predictions(
+                y_skb, sk_pro.loc[keep_skb, "s2m_SD_3DY_ISBA"].to_numpy(dtype=np.float64), ref_scores=bera_skb
+            ),
+            "Crocus_SWE_3DY": _score_predictions(
+                y_skb, sk_pro.loc[keep_skb, "s2m_SWE_3DY_ISBA"].to_numpy(dtype=np.float64), ref_scores=bera_skb
+            ),
+        }
 
     return report
 
