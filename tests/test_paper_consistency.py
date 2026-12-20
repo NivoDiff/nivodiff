@@ -149,7 +149,7 @@ def test_manuscript_numbers_match_authoritative_json_reports() -> None:
         assert _in_text_rounded(tex, 100.0 * b["pred_mean"], 1, "\\%"), f"Calibration bin {b['bin']} pred_mean missing in tex"
         assert _in_text_rounded(tex, 100.0 * b["obs_rate"], 1, "\\%"), f"Calibration bin {b['bin']} obs_rate missing in tex"
 
-    # --- Table 4: Strictly independent Skitour.fr external validation ---
+    # --- Table 5: Skitour.fr external validation & deployed multi-source Bayes-factor ensemble ---
     t4 = _extract_table_block(tex, "tab:skitour")
     for panel in ("zero_shot", "disjoint_loso"):
         for model_key in ("BERA", "NivoDiff_0pct", "NivoDiff_BERA"):
@@ -157,3 +157,29 @@ def test_manuscript_numbers_match_authoritative_json_reports() -> None:
             assert _in_text_rounded(t4, m["auroc"], 3), f"skitour.{panel}.{model_key} AUROC {m['auroc']} missing in tab:skitour"
             assert _in_text_rounded(t4, 100.0 * m["fom80"], 1, "\\%"), f"skitour.{panel}.{model_key} FoM@80 missing in tab:skitour"
             assert _in_text_rounded(t4, m["d23_auroc"], 3), f"skitour.{panel}.{model_key} D2-3 {m['d23_auroc']} missing in tab:skitour"
+
+    v4_path = PROC_DIR / "empirical_calibration_france_v4_report.json"
+    if v4_path.exists():
+        v4 = json.loads(v4_path.read_text(encoding="utf-8"))
+        for proto in ("exp1b", "exp2a", "exp2b"):
+            assert _in_text_rounded(t4, v4["c2c_metrics"][f"{proto}_bra_auc"], 3), f"v4 C2C {proto} AUROC missing in tab:skitour"
+            assert _in_text_rounded(t4, 100.0 * v4["c2c_metrics"][f"{proto}_bra_fom80"], 1, "\\%"), f"v4 C2C {proto} FoM@80 missing in tab:skitour"
+            assert _in_text_rounded(t4, v4["skitour_metrics"][f"{proto}_bra_auc"], 3), f"v4 ST {proto} AUROC missing in tab:skitour"
+            assert _in_text_rounded(t4, 100.0 * v4["skitour_metrics"][f"{proto}_bra_fom80"], 1, "\\%"), f"v4 ST {proto} FoM@80 missing in tab:skitour"
+        v4_cal = v4["calibration_nested_2a_bra"]
+        assert _in_text_rounded(tex, 100.0 * v4_cal["ece"], 2, "\\%"), "v4 calibrated +BERA ECE missing in tex"
+        assert _in_text_rounded(tex, v4_cal["brier"], 4), "v4 calibrated +BERA Brier missing in tex"
+
+    # --- Table 4: Official 8-winter 100%-France AERIS S2M Crocus-MEPRA & 2x2 forcing ablation ---
+    s2m_path = PROC_DIR / "s2m_benchmark_report.json"
+    if s2m_path.exists():
+        s2m = json.loads(s2m_path.read_text(encoding="utf-8"))
+        t_s2m = _extract_table_block(tex, "tab:s2m")
+        mep = s2m["mepra_official"]
+        for metric_key in ("MEPRA_ACC_LEV_aspect", "MEPRA_NAT_LEV_aspect", "Crocus_SD_3DY", "BERA_site"):
+            assert _in_text_rounded(t_s2m, mep["c2c_task_b"][metric_key]["auroc"], 3), f"S2M C2C B {metric_key} missing in tab:s2m"
+            assert _in_text_rounded(t_s2m, mep["skitour_task_b"][metric_key]["auroc"], 3), f"S2M ST B {metric_key} missing in tab:s2m"
+        for proto_k in ("exp1b_loso_8y", "exp2a_spatial_8y", "exp2b_range_8y"):
+            blk = s2m["ablation_2x2"][proto_k]
+            for cfg_k in ("NASA_SNOWPACK_v3_BERA", "SAFRAN_SNOWPACK_v3_BERA", "SAFRAN_SNOWPACK_plus_CrocusMEPRA_BERA", "Transfer_SAFRAN_to_NASA_BERA"):
+                assert _in_text_rounded(t_s2m, blk[cfg_k]["auroc"], 3), f"S2M ablation {proto_k}.{cfg_k} missing in tab:s2m"
