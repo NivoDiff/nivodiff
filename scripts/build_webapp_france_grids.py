@@ -1398,7 +1398,8 @@ def main() -> None:
 
     if args.ckpt is not None:
         ckpt_path = args.ckpt
-        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v4_report.json"
+        v_tag = "_v4" if "v4" in ckpt_path.name else ("_v3" if "v3" in ckpt_path.name else "")
+        calib_path = ROOT / "data" / "processed" / f"empirical_calibration_france{v_tag}_report.json"
     else:
         ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v4_calibrated.pt"
         calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v4_report.json"
