@@ -4,6 +4,7 @@ interpolation, zero massif-border bleed, and IGN Geoplateforme WMTS basemap/slop
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 
@@ -94,7 +95,15 @@ def test_sparse_ndhr_and_clamped_bicubic_no_overshoot_or_bleed() -> None:
     assert.strictEqual(pBorder, 100, `Border bleed detected in bicubic model sampler: ${pBorder}`);
     console.log("HR_BICUBIC_UNIT_OK");
     """
-    proc = subprocess.run(["node", "-e", js], cwd=str(WEBAPP_DIR), capture_output=True, text=True, timeout=30, check=False)
+    proc = subprocess.run(
+        ["node", "-e", js],
+        cwd=str(WEBAPP_DIR),
+        env={**os.environ, "NIVODIFF_SKIP_GRIDS": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "HR_BICUBIC_UNIT_OK" in proc.stdout
 

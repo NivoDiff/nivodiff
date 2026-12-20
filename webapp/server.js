@@ -436,7 +436,9 @@ function sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, mIdx, off, w0
 }
 
 // Load all regional binary terrain+NivoDiff grids (+ optional ~30 m sparse NDHR slope/aspect grids) into memory
-const REGIONS = Array.isArray(META.regions)
+const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
+  ? []
+  : Array.isArray(META.regions)
   ? META.regions.map((r) => {
       const [latMin, latMax, lonMin, lonMax] = r.bounds;
       const stride = r.stride || META.stride || 12;

@@ -113,6 +113,7 @@ def test_hybrid_bundle_two_head_vs_single_head_compat():
 
 def test_live_base_ref_elevation_stratification_and_split_band_isolation():
     """Verify server.js elevation-stratified live baseline removes ~2150m tree steps and never copies r1 into r2."""
+    import os
     from pathlib import Path
     import subprocess
 
@@ -165,7 +166,15 @@ def test_live_base_ref_elevation_stratification_and_split_band_isolation():
     assert.ok(Math.abs(refM1Hi - 0.155) < 0.005, `Expected BERA_REF_PROB[3]=0.155 fallback in empty r2 band, got ${refM1Hi}`);
     console.log("LIVE_REF_UNIT_OK");
     """
-    proc = subprocess.run(["node", "-e", js], cwd=str(webapp_dir), capture_output=True, text=True, timeout=30, check=False)
+    proc = subprocess.run(
+        ["node", "-e", js],
+        cwd=str(webapp_dir),
+        env={**os.environ, "NIVODIFF_SKIP_GRIDS": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "LIVE_REF_UNIT_OK" in proc.stdout
 
