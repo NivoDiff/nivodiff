@@ -26,11 +26,11 @@
       "fy": 5,
       "fx": 6,
       "hr_file": "alpes_hr.bin",
-      "hr_ny": 4608,
-      "hr_nx": 3168,
-      "hr_fy": 2,
-      "hr_fx": 3,
-      "hr_step_m": 63.6
+      "hr_ny": 9216,
+      "hr_nx": 9504,
+      "hr_fy": 1,
+      "hr_fx": 1,
+      "hr_step_m": 26.0
     },
     {
       "key": "pyrenees",
@@ -48,11 +48,11 @@
       "fy": 5,
       "fx": 6,
       "hr_file": "pyrenees_hr.bin",
-      "hr_ny": 1548,
-      "hr_nx": 4824,
-      "hr_fy": 2,
-      "hr_fx": 3,
-      "hr_step_m": 64.9
+      "hr_ny": 3096,
+      "hr_nx": 14472,
+      "hr_fy": 1,
+      "hr_fx": 1,
+      "hr_step_m": 26.5
     },
     {
       "key": "corse",
@@ -70,11 +70,11 @@
       "fy": 4,
       "fx": 5,
       "hr_file": "corse_hr.bin",
-      "hr_ny": 1620,
-      "hr_nx": 648,
-      "hr_fy": 2,
-      "hr_fx": 3,
-      "hr_step_m": 65.2
+      "hr_ny": 3240,
+      "hr_nx": 1944,
+      "hr_fy": 1,
+      "hr_fx": 1,
+      "hr_step_m": 26.6
     }
   ],
   "massifs": [

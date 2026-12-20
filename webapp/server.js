@@ -287,7 +287,155 @@ function liveBaseRefProb(reg, mIdx, baseM, zElev, lat = null, lon = null) {
   return BERA_REF_PROB[Math.max(1, Math.min(5, Math.round(dBase)))] || 0.114;
 }
 
-// Load all regional binary terrain+NivoDiff grids (+ optional ~60 m slope/aspect grids) into memory
+function parseHrGrid(buf, fallbackNy, fallbackNx) {
+  if (!buf || buf.length < 4) return null;
+  if (buf.length >= 24 && buf.toString("ascii", 0, 4) === "NDHR") {
+    const ny = buf.readUInt32LE(4);
+    const nx = buf.readUInt32LE(8);
+    const blockSize = buf.readUInt32LE(12);
+    const nBy = Math.ceil(ny / blockSize);
+    const nBx = Math.ceil(nx / blockSize);
+    const mapCount = nBy * nBx;
+    const mapBytes = mapCount * 4;
+    const blockMap =
+      ((buf.byteOffset + 24) & 3) === 0
+        ? new Int32Array(buf.buffer, buf.byteOffset + 24, mapCount)
+        : new Int32Array(Uint8Array.from(buf.subarray(24, 24 + mapBytes)).buffer);
+    const blockShift = Math.round(Math.log2(blockSize));
+    return {
+      buf,
+      ny,
+      nx,
+      sparse: true,
+      blockShift,
+      blockMask: blockSize - 1,
+      slotShift: blockShift * 2,
+      nBx,
+      blockMap,
+      dataOff: 24 + mapBytes,
+    };
+  }
+  return { buf, ny: fallbackNy, nx: fallbackNx, sparse: false };
+}
+
+function hrOffset(hr, r, c) {
+  const rc = r < 0 ? 0 : r >= hr.ny ? hr.ny - 1 : r;
+  const cc = c < 0 ? 0 : c >= hr.nx ? hr.nx - 1 : c;
+  if (!hr.sparse) return (rc * hr.nx + cc) << 1;
+  const slot = hr.blockMap[(rc >> hr.blockShift) * hr.nBx + (cc >> hr.blockShift)];
+  if (slot < 0) return -1;
+  return hr.dataOff + (((slot << hr.slotShift) | ((rc & hr.blockMask) << hr.blockShift) | (cc & hr.blockMask)) << 1);
+}
+
+function cubic1D(p0, p1, p2, p3, t) {
+  return p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
+}
+
+function sampleHrSlope(hr, rCoord, cCoord) {
+  const r = rCoord < 0 ? 0 : rCoord > hr.ny - 1 ? hr.ny - 1 : rCoord;
+  const c = cCoord < 0 ? 0 : cCoord > hr.nx - 1 ? hr.nx - 1 : cCoord;
+  const r0 = r | 0;
+  const c0 = c | 0;
+  const r1 = r0 < hr.ny - 1 ? r0 + 1 : r0;
+  const c1 = c0 < hr.nx - 1 ? c0 + 1 : c0;
+  const o11 = hrOffset(hr, r0, c0);
+  const o12 = hrOffset(hr, r0, c1);
+  const o21 = hrOffset(hr, r1, c0);
+  const o22 = hrOffset(hr, r1, c1);
+  if (o11 < 0 || o12 < 0 || o21 < 0 || o22 < 0) return -1;
+  const b = hr.buf;
+  const v11 = b[o11], v12 = b[o12], v21 = b[o21], v22 = b[o22];
+  let cMin = v11 < v12 ? v11 : v12;
+  if (v21 < cMin) cMin = v21;
+  if (v22 < cMin) cMin = v22;
+  let cMax = v11 > v12 ? v11 : v12;
+  if (v21 > cMax) cMax = v21;
+  if (v22 > cMax) cMax = v22;
+  if (cMin === cMax) return cMin;
+
+  const fr = r - r0;
+  const fc = c - c0;
+  const rm1 = r0 > 0 ? r0 - 1 : 0;
+  const r2 = r1 < hr.ny - 1 ? r1 + 1 : r1;
+  const cm1 = c0 > 0 ? c0 - 1 : 0;
+  const c2 = c1 < hr.nx - 1 ? c1 + 1 : c1;
+  const get = (rr, cc, fb) => {
+    const o = hrOffset(hr, rr, cc);
+    return o >= 0 ? b[o] : fb;
+  };
+  const q0 = cubic1D(get(rm1, cm1, v11), get(rm1, c0, v11), get(rm1, c1, v12), get(rm1, c2, v12), fc);
+  const q1 = cubic1D(get(r0, cm1, v11), v11, v12, get(r0, c2, v12), fc);
+  const q2 = cubic1D(get(r1, cm1, v21), v21, v22, get(r1, c2, v22), fc);
+  const q3 = cubic1D(get(r2, cm1, v21), get(r2, c0, v21), get(r2, c1, v22), get(r2, c2, v22), fc);
+  const val = cubic1D(q0, q1, q2, q3, fr);
+  return val < cMin ? cMin : val > cMax ? cMax : val;
+}
+
+function sampleHrAspect(hr, rCoord, cCoord) {
+  const r = rCoord < 0 ? 0 : rCoord > hr.ny - 1 ? hr.ny - 1 : rCoord;
+  const c = cCoord < 0 ? 0 : cCoord > hr.nx - 1 ? hr.nx - 1 : cCoord;
+  const r0 = r | 0;
+  const c0 = c | 0;
+  const r1 = r0 < hr.ny - 1 ? r0 + 1 : r0;
+  const c1 = c0 < hr.nx - 1 ? c0 + 1 : c0;
+  const o00 = hrOffset(hr, r0, c0);
+  const o10 = hrOffset(hr, r1, c0);
+  const o01 = hrOffset(hr, r0, c1);
+  const o11 = hrOffset(hr, r1, c1);
+  if (o00 < 0 || o10 < 0 || o01 < 0 || o11 < 0) return -1;
+  const fr = r - r0;
+  const fc = c - c0;
+  const oNear = hrOffset(hr, Math.round(r), Math.round(c));
+  return bilerpAspect(
+    hr.buf, o00, o10, o01, o11, oNear >= 0 ? oNear : o00,
+    (1 - fr) * (1 - fc), fr * (1 - fc), (1 - fr) * fc, fr * fc, 1
+  );
+}
+
+function sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, mIdx, off, w00, w10, w01, w11, o00, o10, o01, o11, oNear) {
+  if (r0 >= 1 && r0 + 2 < ny && c0 >= 1 && c0 + 2 < nx) {
+    const rowM1 = (r0 - 1) * nx;
+    const row0 = r0 * nx;
+    const row1 = (r0 + 1) * nx;
+    const row2 = (r0 + 2) * nx;
+    const cm1 = c0 - 1, c1 = c0 + 1, c2 = c0 + 2;
+    const a00 = (rowM1 + cm1) * stride, a01 = (rowM1 + c0) * stride, a02 = (rowM1 + c1) * stride, a03 = (rowM1 + c2) * stride;
+    const a10 = (row0 + cm1) * stride,  a13 = (row0 + c2) * stride;
+    const a20 = (row1 + cm1) * stride,  a23 = (row1 + c2) * stride;
+    const a30 = (row2 + cm1) * stride,  a31 = (row2 + c0) * stride,  a32 = (row2 + c1) * stride,  a33 = (row2 + c2) * stride;
+    if (
+      buf[o00 + 5] === mIdx && buf[o01 + 5] === mIdx && buf[o10 + 5] === mIdx && buf[o11 + 5] === mIdx &&
+      buf[a00 + 5] === mIdx && buf[a01 + 5] === mIdx && buf[a02 + 5] === mIdx && buf[a03 + 5] === mIdx &&
+      buf[a10 + 5] === mIdx && buf[a13 + 5] === mIdx && buf[a20 + 5] === mIdx && buf[a23 + 5] === mIdx &&
+      buf[a30 + 5] === mIdx && buf[a31 + 5] === mIdx && buf[a32 + 5] === mIdx && buf[a33 + 5] === mIdx
+    ) {
+      const v11 = buf[o00 + off], v12 = buf[o01 + off], v21 = buf[o10 + off], v22 = buf[o11 + off];
+      let cMin = v11 < v12 ? v11 : v12;
+      if (v21 < cMin) cMin = v21;
+      if (v22 < cMin) cMin = v22;
+      let cMax = v11 > v12 ? v11 : v12;
+      if (v21 > cMax) cMax = v21;
+      if (v22 > cMax) cMax = v22;
+      if (cMin === cMax) return cMin;
+      const q0 = cubic1D(buf[a00 + off], buf[a01 + off], buf[a02 + off], buf[a03 + off], fc);
+      const q1 = cubic1D(buf[a10 + off], v11, v12, buf[a13 + off], fc);
+      const q2 = cubic1D(buf[a20 + off], v21, v22, buf[a23 + off], fc);
+      const q3 = cubic1D(buf[a30 + off], buf[a31 + off], buf[a32 + off], buf[a33 + off], fc);
+      const val = cubic1D(q0, q1, q2, q3, fr);
+      return val < cMin ? cMin : val > cMax ? cMax : val;
+    }
+  }
+  const mw00 = buf[o00 + 5] === mIdx ? w00 : 0;
+  const mw10 = buf[o10 + 5] === mIdx ? w10 : 0;
+  const mw01 = buf[o01 + 5] === mIdx ? w01 : 0;
+  const mw11 = buf[o11 + 5] === mIdx ? w11 : 0;
+  const mwSum = mw00 + mw10 + mw01 + mw11;
+  return mwSum > 1e-6
+    ? (buf[o00 + off] * mw00 + buf[o10 + off] * mw10 + buf[o01 + off] * mw01 + buf[o11 + off] * mw11) / mwSum
+    : buf[oNear + off];
+}
+
+// Load all regional binary terrain+NivoDiff grids (+ optional ~30 m sparse NDHR slope/aspect grids) into memory
 const REGIONS = Array.isArray(META.regions)
   ? META.regions.map((r) => {
       const [latMin, latMax, lonMin, lonMax] = r.bounds;
@@ -299,12 +447,10 @@ const REGIONS = Array.isArray(META.regions)
       const rOff = hasPool ? (r.fy - 1) / (2 * r.fy) : 0;
       const cOff = hasPool ? (r.fx - 1) / (2 * r.fx) : 0;
 
-      let hrBuf = null;
-      let hrNy = 0, hrNx = 0, hrRScale = 0, hrCScale = 0, hrROff = 0, hrCOff = 0;
+      let hr = null;
+      let hrRScale = 0, hrCScale = 0, hrROff = 0, hrCOff = 0;
       if (r.hr_file && fs.existsSync(path.join(DATA_DIR, r.hr_file))) {
-        hrBuf = fs.readFileSync(path.join(DATA_DIR, r.hr_file));
-        hrNy = r.hr_ny;
-        hrNx = r.hr_nx;
+        hr = parseHrGrid(fs.readFileSync(path.join(DATA_DIR, r.hr_file)), r.hr_ny, r.hr_nx);
         hrRScale = COP30_PPD / r.hr_fy;
         hrCScale = COP30_PPD / r.hr_fx;
         hrROff = (r.hr_fy - 1) / (2 * r.hr_fy);
@@ -331,9 +477,7 @@ const REGIONS = Array.isArray(META.regions)
         pLiveRefTable: computeLiveBaseRefTable(
           buf, r.ny, r.nx, stride, META.massifs || [], latMax, lonMin, rScale, cScale, rOff, cOff
         ),
-        hrBuf,
-        hrNy,
-        hrNx,
+        hr,
         hrRScale,
         hrCScale,
         hrROff,
@@ -366,9 +510,7 @@ const REGIONS = Array.isArray(META.regions)
           pLiveRefTable: computeLiveBaseRefTable(
             buf, META.ny, META.nx, stride, META.massifs || [], META.bounds[1], META.bounds[2], rScale, cScale, 0, 0
           ),
-          hrBuf: null,
-          hrNy: 0,
-          hrNx: 0,
+          hr: null,
           hrRScale: 0,
           hrCScale: 0,
           hrROff: 0,
@@ -596,26 +738,14 @@ function samplePoint(lat, lon, scen, group, tracked) {
   const z11 = buf[o11] | (buf[o11 + 1] << 8);
   const z = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
 
-  let sl, asp;
-  if (reg.hrBuf) {
-    const hr = Math.max(0, Math.min(reg.hrNy - 1, (reg.latMax - lat) * reg.hrRScale - reg.hrROff));
-    const hc = Math.max(0, Math.min(reg.hrNx - 1, (lon - reg.lonMin) * reg.hrCScale - reg.hrCOff));
-    const hr0 = Math.floor(hr), hc0 = Math.floor(hc);
-    const hr1 = Math.min(reg.hrNy - 1, hr0 + 1), hc1 = Math.min(reg.hrNx - 1, hc0 + 1);
-    const hfr = hr - hr0, hfc = hc - hc0;
-    const hw00 = (1 - hfr) * (1 - hfc);
-    const hw10 = hfr * (1 - hfc);
-    const hw01 = (1 - hfr) * hfc;
-    const hw11 = hfr * hfc;
-    const ho00 = (hr0 * reg.hrNx + hc0) * 2;
-    const ho10 = (hr1 * reg.hrNx + hc0) * 2;
-    const ho01 = (hr0 * reg.hrNx + hc1) * 2;
-    const ho11 = (hr1 * reg.hrNx + hc1) * 2;
-    const hoNear = (Math.round(hr) * reg.hrNx + Math.round(hc)) * 2;
-    const hb = reg.hrBuf;
-    sl = hb[ho00] * hw00 + hb[ho10] * hw10 + hb[ho01] * hw01 + hb[ho11] * hw11;
-    asp = bilerpAspect(hb, ho00, ho10, ho01, ho11, hoNear, hw00, hw10, hw01, hw11, 1);
-  } else {
+  let sl = -1, asp = -1;
+  if (reg.hr) {
+    const hrCoord = (reg.latMax - lat) * reg.hrRScale - reg.hrROff;
+    const hcCoord = (lon - reg.lonMin) * reg.hrCScale - reg.hrCOff;
+    sl = sampleHrSlope(reg.hr, hrCoord, hcCoord);
+    asp = sl >= 0 ? sampleHrAspect(reg.hr, hrCoord, hcCoord) : -1;
+  }
+  if (sl < 0 || asp < 0) {
     sl = bilerpU8(2);
     asp = bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, 3);
   }
@@ -625,7 +755,7 @@ function samplePoint(lat, lon, scen, group, tracked) {
   const liveM = bra.state.liveMassifs[rawMIdx];
 
   const isD3 = scen === "d3";
-  const p9 = bilerpModelU8(isD3 ? 7 : 6) / 500.0;
+  const p9 = sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, rawMIdx, isD3 ? 7 : 6, w00, w10, w01, w11, o00, o10, o01, o11, oNear) / 500.0;
   const ssk = bilerpModelU8(8) / 50.0;
   const ac = bilerpModelU8(9) / 100.0;
   const forestPct = stride >= 12 ? bilerpU8(10) : 0;
@@ -1130,12 +1260,12 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
     const reg = activeRegions[ri];
     const {
       ny, nx, stride, buf, latMax, lonMin, rScale, cScale, rOff, cOff,
-      hrBuf, hrNy, hrNx, hrRScale, hrCScale, hrROff, hrCOff,
+      hr, hrRScale, hrCScale, hrROff, hrCOff,
     } = reg;
     const regHasRunout = showRunout && stride >= 12;
 
     const cCoords = new Float32Array(tileSize);
-    const hcCoords = hrBuf ? new Float32Array(tileSize) : null;
+    const hcCoords = hr ? new Float32Array(tileSize) : null;
     for (let px = 0; px < tileSize; px++) {
       cCoords[px] = (lons[px] - lonMin) * cScale - cOff;
       if (hcCoords) hcCoords[px] = (lons[px] - lonMin) * hrCScale - hrCOff;
@@ -1156,18 +1286,7 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
       const rowOff1 = r1 * nx;
       const rowNear = rr * nx;
       const pyOff = py * tileSize;
-
-      let hr0 = 0, hr1 = 0, hfr = 0, hRow0 = 0, hRow1 = 0, hRowNear = 0;
-      if (hrBuf) {
-        const hrRaw = (latMax - lat) * hrRScale - hrROff;
-        const hr = hrRaw < 0 ? 0 : hrRaw > hrNy - 1 ? hrNy - 1 : hrRaw;
-        hr0 = hr | 0;
-        hr1 = hr0 < hrNy - 1 ? hr0 + 1 : hr0;
-        hfr = hr - hr0;
-        hRow0 = hr0 * hrNx;
-        hRow1 = hr1 * hrNx;
-        hRowNear = Math.round(hr) * hrNx;
-      }
+      const hrCoord = hr ? (latMax - lat) * hrRScale - hrROff : 0;
 
       for (let px = 0; px < tileSize; px++) {
         const cRaw = cCoords[px];
@@ -1196,26 +1315,16 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
           ? buf[o00 + 11] * w00 + buf[o10 + 11] * w10 + buf[o01 + 11] * w01 + buf[o11 + 11] * w11
           : 0;
 
-        let sl, asp;
-        if (hrBuf) {
-          const hcRaw = hcCoords[px];
-          const hc = hcRaw < 0 ? 0 : hcRaw > hrNx - 1 ? hrNx - 1 : hcRaw;
-          const hc0 = hc | 0;
-          const hc1 = hc0 < hrNx - 1 ? hc0 + 1 : hc0;
-          const hfc = hc - hc0;
-          const hw00 = (1 - hfr) * (1 - hfc);
-          const hw10 = hfr * (1 - hfc);
-          const hw01 = (1 - hfr) * hfc;
-          const hw11 = hfr * hfc;
-          const ho00 = (hRow0 + hc0) * 2;
-          const ho10 = (hRow1 + hc0) * 2;
-          const ho01 = (hRow0 + hc1) * 2;
-          const ho11 = (hRow1 + hc1) * 2;
-          sl = hrBuf[ho00] * hw00 + hrBuf[ho10] * hw10 + hrBuf[ho01] * hw01 + hrBuf[ho11] * hw11;
-          if (sl < 30.0 && (!regHasRunout || runoutAlpha < 24.0)) continue;
-          const hoNear = (hRowNear + Math.round(hc)) * 2;
-          asp = bilerpAspect(hrBuf, ho00, ho10, ho01, ho11, hoNear, hw00, hw10, hw01, hw11, 1);
-        } else {
+        let sl = -1, asp = -1;
+        if (hr) {
+          const hcCoord = hcCoords[px];
+          sl = sampleHrSlope(hr, hrCoord, hcCoord);
+          if (sl >= 0) {
+            if (sl < 30.0 && (!regHasRunout || runoutAlpha < 24.0)) continue;
+            asp = sampleHrAspect(hr, hrCoord, hcCoord);
+          }
+        }
+        if (sl < 0 || asp < 0) {
           sl = buf[o00 + 2] * w00 + buf[o10 + 2] * w10 + buf[o01 + 2] * w01 + buf[o11 + 2] * w11;
           if (sl < 30.0 && (!regHasRunout || runoutAlpha < 24.0)) continue;
           asp = bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, 3);
@@ -1249,15 +1358,7 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
           continue;
         }
 
-        const mw00 = buf[o00 + 5] === mIdx ? w00 : 0;
-        const mw10 = buf[o10 + 5] === mIdx ? w10 : 0;
-        const mw01 = buf[o01 + 5] === mIdx ? w01 : 0;
-        const mw11 = buf[o11 + 5] === mIdx ? w11 : 0;
-        const mwSum = mw00 + mw10 + mw01 + mw11;
-        const p9Raw = mwSum > 1e-6
-          ? (buf[o00 + pOff] * mw00 + buf[o10 + pOff] * mw10 + buf[o01 + pOff] * mw01 + buf[o11 + pOff] * mw11) / mwSum
-          : buf[oNear + pOff];
-        const p9 = p9Raw / 500.0;
+        const p9 = sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, mIdx, pOff, w00, w10, w01, w11, o00, o10, o01, o11, oNear) / 500.0;
         const forestPct = stride >= 12
           ? buf[o00 + 10] * w00 + buf[o10 + 10] * w10 + buf[o01 + 10] * w01 + buf[o11 + 10] * w11
           : 0;
@@ -1371,6 +1472,10 @@ module.exports = {
   computePixelLiveRisk,
   computeLiveBaseRefTable,
   liveBaseRefProb,
+  parseHrGrid,
+  sampleHrSlope,
+  sampleHrAspect,
+  sampleModelBicubicU8,
   bilerpAspect,
   d3RefProb,
 };

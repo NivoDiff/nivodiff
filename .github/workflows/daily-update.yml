@@ -64,7 +64,7 @@ jobs:
             data/raw/live_meteo
             data/processed/live_snowpack
             webapp/data/*_hr.bin
-          key: nivodiff-terrain-v2
+          key: nivodiff-terrain-v3
 
       - name: Download calibrated checkpoint & DEM if needed
         id: ckpt_setup
