@@ -219,7 +219,7 @@ def compute_recent_meteo_summary(df_meteo: pd.DataFrame, target_date: dt.date) -
 
 
 def load_hybrid_live_bundle(ckpt_path: Path):
-    """Load the calibrated NivoDiff v4 + Hybrid (B4, B8, B9) + empirical calibrators bundle."""
+    """Load a calibrated NivoDiff (v2/v3/v4) HybridLiveBundle and its empirical Platt calibrators."""
     from nivodiff.eval.calibration import PlattCalibrator
     from nivodiff.models.hybrid import HybridLiveBundle
 
@@ -243,12 +243,22 @@ def load_hybrid_live_bundle(ckpt_path: Path):
     model.eval()
     b8_cal = PlattCalibrator.from_dict(ckpt["b8_calibrator"]) if ckpt.get("b8_calibrator") else None
     b9_cal = PlattCalibrator.from_dict(ckpt["b9_calibrator"]) if ckpt.get("b9_calibrator") else None
+    w8_st = ckpt.get("b8_weight_skitour")
+    w9_st = ckpt.get("b9_weight_skitour")
+    pr_c2c = ckpt.get("prior_logit_c2c")
+    pr_st = ckpt.get("prior_logit_skitour")
     return HybridLiveBundle(
         b4_model=model,
         scaler_mean=np.asarray(ckpt["scaler_mean"], dtype=np.float32),
         scaler_scale=np.asarray(ckpt["scaler_scale"], dtype=np.float32),
         b8_gbdt=ckpt.get("b8_gbdt"),
         b9_gbdt=ckpt.get("b9_gbdt"),
+        b8_gbdt_skitour=ckpt.get("b8_gbdt_skitour"),
+        b9_gbdt_skitour=ckpt.get("b9_gbdt_skitour"),
+        b8_weight_skitour=0.0 if w8_st is None else float(w8_st),
+        b9_weight_skitour=0.0 if w9_st is None else float(w9_st),
+        prior_logit_c2c=-2.0708 if pr_c2c is None else float(pr_c2c),
+        prior_logit_skitour=-3.5418 if pr_st is None else float(pr_st),
         uses_native_stability=bool(ckpt.get("uses_native_stability", False)),
         uses_surface_kinematics=bool(ckpt.get("uses_surface_kinematics", False)),
         uses_weac3=bool(ckpt.get("uses_weac3", False)),

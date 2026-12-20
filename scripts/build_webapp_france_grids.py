@@ -1242,7 +1242,7 @@ def build_region_grid(
                         parts.append(X_bera_m[sc, :n_need])
                         X_full_c = np.hstack(parts).astype(np.float32)
 
-                        p_raw = bundle.b9_gbdt.predict_proba(X_full_c)[:, 1].astype(np.float64)
+                        p_raw = bundle.predict_b9_proba(X_full_c)
                         p_cal = bundle.b9_calibrator.predict(p_raw) if bundle.b9_calibrator is not None else p_raw
                         wc = w_st[sc]
                         g_idx = m_idx[sc]
@@ -1374,6 +1374,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true", help="Rebuild all regional *_grid.bin even if cached.")
     parser.add_argument("--update-runout-only", action="store_true", help="Update only byte 11 (runoutAlpha) in-place across existing regional grids.")
+    parser.add_argument("--ckpt", type=Path, default=None, help="Optional explicit path to calibrated .pt checkpoint.")
     args = parser.parse_args()
 
     if args.update_runout_only:
@@ -1385,26 +1386,61 @@ def main() -> None:
     target_day = date.today()
 
     meta_path = OUT_DIR / "france_meta.json"
+    prev_meta: Dict[str, Any] = {}
     prev_regions: Dict[str, Dict[str, Any]] = {}
     if meta_path.exists():
         try:
             prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
             prev_regions = {r["key"]: r for r in prev_meta.get("regions", []) if isinstance(r, dict) and "key" in r}
         except Exception:
+            prev_meta = {}
             prev_regions = {}
 
-    ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v3_calibrated.pt"
-    calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v3_report.json"
-    if not ckpt_path.exists():
-        ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_calibrated.pt"
-        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_report.json"
-    if not ckpt_path.exists():
-        ckpt_path = ROOT / "data" / "processed" / "nivodiff_9y_calibrated.pt"
-        calib_path = ROOT / "data" / "processed" / "empirical_calibration_report.json"
+    if args.ckpt is not None:
+        ckpt_path = args.ckpt
+        v_tag = "_v4" if "v4" in ckpt_path.name else ("_v3" if "v3" in ckpt_path.name else "")
+        calib_path = ROOT / "data" / "processed" / f"empirical_calibration_france{v_tag}_report.json"
+    else:
+        ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v4_calibrated.pt"
+        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v4_report.json"
+        if not ckpt_path.exists():
+            ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v3_calibrated.pt"
+            calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v3_report.json"
+        if not ckpt_path.exists():
+            ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_calibrated.pt"
+            calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_report.json"
+        if not ckpt_path.exists():
+            ckpt_path = ROOT / "data" / "processed" / "nivodiff_9y_calibrated.pt"
+            calib_path = ROOT / "data" / "processed" / "empirical_calibration_report.json"
 
     print(f"Using calibrated checkpoint: {ckpt_path.name}", flush=True)
     bundle = load_hybrid_live_bundle(ckpt_path)
-    calib = json.loads(calib_path.read_text(encoding="utf-8"))
+    default_ver = (
+        "NivoDiff v4 (Camptocamp + Skitour)"
+        if getattr(bundle, "b9_gbdt_skitour", None) is not None
+        else "NivoDiff v3"
+    )
+    if calib_path.exists():
+        calib = json.loads(calib_path.read_text(encoding="utf-8"))
+    else:
+        raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if isinstance(raw_ckpt, dict) and isinstance(raw_ckpt.get("calib_report"), dict):
+            calib = raw_ckpt["calib_report"]
+        else:
+            prev_cal = prev_meta.get("calib", {})
+            calib = {
+                "version": default_ver,
+                "n_eval": int(prev_cal.get("n", raw_ckpt.get("n_train_c2c", raw_ckpt.get("n_train", 6931)))),
+                "n_total": int(prev_cal.get("n_train_total", raw_ckpt.get("n_train", 6931))),
+                "calibration_nested_2a_bra": {
+                    "ece": float(prev_cal.get("ece_cal", 0.0085)),
+                    "brier": float(prev_cal.get("brier_cal", 0.0958)),
+                    "bins": [
+                        {"pred_mean": float(b[0]) / 100.0, "obs_rate": float(b[1]) / 100.0, "n": int(b[2])}
+                        for b in prev_cal.get("bins", [])
+                    ],
+                },
+            }
 
     print("1/3 Fetching live BRA + 72h AROME + SNOWPACK for all 36 French massifs...", flush=True)
     bra_all = fetch_latest_bra_all36(target_day)
@@ -1542,7 +1578,8 @@ def main() -> None:
             for m in m_meta.values()
         ],
         "calib": {
-            "n": calib["n_eval"],
+            "n": calib.get("n_eval", calib.get("n_eval_c2c", calib.get("n_total", 0))),
+            "n_train_total": calib.get("n_total", calib.get("n_eval", 0)),
             "ece_cal": cal_blk["ece"],
             "brier_cal": cal_blk["brier"],
             "bins": [

@@ -128,9 +128,16 @@ function massifSplitBand(m, zElev, lat, lon) {
   return 0;
 }
 
+const LIVE_Z_MIN = 1200;
+const LIVE_Z_STEP = 200;
+const LIVE_Z_BINS = 7; // [1200-1400, 1400-1600, 1600-1800, 1800-2000, 2000-2200, 2200-2400, 2400+]
+
 /**
- * Compute pixel-mean geographic midpoints (lat_mid, lon_mid) and empirical median baseline pBase
- * per (massifIndex, splitBand) at startup.
+ * Compute pixel-mean geographic midpoints (lat_mid, lon_mid) and elevation-stratified
+ * empirical median baseline pBase per (massifIndex, splitBand, zBin) at startup.
+ * Stratifying by 200 m elevation bins removes the GBDT's tour-level elevation_max step
+ * (~2150 m) so live local danger stays anchored to the official BRA altitude split without
+ * bare-valley inflation (+0.7..+1.0 in Pyrenees) or mid-band deflation (-1.0 in Mont-Blanc).
  */
 function computeLiveBaseRefTable(buf, ny, nx, stride, baseMassifs, latMax, lonMin, rScale, cScale, rOff, cOff) {
   const nMassifs = baseMassifs.length;
@@ -155,8 +162,13 @@ function computeLiveBaseRefTable(buf, ny, nx, stride, baseMassifs, latMax, lonMi
     }
   }
 
-  const hists = new Array(nMassifs * 2);
-  const counts = new Uint32Array(nMassifs * 2);
+  const nBands = nMassifs * 2;
+  const nSlots = nBands * LIVE_Z_BINS;
+  const binHists = new Array(nSlots);
+  const binCounts = new Uint32Array(nSlots);
+  const bandHists = new Array(nBands);
+  const bandCounts = new Uint32Array(nBands);
+
   for (let r = 0; r < ny; r++) {
     const lat = latMax - (r + rOff) / rScale;
     const rowOff = r * nx;
@@ -165,45 +177,112 @@ function computeLiveBaseRefTable(buf, ny, nx, stride, baseMassifs, latMax, lonMi
       const mi = buf[o + 5];
       if (mi >= nMassifs) continue;
       const z = buf[o] | (buf[o + 1] << 8);
-      if (z < 1200) continue;
+      if (z < LIVE_Z_MIN) continue;
       const lon = lonMin + (c + cOff) / cScale;
       const band = massifSplitBand(baseMassifs[mi], z, lat, lon);
-      const key = mi * 2 + band;
-      let h = hists[key];
-      if (!h) {
-        h = new Uint32Array(256);
-        hists[key] = h;
+      const bKey = mi * 2 + band;
+      const v = buf[o + 6];
+
+      let bh = bandHists[bKey];
+      if (!bh) {
+        bh = new Uint32Array(256);
+        bandHists[bKey] = bh;
       }
-      h[buf[o + 6]]++;
-      counts[key]++;
+      bh[v]++;
+      bandCounts[bKey]++;
+
+      let zb = ((z - LIVE_Z_MIN) / LIVE_Z_STEP) | 0;
+      if (zb >= LIVE_Z_BINS) zb = LIVE_Z_BINS - 1;
+      const sKey = bKey * LIVE_Z_BINS + zb;
+      let sh = binHists[sKey];
+      if (!sh) {
+        sh = new Uint32Array(256);
+        binHists[sKey] = sh;
+      }
+      sh[v]++;
+      binCounts[sKey]++;
     }
   }
-  const table = new Float64Array(nMassifs * 2);
-  for (let key = 0; key < nMassifs * 2; key++) {
-    const n = counts[key];
-    const h = hists[key];
-    if (!h || n < 50) continue;
+
+  const histMedian = (h, n) => {
     const half = n >> 1;
     let acc = 0;
     for (let v = 0; v < 256; v++) {
       acc += h[v];
-      if (acc >= half) {
-        table[key] = Math.max(0.015, Math.min(0.49, v / 500.0));
-        break;
+      if (acc >= half) return Math.max(0.015, Math.min(0.49, v / 500.0));
+    }
+    return 0;
+  };
+
+  const table = new Float64Array(nSlots);
+  for (let bKey = 0; bKey < nBands; bKey++) {
+    const baseOff = bKey * LIVE_Z_BINS;
+    let anyPopulated = false;
+    for (let zb = 0; zb < LIVE_Z_BINS; zb++) {
+      const sKey = baseOff + zb;
+      if (binHists[sKey] && binCounts[sKey] >= 40) {
+        table[sKey] = histMedian(binHists[sKey], binCounts[sKey]);
+        anyPopulated = true;
       }
     }
+    if (anyPopulated) {
+      let first = -1, last = -1;
+      for (let zb = 0; zb < LIVE_Z_BINS; zb++) {
+        if (table[baseOff + zb] > 0) {
+          if (first < 0) first = zb;
+          last = zb;
+        }
+      }
+      for (let zb = 0; zb < first; zb++) table[baseOff + zb] = table[baseOff + first];
+      for (let zb = last + 1; zb < LIVE_Z_BINS; zb++) table[baseOff + zb] = table[baseOff + last];
+      let prev = first;
+      for (let zb = first + 1; zb <= last; zb++) {
+        if (table[baseOff + zb] > 0) {
+          for (let k = prev + 1; k < zb; k++) {
+            const t = (k - prev) / (zb - prev);
+            table[baseOff + k] = table[baseOff + prev] + (table[baseOff + zb] - table[baseOff + prev]) * t;
+          }
+          prev = zb;
+        }
+      }
+    } else if (bandHists[bKey] && bandCounts[bKey] >= 5) {
+      const med = histMedian(bandHists[bKey], bandCounts[bKey]);
+      for (let zb = 0; zb < LIVE_Z_BINS; zb++) table[baseOff + zb] = med;
+    }
   }
+
+  // Only mirror across split bands when r1 === r2; when r1 !== r2, copying an r1 band's baseline
+  // into an r2 band would mis-anchor summit pixels built under a different BRA level (instead let
+  // liveBaseRefProb fall back cleanly to BERA_REF_PROB[dBase] if a split band had <5 pixels).
   for (let mi = 0; mi < nMassifs; mi++) {
-    if (table[mi * 2] === 0 && table[mi * 2 + 1] > 0) table[mi * 2] = table[mi * 2 + 1];
-    if (table[mi * 2 + 1] === 0 && table[mi * 2] > 0) table[mi * 2 + 1] = table[mi * 2];
+    const bm = baseMassifs[mi];
+    if (bm && bm.r1 != null && bm.r2 != null && bm.r1 !== bm.r2) continue;
+    const o0 = (mi * 2) * LIVE_Z_BINS;
+    const o1 = (mi * 2 + 1) * LIVE_Z_BINS;
+    if (table[o0] === 0 && table[o1] > 0) {
+      for (let zb = 0; zb < LIVE_Z_BINS; zb++) table[o0 + zb] = table[o1 + zb];
+    }
+    if (table[o1] === 0 && table[o0] > 0) {
+      for (let zb = 0; zb < LIVE_Z_BINS; zb++) table[o1 + zb] = table[o0 + zb];
+    }
   }
   return table;
 }
 
 function liveBaseRefProb(reg, mIdx, baseM, zElev, lat = null, lon = null) {
   const band = massifSplitBand(baseM, zElev, lat, lon);
-  const v = reg.pLiveRefTable ? reg.pLiveRefTable[mIdx * 2 + band] : 0;
-  if (v > 0) return v;
+  const tbl = reg.pLiveRefTable;
+  if (tbl) {
+    const baseOff = (mIdx * 2 + band) * LIVE_Z_BINS;
+    if (tbl[baseOff] > 0) {
+      const f = (zElev - (LIVE_Z_MIN + LIVE_Z_STEP * 0.5)) / LIVE_Z_STEP;
+      if (f <= 0) return tbl[baseOff];
+      if (f >= LIVE_Z_BINS - 1) return tbl[baseOff + LIVE_Z_BINS - 1];
+      const i0 = f | 0;
+      const t = f - i0;
+      return tbl[baseOff + i0] + (tbl[baseOff + i0 + 1] - tbl[baseOff + i0]) * t;
+    }
+  }
   const dBase = dangerForElevation(baseM, zElev, lat, lon);
   return BERA_REF_PROB[Math.max(1, Math.min(5, Math.round(dBase)))] || 0.114;
 }
@@ -1290,6 +1369,8 @@ module.exports = {
   forestReductionFR,
   formatSubLevel,
   computePixelLiveRisk,
+  computeLiveBaseRefTable,
+  liveBaseRefProb,
   bilerpAspect,
   d3RefProb,
 };
