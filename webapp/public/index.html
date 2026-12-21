@@ -381,6 +381,7 @@
   <div id="floating-tip" role="tooltip"></div>
 
   <script>
+    const metaFetchPromise = fetch("/api/meta", { priority: "high" });
     const qs = new URLSearchParams(window.location.search);
     const qLat = parseFloat(qs.get("lat"));
     const qLon = parseFloat(qs.get("lon"));
@@ -457,11 +458,13 @@
     let activePassages = [];
     let traceReqId = 0;
     let inspectReqId = 0;
+    let inspectController = null;
+    let traceController = null;
     const traceUndoStack = [];
     const traceRedoStack = [];
 
     function buildRiskTileUrl() {
-      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr11`;
+      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr12`;
     }
 
     function refreshRiskLayer() {
@@ -478,6 +481,9 @@
           maxZoom: 16,
           minZoom: 6,
           tileSize: 256,
+          updateWhenZooming: false,
+          updateWhenIdle: true,
+          keepBuffer: 1,
         }).addTo(map);
       }
       updateLegend();
@@ -813,6 +819,8 @@
 
     async function inspectPoint(lat, lon, showPin = true) {
       const reqId = ++inspectReqId;
+      if (inspectController) inspectController.abort();
+      inspectController = new AbortController();
       state.lastPt = { lat, lon };
       document.getElementById("sel-coords").textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
       if (showPin) {
@@ -822,7 +830,7 @@
       }
       try {
         const url = `/api/inspect?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}`;
-        const res = await fetch(url);
+        const res = await fetch(url, { priority: "high", signal: inspectController.signal });
         if (!res.ok) return;
         const data = await res.json();
         if (reqId !== inspectReqId) return;
@@ -1147,12 +1155,22 @@
     async function evaluateTrace() {
       if (state.tracePts.length < 2) return;
       const reqId = ++traceReqId;
-      const res = await fetch("/api/route", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ points: state.tracePts, scen: state.scen, group: state.group, tracked: state.tracked }),
-      });
-      const data = await res.json();
+      if (traceController) traceController.abort();
+      traceController = new AbortController();
+      let data;
+      try {
+        const res = await fetch("/api/route", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ points: state.tracePts, scen: state.scen, group: state.group, tracked: state.tracked }),
+          priority: "high",
+          signal: traceController.signal,
+        });
+        if (!res.ok) return;
+        data = await res.json();
+      } catch {
+        return;
+      }
       if (reqId !== traceReqId) return;
       if (data.outOfBounds) {
         clearRouteOverlays();
@@ -1670,14 +1688,18 @@
       return changed;
     }
 
-    // Load live BRA metadata
-    fetch("/api/meta").then((r) => r.json()).then((meta) => {
+    // Load live BRA metadata once and mount the risk tile layer with the authoritative BRA version
+    // (avoids fetching a wasted first batch of tiles with v=init before /api/meta responds).
+    metaFetchPromise.then((r) => r.json()).then((meta) => {
       if (meta.snowpack_date) state.snowpackDate = meta.snowpack_date;
-      const changed = applyBraSync(meta.braSync, meta.target_date);
+      applyBraSync(meta.braSync, meta.target_date);
       populateMassifSelect(meta.massifs);
       updateMapHint();
-      if (changed) refreshRiskLayer();
       inspectPoint(state.lastPt.lat, state.lastPt.lon, state.hasSharedPt);
+      refreshRiskLayer();
+    }).catch(() => {
+      inspectPoint(state.lastPt.lat, state.lastPt.lon, state.hasSharedPt);
+      refreshRiskLayer();
     });
 
     // Silently auto-refresh open tabs every 2 minutes when Météo-France publishes new regional BRA bulletins
@@ -1747,7 +1769,7 @@
     })();
 
     syncButtons();
-    refreshRiskLayer();
+    updateLegend();
   </script>
 </body>
 </html>

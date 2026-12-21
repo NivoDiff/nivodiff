@@ -9,6 +9,7 @@ import subprocess
 import textwrap
 
 import numpy as np
+import pytest
 import torch
 from sklearn.ensemble import HistGradientBoostingClassifier
 
@@ -741,4 +742,154 @@ def test_deep_audit_physics_terrain_and_pro_regressions(tmp_path: Path) -> None:
     )
     assert rec_unrated.risque_maxi is None and rec_unrated.risque_1 is None
     assert danger_at_from_row({"risque_maxi": -1, "risque_1": -1, "risque_2": -1, "altitude_limit": 2000}, 2200.0) == (None, False)
+
+
+def test_webapp_tile_ui_loading_invariants() -> None:
+    """Verify frontend prevents double-loading tiles at boot, avoids zoom storms, and prioritizes /api/inspect."""
+    html = (REPO_ROOT / "webapp" / "public" / "index.html").read_text(encoding="utf-8")
+    assert 'fetch("/api/meta", { priority: "high" })' in html
+    assert "updateWhenZooming: false" in html
+    assert "updateWhenIdle: true" in html
+    assert "keepBuffer: 1" in html
+    assert 'fetch(url, { priority: "high", signal: inspectController.signal })' in html
+    assert 'priority: "high",' in html and "signal: traceController.signal" in html
+    # Bottom of script must not trigger an unversioned v=init refreshRiskLayer() before /api/meta resolves
+    tail = html.split("syncButtons();")[-1]
+    assert "updateLegend();" in tail
+    assert "refreshRiskLayer();" not in tail
+
+
+@pytest.mark.skipif(
+    not (REPO_ROOT / "webapp" / "data" / "alpes_grid.bin").exists(),
+    reason="Requires local binary DEM/model grids in webapp/data/",
+)
+def test_tile_indexed4_lru_cache_and_inspect_preemption() -> None:
+    """Verify 4-bit indexed PNG format, LRU cache hit/invalidation, and /api/inspect preemption under tile burst."""
+    script = textwrap.dedent(
+        """\
+        const assert = require("assert");
+        const http = require("http");
+        const { execFile } = require("child_process");
+        const { PNG } = require("pngjs");
+        const srv = require("./server.js");
+
+        const ALLOWED = new Set([
+          "0,0,0,0",
+          "249,115,22,160",
+          "239,68,68,185",
+          "147,51,234,205",
+          "56,189,248,125",
+          "56,189,248,160",
+          "56,189,248,185",
+        ]);
+
+        const server = http.createServer(srv.app);
+        server.listen(0, "127.0.0.1", async () => {
+          try {
+            const port = server.address().port;
+            const agent = new http.Agent({ keepAlive: false, maxSockets: 64 });
+            const get = (u) => new Promise((resolve, reject) => {
+              const t0 = performance.now();
+              http.get(`http://127.0.0.1:${port}${u}`, { agent }, (r) => {
+                const ch = [];
+                r.on("data", (d) => ch.push(d));
+                r.on("end", () => resolve({
+                  ms: performance.now() - t0,
+                  status: r.statusCode,
+                  buf: Buffer.concat(ch),
+                }));
+              }).on("error", reject);
+            });
+
+            // 1. Valid 4-bit indexed PNG with exact 7-color palette & compact size (<20 KB)
+            srv.clearTileCache();
+            const tileUrl = "/api/tile/14/8464/5896.png?scen=live&group=large_unspaced&tracked=0&runout=1";
+            const r1 = await get(tileUrl);
+            assert.strictEqual(r1.status, 200);
+            assert.strictEqual(r1.buf.toString("ascii", 1, 4), "PNG");
+            assert.strictEqual(r1.buf[24], 4, "Expected 4-bit indexed PNG depth");
+            assert.strictEqual(r1.buf[25], 3, "Expected PNG indexed color type 3 (PLTE)");
+            assert(r1.buf.length < 20 * 1024, `Expected <20 KB indexed PNG, got ${r1.buf.length}`);
+            const decoded = PNG.sync.read(r1.buf);
+            assert.strictEqual(decoded.width, 256);
+            assert.strictEqual(decoded.height, 256);
+            let colored = 0;
+            for (let i = 0; i < decoded.data.length; i += 4) {
+              const key = `${decoded.data[i]},${decoded.data[i+1]},${decoded.data[i+2]},${decoded.data[i+3]}`;
+              assert(ALLOWED.has(key), `Unexpected pixel RGBA ${key}`);
+              if (decoded.data[i+3] > 0) colored++;
+            }
+            assert(colored > 1000, "Expected non-trivial steep alpine terrain in test tile");
+
+            // 2. LRU cache hit & automatic invalidation on bra.state.version change
+            assert.strictEqual(srv.getTileCacheStats().entries, 1);
+            const rHit = await get(tileUrl);
+            assert.strictEqual(Buffer.compare(r1.buf, rHit.buf), 0);
+            const oldVer = srv.bra.state.version;
+            srv.bra.state.version = oldVer + "-test-bump";
+            await get(tileUrl);
+            assert.strictEqual(srv.getTileCacheStats().entries, 1);
+            srv.bra.state.version = oldVer;
+            srv.clearTileCache();
+
+            // 3. Separate-process client: /api/inspect must preempt a 24-tile concurrent uncached burst
+            const clientCode = `
+              const http = require("http");
+              const agent = new http.Agent({ keepAlive: false, maxSockets: 64 });
+              const get = (u) => new Promise((res, rej) => {
+                const t0 = performance.now();
+                http.get("http://127.0.0.1:${port}" + u, { agent }, (r) => {
+                  r.resume();
+                  r.on("end", () => res({ ms: performance.now() - t0, status: r.statusCode }));
+                }).on("error", rej);
+              });
+              (async () => {
+                const t0 = performance.now();
+                const reqs = [];
+                for (let dx = 0; dx < 6; dx++) {
+                  for (let dy = 0; dy < 4; dy++) {
+                    reqs.push(get("/api/tile/14/" + (8462 + dx) + "/" + (5894 + dy) + ".png?scen=live&group=large_unspaced&tracked=0&runout=1"));
+                  }
+                }
+                await new Promise((r) => setTimeout(r, 150));
+                const insp = await get("/api/inspect?lat=45.15438&lon=6.14383&scen=live&group=large_unspaced&tracked=0");
+                const inspDoneAt = performance.now() - t0;
+                await Promise.all(reqs);
+                const burstWall = performance.now() - t0;
+                console.log(JSON.stringify({ inspMs: insp.ms, inspStatus: insp.status, inspDoneAt, burstWall }));
+              })().catch((e) => { console.error(e); process.exit(1); });
+            `;
+            const clientOut = await new Promise((resolve, reject) => {
+              execFile(process.execPath, ["-e", clientCode], { timeout: 20000 }, (err, stdout, stderr) => {
+                if (err) reject(new Error(stderr || err.message));
+                else resolve(stdout.trim());
+              });
+            });
+            const stats = JSON.parse(clientOut);
+            assert.strictEqual(stats.inspStatus, 200);
+            assert(stats.inspMs < 250, `/api/inspect starved behind tile burst: ${stats.inspMs.toFixed(1)} ms`);
+            assert(
+              stats.inspDoneAt < stats.burstWall - 200,
+              `/api/inspect (${stats.inspDoneAt.toFixed(0)} ms) did not finish ahead of tile burst (${stats.burstWall.toFixed(0)} ms)`
+            );
+            console.log(`OK indexed4=${(r1.buf.length/1024).toFixed(1)}KB inspect=${stats.inspMs.toFixed(1)}ms burst=${stats.burstWall.toFixed(0)}ms`);
+            server.close(() => process.exit(0));
+          } catch (err) {
+            console.error(err);
+            server.close(() => process.exit(1));
+          }
+        });
+        """
+    )
+    proc = subprocess.run(
+        ["node", "-e", script],
+        cwd=str(REPO_ROOT / "webapp"),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert "OK indexed4=" in proc.stdout
+
+
 
