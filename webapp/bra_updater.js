@@ -1028,12 +1028,16 @@ function createBraManager(baseMeta, opts = {}) {
     return state.aromeInFlight;
   }
 
-  async function refreshNow({ force = false } = {}) {
+  async function refreshNow({ force = false, waitArome = false } = {}) {
     const now = new Date();
     const nowMs = now.getTime();
     if (state.inFlight) return state.inFlight;
     // Rate-limit forced refreshes to avoid spamming Météo-France (min 30s between manual calls)
     if (force && state.lastCheckedMs > 0 && nowMs - state.lastCheckedMs < 30 * 1000) {
+      if (waitArome) {
+        const ap = triggerAromeBackground(baseMassifs.map((m) => m.key), false);
+        await Promise.race([ap, new Promise((resolve) => setTimeout(resolve, 15000))]);
+      }
       return getSyncSummary(now);
     }
     if (!force && !needsRefresh(now)) {
@@ -1115,9 +1119,13 @@ function createBraManager(baseMeta, opts = {}) {
           state.status = "fallback_baseline";
         }
 
-        // Launch 72h AROME weather refresh asynchronously — NEVER block BRA availability on Open-Meteo!
-        if (!isPartialPoll || nowMs - state.lastMeteoMs >= 30 * 60 * 1000) {
-          triggerAromeBackground(allMassifKeys, false);
+        // Launch 72h AROME weather refresh asynchronously — NEVER block web visitors on Open-Meteo!
+        // Scheduled cron calls pass waitArome=true so Cloud Run keeps CPU allocated until AROME is also persisted.
+        if (waitArome || !isPartialPoll || nowMs - state.lastMeteoMs >= 30 * 60 * 1000) {
+          const aromePromise = triggerAromeBackground(allMassifKeys, Boolean(waitArome));
+          if (waitArome) {
+            await Promise.race([aromePromise, new Promise((resolve) => setTimeout(resolve, 15000))]);
+          }
         }
       } catch (err) {
         console.warn("[BRA Sync] Refresh error:", err && err.message ? err.message : err);

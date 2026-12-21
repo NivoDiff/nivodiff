@@ -1,17 +1,24 @@
-name: Scheduled BRA Sync (16h Paris)
+name: Scheduled BRA & AROME Sync
 
-# Proactively wakes Cloud Run around Météo-France's daily 16:00 Europe/Paris
-# BRA publication window (independently of web traffic), fetches all 36 regional
-# XML bulletins, and persists the snapshot into Firestore (bra_cache/latest) so
-# every subsequent visitor gets up-to-date bulletins immediately even after scale-to-zero.
+# Proactively wakes Cloud Run independently of web traffic:
+#   - 05:30 Europe/Paris: morning AROME weather (snow/wind) + BRA check before departures
+#   - 15:55 -> 17:15 Europe/Paris: captures Météo-France's 16:00 BRA publication (including
+#     early 16:00 releases and staggered regional centres up to ~17:00)
+# Persists both the 36 BRA bulletins and AROME 72h weather into Firestore (bra_cache/latest)
+# so every visitor gets instant up-to-date data even after Cloud Run scale-to-zero.
 
 on:
   schedule:
-    # 16:05, 16:20, 16:40, 17:15 Europe/Paris in winter (UTC+1)
-    # Plus 14:10 UTC to cover 16:10 Europe/Paris in spring DST (UTC+2)
-    - cron: "10 14 * * *"
-    - cron: "5,20,40 15 * * *"
+    # 05:30 Europe/Paris in winter (UTC+1) and spring DST (UTC+2)
+    - cron: "30 3 * * *"
+    - cron: "30 4 * * *"
+    # 15:55, 16:00, 16:10, 16:25, 16:45, 17:15 Europe/Paris in winter (UTC+1)
+    - cron: "55 14 * * *"
+    - cron: "0,10,25,45 15 * * *"
     - cron: "15 16 * * *"
+    # 15:55, 16:10 Europe/Paris in spring DST (UTC+2)
+    - cron: "55 13 * * *"
+    - cron: "10 14 * * *"
   workflow_dispatch:
 
 permissions:
@@ -26,13 +33,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Trigger live BRA refresh and verify coverage
+      - name: Trigger live BRA + AROME refresh and verify Firestore persistence
         run: |
           set -euo pipefail
-          RESP=$(curl -fsS --max-time 60 -X POST "https://nivodiff.cloud.run/api/bra/refresh")
+          RESP=$(curl -fsS --max-time 60 -X POST "https://nivodiff.cloud.run/api/bra/refresh?waitArome=1")
           echo "$RESP" | jq '.braSync'
           UP=$(echo "$RESP" | jq -r '.braSync.upToDateCount // 0')
           ACT=$(echo "$RESP" | jq -r '.braSync.activeMassifCount // 0')
           EXP=$(echo "$RESP" | jq -r '.braSync.expectedValidDate // ""')
+          METEO=$(echo "$RESP" | jq -r '.braSync.lastMeteoIso // "none"')
           PERSIST=$(echo "$RESP" | jq -r '.braSync.persistedAtIso // "none"')
-          echo "BRA Sync summary: ${UP}/${ACT} massifs up-to-date for ${EXP} (persistedAt=${PERSIST})"
+          echo "Sync summary: ${UP}/${ACT} BRA up-to-date for ${EXP} | AROME=${METEO} | Firestore=${PERSIST}"

@@ -934,9 +934,10 @@ app.get("/api/bra/status", (_req, res) => {
   });
 });
 
-app.post("/api/bra/refresh", async (_req, res) => {
+app.post("/api/bra/refresh", async (req, res) => {
   await bra.hydrateFromFirestore().catch(() => {});
-  const braSync = await bra.refreshNow({ force: true });
+  const waitArome = req.query.waitArome === "1" || req.query.waitArome === "true";
+  const braSync = await bra.refreshNow({ force: true, waitArome });
   res.set("Cache-Control", "no-store");
   res.json({
     braSync,
