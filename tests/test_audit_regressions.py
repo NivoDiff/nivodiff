@@ -366,9 +366,15 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
           assert.strictEqual(tileBuf[0], 0x89);
           assert.strictEqual(tileBuf.toString("ascii", 1, 4), "PNG");
           const defInspect = await (await fetch(`${base}/api/inspect?lat=45.09273&lon=5.61470&scen=d3`)).json();
-          assert.strictEqual(defInspect.frGroup, 1, "Default /api/inspect group should be neutral FR x1");
-          const smallInspect = await (await fetch(`${base}/api/inspect?lat=45.09273&lon=5.61470&scen=d3&group=small_spaced`)).json();
-          assert.strictEqual(smallInspect.frGroup, 2, "Explicit small_spaced must remain FR x2");
+          assert.strictEqual(defInspect.frGroup, 1, "Default /api/inspect group should be neutral FR x1 (large_unspaced)");
+          const smallSpaced = await (await fetch(`${base}/api/inspect?lat=45.09273&lon=5.61470&scen=d3&group=small_spaced`)).json();
+          assert.strictEqual(smallSpaced.frGroup, 3, "small_spaced must be official Munter FR x3");
+          const smallUnspaced = await (await fetch(`${base}/api/inspect?lat=45.09273&lon=5.61470&scen=d3&group=small_unspaced`)).json();
+          assert.strictEqual(smallUnspaced.frGroup, 2, "small_unspaced must be official Munter FR x2");
+          const largeSpaced = await (await fetch(`${base}/api/inspect?lat=45.09273&lon=5.61470&scen=d3&group=large_spaced`)).json();
+          assert.strictEqual(largeSpaced.frGroup, 2, "large_spaced must be official Munter FR x2");
+          const legacyUnspaced = await (await fetch(`${base}/api/inspect?lat=45.09273&lon=5.61470&scen=d3&group=unspaced`)).json();
+          assert.strictEqual(legacyUnspaced.frGroup, 1, "Legacy ?group=unspaced must map to neutral FR x1");
         } finally {
           listener.close();
         }
@@ -441,10 +447,11 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
       assert.ok(!payloadStr.includes("203.0.113.9"));
       assert.ok(payloadStr.includes("ref_skitour_fr") && payloadStr.includes("h_13") && payloadStr.includes("mobile"));
 
-      // Neutral default group (FR x1) + visible condition reminders + backward-compat ?group=small_spaced
-      assert.ok(html.includes('id="grp-large_spaced" class="active"'), "large_spaced should be active by default");
+      // Official 4-option Werner Munter group selector with neutral FR x1 default (large_unspaced) + visible reminders
+      assert.ok(html.includes('id="grp-large_unspaced" class="active"'), "large_unspaced (FR x1) should be active by default");
+      assert.ok(html.includes('id="grp-small_unspaced"') && html.includes('id="grp-large_spaced"'), "All 4 Munter group options must be present");
       assert.ok(!html.includes('id="grp-small_spaced" class="active"'), "small_spaced must not be active by default");
-      assert.ok(html.includes('qs.get("group") : "large_spaced"'), "state.group default should be large_spaced");
+      assert.ok(html.includes('VALID_GROUPS.includes(qGroupRaw) ? qGroupRaw : "large_unspaced"'), "state.group default should be large_unspaced");
       assert.ok(html.includes('id="val-rr-cond"') && html.includes('id="route-sum-cond"') && html.includes('id="munter-factors-card"'));
 
       // Missing/synthetic massif date must never spoof latestBulletinDate / latestValidDate, and staggered offices keep polling

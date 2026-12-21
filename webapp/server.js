@@ -607,6 +607,22 @@ function forestReductionFR(forestPct) {
   return 1.0 + (forestPct - 20.0) / 45.0;
 }
 
+const VALID_GROUPS = new Set(["small_spaced", "small_unspaced", "large_spaced", "large_unspaced"]);
+
+function normalizeGroup(raw) {
+  if (raw === "unspaced") return "large_unspaced";
+  return VALID_GROUPS.has(raw) ? raw : "large_unspaced";
+}
+
+// Official Werner Munter (MRP) 3rd-class group reduction factors:
+// small (2-4) spaced -> 3, small unspaced -> 2, large (>=5) spaced -> 2, large unspaced / none -> 1 (neutral default)
+function groupReductionFR(group) {
+  const g = normalizeGroup(group);
+  if (g === "small_spaced") return 3;
+  if (g === "small_unspaced" || g === "large_spaced") return 2;
+  return 1;
+}
+
 function tile2lon(x, z) {
   return (x / Math.pow(2, z)) * 360 - 180;
 }
@@ -802,7 +818,7 @@ function samplePoint(lat, lon, scen, group, tracked) {
   const pd = MUNTER_PD[danger] || 4;
   const frSlope = continuousSlopeFR(sl);
   const frAspect = continuousAspectFR(critW);
-  const frGroup = group === "small_spaced" ? 2 : group === "unspaced" ? 0.5 : 1;
+  const frGroup = groupReductionFR(group);
   const frTrack = tracked && (danger === 2 || danger === 3) ? 1.5 : 1;
   const frForest = forestReductionFR(forestPct);
   const frTotal = frSlope * frAspect * frGroup * frTrack * frForest;
@@ -935,9 +951,7 @@ app.get("/api/inspect", (req, res) => {
     return res.status(400).json({ error: "lat and lon required" });
   }
   const scen = req.query.scen === "d3" ? "d3" : "live";
-  const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.query.group)
-    ? req.query.group
-    : "large_spaced";
+  const group = normalizeGroup(req.query.group);
   const tracked = req.query.tracked === "1" || req.query.tracked === "true";
 
   const info = samplePoint(lat, lon, scen, group, tracked);
@@ -979,9 +993,7 @@ app.post("/api/route", (req, res) => {
     pts.push([la, lo]);
   }
   const scen = req.body.scen === "d3" ? "d3" : "live";
-  const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.body.group)
-    ? req.body.group
-    : "large_spaced";
+  const group = normalizeGroup(req.body.group);
   const tracked = Boolean(req.body.tracked);
 
   const classifyPoint = (info) => {
@@ -1233,13 +1245,11 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
 
   const layer = "nivodiff";
   const isD3 = req.query.scen === "d3";
-  const group = ["small_spaced", "large_spaced", "unspaced"].includes(req.query.group)
-    ? req.query.group
-    : "large_spaced";
+  const group = normalizeGroup(req.query.group);
   const tracked = req.query.tracked === "1" || req.query.tracked === "true";
   const showRunout = req.query.runout !== "0";
 
-  const frGroup = group === "small_spaced" ? 2 : group === "unspaced" ? 0.5 : 1;
+  const frGroup = groupReductionFR(group);
   const pOff = isD3 ? 7 : 6;
 
   const baseMassifs = bra.state.baseMassifs;
@@ -1470,6 +1480,8 @@ module.exports = {
   continuousAspectFR,
   continuousSlopeFR,
   forestReductionFR,
+  normalizeGroup,
+  groupReductionFR,
   formatSubLevel,
   computePixelLiveRisk,
   computeLiveBaseRefTable,

@@ -194,7 +194,7 @@ def munter_residual_risk(
     danger_level: int,
     slope_deg: float,
     in_critical_aspect: bool,
-    group_mode: str = "small_spaced",
+    group_mode: str = "large_unspaced",
     tracked_slope: bool = False,
     p_nivodiff_emp: float | None = None,
     p_bera_ref: float | None = None,
@@ -215,9 +215,9 @@ def munter_residual_risk(
     fr_aspect = 1.0 if in_critical_aspect else 2.0
 
     if group_mode == "small_spaced":
+        fr_group = 3.0
+    elif group_mode in ("small_unspaced", "large_spaced"):
         fr_group = 2.0
-    elif group_mode == "unspaced":
-        fr_group = 0.5
     else:
         fr_group = 1.0
 

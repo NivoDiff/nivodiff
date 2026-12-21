@@ -63,13 +63,13 @@ def test_bayesian_prior_shift_and_localized_danger() -> None:
 
 
 def test_munter_residual_risk_and_nivodiff_modulation() -> None:
-    """Verify exact Werner Munter 3x3 reduction formula and Bayesian odds-ratio NivoDiff modulation."""
-    # Danger 3 (PD=8), 32 deg (FR=4), critical aspect (FR=1), small spaced group (FR=2) -> RR = 8 / 8 = 1.0 (acceptable)
+    """Verify exact Werner Munter 3x3 reduction formula (4 group options: 3/2/2/1) and Bayesian NivoDiff modulation."""
+    # Danger 3 (PD=8), 32 deg (FR=4), critical aspect (FR=1), large spaced or small unspaced (FR=2) -> RR = 8 / 8 = 1.0
     res_ok = munter_residual_risk(
         danger_level=3,
         slope_deg=32.0,
         in_critical_aspect=True,
-        group_mode="small_spaced",
+        group_mode="large_spaced",
         p_nivodiff_emp=0.155,
         p_bera_ref=0.155,
     )
@@ -79,13 +79,20 @@ def test_munter_residual_risk_and_nivodiff_modulation() -> None:
     assert res_ok["local_danger"] == 3.0
     assert res_ok["verdict_munter"] == "acceptable"
 
-    # Same slope, but NivoDiff detects 2x odds lee pocket -> RR_nivodiff = 2.0 (renoncer), local_danger = 4.0
+    # Small unspaced has identical FR=2; small spaced has FR=3 -> fr_total = 12.0, RR = 8 / 12
+    res_su = munter_residual_risk(danger_level=3, slope_deg=32.0, in_critical_aspect=True, group_mode="small_unspaced")
+    assert res_su["fr_total"] == 8.0
+    res_ss = munter_residual_risk(danger_level=3, slope_deg=32.0, in_critical_aspect=True, group_mode="small_spaced")
+    assert res_ss["fr_total"] == 12.0
+    assert res_ss["rr_munter"] == 0.67
+
+    # Same slope (FR=2), but NivoDiff detects 2x odds lee pocket -> RR_nivodiff = 2.0 (renoncer), local_danger = 4.0
     p_double = (2.0 * (0.155 / 0.845)) / (1.0 + 2.0 * (0.155 / 0.845))
     res_trap = munter_residual_risk(
         danger_level=3,
         slope_deg=32.0,
         in_critical_aspect=True,
-        group_mode="small_spaced",
+        group_mode="large_spaced",
         p_nivodiff_emp=p_double,
         p_bera_ref=0.155,
     )
@@ -94,9 +101,9 @@ def test_munter_residual_risk_and_nivodiff_modulation() -> None:
     assert abs(res_trap["local_danger"] - 4.0) < 0.02
     assert res_trap["verdict_nivodiff"] == "renoncer"
 
-    # Unspaced group on 38 deg in Danger 3 -> RR = 8 / (2 * 1 * 0.5) = 8.0 (renoncer)
-    res_bad = munter_residual_risk(danger_level=3, slope_deg=38.0, in_critical_aspect=True, group_mode="unspaced")
-    assert res_bad["rr_munter"] == 8.0
+    # Large unspaced (neutral FR=1) on 38 deg in Danger 3 -> RR = 8 / (2 * 1 * 1) = 4.0 (renoncer)
+    res_bad = munter_residual_risk(danger_level=3, slope_deg=38.0, in_critical_aspect=True, group_mode="large_unspaced")
+    assert res_bad["rr_munter"] == 4.0
     assert res_bad["verdict_munter"] == "renoncer"
 
 

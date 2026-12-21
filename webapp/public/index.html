@@ -305,11 +305,11 @@
         </div>
 
         <div class="kpi-grid-2">
-          <div class="kpi-box has-tip" data-tip="Équivalent du niveau BRA (1 à 5) adapté localement (neige, vent, orientation), hors raideur de la pente. L'échelle reste bornée entre 1 et 5 (les signes − / = / + donnent la tendance).">
+          <div class="kpi-box has-tip" data-tip="Équivalent du niveau BRA (1 à 5) adapté localement (neige, vent, orientation), hors raideur de la pente. Les sous-niveaux SLF (− / = / +, Institut suisse pour l'étude de la neige et des avalanches, Davos) précisent la tendance dans le degré.">
             <div class="muted">Risque localisé<span class="tip-q">?</span></div>
             <div style="display:flex;align-items:baseline;gap:6px;">
               <span id="val-dlocal" class="big-val mono">—</span>
-              <span id="val-sub" class="mono muted" style="font-size:12px;">—</span>
+              <span id="val-sub" class="mono muted has-tip" style="font-size:12px;border-bottom:1px dotted var(--muted);cursor:help;" data-tip="Sous-niveau de danger selon l'échelle du SLF (Institut suisse pour l'étude de la neige et des avalanches, Davos, aussi à l'origine du modèle SNOWPACK) : − bas du degré, = milieu, + haut du degré.">—</span>
             </div>
             <div id="val-mult" class="muted" style="margin-top:2px;">—</div>
           </div>
@@ -317,7 +317,7 @@
             <div class="muted">Risque résiduel (NivoDiff Munter)<span class="tip-q">?</span></div>
             <div id="val-rr-nivo" class="big-val mono">—</div>
             <div class="muted" style="margin-top:2px;">Munter seul : <strong id="val-rr-munter" class="mono" style="color:var(--fg);">—</strong></div>
-            <button type="button" id="val-rr-cond" class="cond-pill" onclick="focusMunterCard()" title="Cliquer pour modifier les facteurs de réduction Munter">Condition : Espacés (neutre, ×1)</button>
+            <button type="button" id="val-rr-cond" class="cond-pill" onclick="focusMunterCard()" title="Cliquer pour modifier les facteurs de réduction Munter">Condition : ≥ 5 serrés / aucun FR (×1)</button>
           </div>
         </div>
 
@@ -351,13 +351,14 @@
       <!-- Werner Munter Group Factors -->
       <div id="munter-factors-card" class="card" style="display:flex;flex-direction:column;gap:9px;">
         <div class="row">
-          <div class="has-tip" style="font-size:13px;font-weight:600;" data-tip="Adapte la carte à ta façon de skier (méthode Munter) : taille du groupe, espacement, pente déjà tracée et forêt.">Facteurs de réduction (Munter)<span class="tip-q">?</span></div>
+          <div class="has-tip" style="font-size:13px;font-weight:600;" data-tip="Adapte la carte à ta façon de skier selon la méthode officielle Werner Munter (3×3) : taille du groupe, distances de délestage, pente déjà tracée et forêt.">Facteurs de réduction (Munter)<span class="tip-q">?</span></div>
           <span id="fr-sum" class="mono muted has-tip" data-tip="Calcul Munter seul : potentiel de danger (PD) divisé par tes facteurs de réduction (FR).">—</span>
         </div>
-        <div class="seg seg-3">
-          <button id="grp-small_spaced" data-tip="Petit groupe (≤ 4 skieurs) qui respecte les distances de sécurité à la montée et descend un par un : divise le risque par 2." onclick="setGroup('small_spaced')">≤ 4 espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×2</span></button>
-          <button id="grp-large_spaced" class="active" data-tip="Groupe espacé (> 4 skieurs, ou choix par prudence sans bonus) : effet neutre (FR ×1)." onclick="setGroup('large_spaced')">Espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×1 (neutre)</span></button>
-          <button id="grp-unspaced" data-tip="Skieurs groupés sans espacement (poids cumulé sur la pente) : double le risque." onclick="setGroup('unspaced')">Groupés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×0.5</span></button>
+        <div class="seg seg-2">
+          <button id="grp-small_spaced" data-tip="Petit groupe (2 à 4 skieurs) qui respecte les distances de délestage (≥ 10 m à la montée, 1 par 1 à la descente) : divise le risque par 3." onclick="setGroup('small_spaced')">≤ 4 espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×3</span></button>
+          <button id="grp-small_unspaced" data-tip="Petit groupe (2 à 4 skieurs) sans distances de délestage : divise le risque par 2." onclick="setGroup('small_unspaced')">≤ 4 serrés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×2</span></button>
+          <button id="grp-large_spaced" data-tip="Grand groupe (≥ 5 skieurs) qui respecte les distances de délestage : divise le risque par 2." onclick="setGroup('large_spaced')">≥ 5 espacés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×2</span></button>
+          <button id="grp-large_unspaced" class="active" data-tip="Grand groupe (≥ 5 skieurs) sans distances, ou choix prudent sans réduction de groupe : aucun bonus (FR ×1, valeur par défaut)." onclick="setGroup('large_unspaced')">≥ 5 serrés<br/><span class="mono" style="font-size:10px;opacity:0.8;">FR ×1 (neutre)</span></button>
         </div>
         <label class="row has-tip" style="font-size:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer;" data-tip="Pente déjà très fréquentée et tracée depuis la dernière chute de neige ou épisode de vent : réduit le risque en BRA 2 ou 3.">
           <span>Itinéraire déjà très tracé <span class="muted">(×1.5 en R2–3)</span></span>
@@ -385,11 +386,13 @@
     const qLon = parseFloat(qs.get("lon"));
     const qZoom = parseInt(qs.get("z"), 10);
     const hasSharedPt = Number.isFinite(qLat) && Number.isFinite(qLon);
+    const VALID_GROUPS = ["small_spaced", "small_unspaced", "large_spaced", "large_unspaced"];
+    const qGroupRaw = qs.get("group") === "unspaced" ? "large_unspaced" : qs.get("group");
 
     const state = {
       layer: "nivodiff",
       scen: qs.get("scen") === "d3" ? "d3" : "live",
-      group: ["small_spaced", "large_spaced", "unspaced"].includes(qs.get("group")) ? qs.get("group") : "large_spaced",
+      group: VALID_GROUPS.includes(qGroupRaw) ? qGroupRaw : "large_unspaced",
       tracked: qs.get("tracked") === "1",
       showRunout: true,
       overlay: "risk",
@@ -483,7 +486,7 @@
     function updateMapHint() {
       const hint = document.getElementById("map-hint");
       if (!hint) return;
-      if (state.overlay !== "risk" || state.scen !== "live" || state.group !== "small_spaced") {
+      if (state.overlay !== "risk" || state.scen !== "live" || state.group === "large_unspaced") {
         hint.style.display = "none";
         return;
       }
@@ -493,7 +496,7 @@
       const visible = all.filter((m) => Number.isFinite(m.lat) && Number.isFinite(m.lon) && b.contains([m.lat, m.lon]));
       if (visible.length > 0 && visible.every((m) => (m.rmax || m.r1 || 1) <= 1)) {
         const names = visible.length <= 2 ? visible.map((m) => m.name).join(" / ") : "Cette zone";
-        hint.innerHTML = `<strong>${names} · BRA 1/5</strong> : en petit groupe espacé, toutes les pentes restent acceptables (transparentes). <a onclick="setGroup('unspaced')">Tester Groupés</a> · <a onclick="setScenario('d3')">Simuler Risque 3</a>`;
+        hint.innerHTML = `<strong>${names} · BRA 1/5</strong> : avec un facteur de réduction de groupe actif, les pentes restent acceptables (transparentes). <a onclick="setGroup('large_unspaced')">Tester sans FR (×1)</a> · <a onclick="setScenario('d3')">Simuler Risque 3</a>`;
         hint.style.display = "block";
       } else {
         hint.style.display = "none";
@@ -504,14 +507,19 @@
       let short, detail, isReduced = false;
       if (state.group === "small_spaced") {
         short = "≤ 4 espacés";
-        detail = "≤ 4 espacés, 1 par 1 (×2)";
+        detail = "≤ 4 espacés (FR ×3)";
         isReduced = true;
-      } else if (state.group === "unspaced") {
-        short = "Groupés";
-        detail = "Groupés (×0,5)";
+      } else if (state.group === "small_unspaced") {
+        short = "≤ 4 serrés";
+        detail = "≤ 4 serrés (FR ×2)";
+        isReduced = true;
+      } else if (state.group === "large_spaced") {
+        short = "≥ 5 espacés";
+        detail = "≥ 5 espacés (FR ×2)";
+        isReduced = true;
       } else {
-        short = "Espacés · neutre";
-        detail = "Espacés (neutre, ×1)";
+        short = "≥ 5 serrés · neutre";
+        detail = "≥ 5 serrés / aucun FR (×1)";
       }
       if (state.tracked) {
         short += " + tracé";
@@ -1262,7 +1270,7 @@
       ["live", "d3"].forEach((k) => document.getElementById(`scen-${k}`).classList.toggle("active", state.scen === k));
       ["risk", "slopes"].forEach((k) => document.getElementById(`overlay-${k}`).classList.toggle("active", state.overlay === k));
       Object.keys(BASEMAPS).forEach((k) => document.getElementById(`base-${k}`).classList.toggle("active", state.basemap === k));
-      ["small_spaced", "large_spaced", "unspaced"].forEach((k) => document.getElementById(`grp-${k}`).classList.toggle("active", state.group === k));
+      VALID_GROUPS.forEach((k) => document.getElementById(`grp-${k}`).classList.toggle("active", state.group === k));
       updateConditionReminders();
       const bt = document.getElementById("btn-trace");
       bt.classList.toggle("active", state.traceMode);
