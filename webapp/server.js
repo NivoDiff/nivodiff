@@ -3,10 +3,38 @@
 const express = require("express");
 const fs = require("fs");
 const path = require("path");
-const zlib = require("zlib");
-const { PNG } = require("pngjs");
+const { Worker } = require("worker_threads");
 const { createBraManager, dangerForElevation, snowlineForAspect } = require("./bra_updater");
 const { createStatsTracker } = require("./stats");
+const {
+  EMPTY_TILE_PNG,
+  parseHrGrid,
+  sampleHrSlope,
+  sampleHrAspect,
+  sampleModelBicubicU8,
+  bilerpAspect,
+  d3CurveAt,
+  d3RefProb,
+  compileMassifsList,
+} = require("./tile_renderer");
+
+function readFileIntoSharedBuffer(filePath) {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const { size } = fs.fstatSync(fd);
+    const sab = new SharedArrayBuffer(size);
+    const view = Buffer.from(sab);
+    let offset = 0;
+    while (offset < size) {
+      const n = fs.readSync(fd, view, offset, size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return view;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 const app = express();
 app.use(express.json({ limit: "256kb" }));
@@ -61,15 +89,6 @@ function computeD3RefCurve(buf, ny, nx, stride) {
   return curve;
 }
 
-function d3CurveAt(curve, zElev) {
-  const f = (zElev - (D3_Z_MIN + D3_Z_STEP * 0.5)) / D3_Z_STEP;
-  if (f <= 0) return curve[0];
-  if (f >= D3_Z_BINS - 1) return curve[D3_Z_BINS - 1];
-  const i0 = f | 0;
-  const t = f - i0;
-  return curve[i0] + (curve[i0 + 1] - curve[i0]) * t;
-}
-
 /**
  * Compute per-massif median D3 odds multiplier relative to the regional elevation curve so
  * Simu Risque 3 stays centered around BRA 3.0 on every massif (including shallow-pack massifs).
@@ -99,15 +118,6 @@ function computeD3MassifOddsScale(buf, ny, nx, stride, curve, nMassifs) {
     }
   }
   return scale;
-}
-
-function d3RefProb(reg, zElev, mIdx = -1) {
-  const baseP = d3CurveAt(reg.pD3Curve, zElev);
-  if (mIdx < 0 || !reg.pD3MassifScale || mIdx >= reg.pD3MassifScale.length) return baseP;
-  const s = reg.pD3MassifScale[mIdx];
-  if (s === 1.0) return baseP;
-  const odds = (baseP / (1 - baseP)) * s;
-  return Math.max(0.02, Math.min(0.49, odds / (1 + odds)));
 }
 
 function massifSplitBand(m, zElev, lat, lon) {
@@ -288,366 +298,15 @@ function liveBaseRefProb(reg, mIdx, baseM, zElev, lat = null, lon = null) {
   return BERA_REF_PROB[Math.max(1, Math.min(5, Math.round(dBase)))] || 0.114;
 }
 
-function parseHrGrid(buf, fallbackNy, fallbackNx) {
-  if (!buf || buf.length < 4) return null;
-  if (buf.length >= 24 && buf.toString("ascii", 0, 4) === "NDHR") {
-    const ny = buf.readUInt32LE(4);
-    const nx = buf.readUInt32LE(8);
-    const blockSize = buf.readUInt32LE(12);
-    const nBy = Math.ceil(ny / blockSize);
-    const nBx = Math.ceil(nx / blockSize);
-    const mapCount = nBy * nBx;
-    const mapBytes = mapCount * 4;
-    const blockMap =
-      ((buf.byteOffset + 24) & 3) === 0
-        ? new Int32Array(buf.buffer, buf.byteOffset + 24, mapCount)
-        : new Int32Array(Uint8Array.from(buf.subarray(24, 24 + mapBytes)).buffer);
-    const blockShift = Math.round(Math.log2(blockSize));
-    return {
-      buf,
-      ny,
-      nx,
-      sparse: true,
-      blockShift,
-      blockMask: blockSize - 1,
-      slotShift: blockShift * 2,
-      nBx,
-      blockMap,
-      dataOff: 24 + mapBytes,
-    };
-  }
-  return { buf, ny: fallbackNy, nx: fallbackNx, sparse: false };
-}
-
-function hrOffset(hr, r, c) {
-  const rc = r < 0 ? 0 : r >= hr.ny ? hr.ny - 1 : r;
-  const cc = c < 0 ? 0 : c >= hr.nx ? hr.nx - 1 : c;
-  if (!hr.sparse) return (rc * hr.nx + cc) << 1;
-  const slot = hr.blockMap[(rc >> hr.blockShift) * hr.nBx + (cc >> hr.blockShift)];
-  if (slot < 0) return -1;
-  return hr.dataOff + (((slot << hr.slotShift) | ((rc & hr.blockMask) << hr.blockShift) | (cc & hr.blockMask)) << 1);
-}
-
-function hrByteOr(hr, rr, cc, fb) {
-  const o = hrOffset(hr, rr, cc);
-  return o >= 0 ? hr.buf[o] : fb;
-}
-
-function cubic1D(p0, p1, p2, p3, t) {
-  return p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
-}
-
-function sampleHrSlope(hr, rCoord, cCoord) {
-  const ny = hr.ny;
-  const nx = hr.nx;
-  const r = rCoord < 0 ? 0 : rCoord > ny - 1 ? ny - 1 : rCoord;
-  const c = cCoord < 0 ? 0 : cCoord > nx - 1 ? nx - 1 : cCoord;
-  const r0 = r | 0;
-  const c0 = c | 0;
-  const b = hr.buf;
-
-  // Fast path (~85% of pixels): entire 4x4 Catmull-Rom stencil fits inside a single sparse block
-  if (hr.sparse) {
-    const mask = hr.blockMask;
-    const bs = mask + 1;
-    const lr = r0 & mask;
-    const lc = c0 & mask;
-    if (lr >= 1 && lr <= bs - 3 && lc >= 1 && lc <= bs - 3 && r0 + 2 < ny && c0 + 2 < nx) {
-      const slot = hr.blockMap[(r0 >> hr.blockShift) * hr.nBx + (c0 >> hr.blockShift)];
-      if (slot < 0) return -1;
-      const rowStep = bs << 1;
-      const o11 = hr.dataOff + (((slot << hr.slotShift) | (lr << hr.blockShift) | lc) << 1);
-      const o21 = o11 + rowStep;
-      const v11 = b[o11], v12 = b[o11 + 2], v21 = b[o21], v22 = b[o21 + 2];
-      if (v11 === v12 && v11 === v21 && v11 === v22) return v11;
-      let cMin = v11 < v12 ? v11 : v12;
-      if (v21 < cMin) cMin = v21;
-      if (v22 < cMin) cMin = v22;
-      let cMax = v11 > v12 ? v11 : v12;
-      if (v21 > cMax) cMax = v21;
-      if (v22 > cMax) cMax = v22;
-      const fr = r - r0;
-      const fc = c - c0;
-      const o01 = o11 - rowStep;
-      const o31 = o21 + rowStep;
-      const q0 = cubic1D(b[o01 - 2], b[o01], b[o01 + 2], b[o01 + 4], fc);
-      const q1 = cubic1D(b[o11 - 2], v11, v12, b[o11 + 4], fc);
-      const q2 = cubic1D(b[o21 - 2], v21, v22, b[o21 + 4], fc);
-      const q3 = cubic1D(b[o31 - 2], b[o31], b[o31 + 2], b[o31 + 4], fc);
-      const val = cubic1D(q0, q1, q2, q3, fr);
-      return val < cMin ? cMin : val > cMax ? cMax : val;
-    }
-  }
-
-  const r1 = r0 < ny - 1 ? r0 + 1 : r0;
-  const c1 = c0 < nx - 1 ? c0 + 1 : c0;
-  const o11 = hrOffset(hr, r0, c0);
-  const o12 = hrOffset(hr, r0, c1);
-  const o21 = hrOffset(hr, r1, c0);
-  const o22 = hrOffset(hr, r1, c1);
-  if (o11 < 0 || o12 < 0 || o21 < 0 || o22 < 0) return -1;
-  const v11 = b[o11], v12 = b[o12], v21 = b[o21], v22 = b[o22];
-  let cMin = v11 < v12 ? v11 : v12;
-  if (v21 < cMin) cMin = v21;
-  if (v22 < cMin) cMin = v22;
-  let cMax = v11 > v12 ? v11 : v12;
-  if (v21 > cMax) cMax = v21;
-  if (v22 > cMax) cMax = v22;
-  if (cMin === cMax) return cMin;
-
-  const fr = r - r0;
-  const fc = c - c0;
-  const rm1 = r0 > 0 ? r0 - 1 : 0;
-  const r2 = r1 < ny - 1 ? r1 + 1 : r1;
-  const cm1 = c0 > 0 ? c0 - 1 : 0;
-  const c2 = c1 < nx - 1 ? c1 + 1 : c1;
-  const q0 = cubic1D(hrByteOr(hr, rm1, cm1, v11), hrByteOr(hr, rm1, c0, v11), hrByteOr(hr, rm1, c1, v12), hrByteOr(hr, rm1, c2, v12), fc);
-  const q1 = cubic1D(hrByteOr(hr, r0, cm1, v11), v11, v12, hrByteOr(hr, r0, c2, v12), fc);
-  const q2 = cubic1D(hrByteOr(hr, r1, cm1, v21), v21, v22, hrByteOr(hr, r1, c2, v22), fc);
-  const q3 = cubic1D(hrByteOr(hr, r2, cm1, v21), hrByteOr(hr, r2, c0, v21), hrByteOr(hr, r2, c1, v22), hrByteOr(hr, r2, c2, v22), fc);
-  const val = cubic1D(q0, q1, q2, q3, fr);
-  return val < cMin ? cMin : val > cMax ? cMax : val;
-}
-
-function sampleHrAspect(hr, rCoord, cCoord) {
-  const ny = hr.ny;
-  const nx = hr.nx;
-  const r = rCoord < 0 ? 0 : rCoord > ny - 1 ? ny - 1 : rCoord;
-  const c = cCoord < 0 ? 0 : cCoord > nx - 1 ? nx - 1 : cCoord;
-  const r0 = r | 0;
-  const c0 = c | 0;
-  const fr = r - r0;
-  const fc = c - c0;
-
-  if (hr.sparse) {
-    const mask = hr.blockMask;
-    const bs = mask + 1;
-    const lr = r0 & mask;
-    const lc = c0 & mask;
-    if (lr <= bs - 2 && lc <= bs - 2 && r0 + 1 < ny && c0 + 1 < nx) {
-      const slot = hr.blockMap[(r0 >> hr.blockShift) * hr.nBx + (c0 >> hr.blockShift)];
-      if (slot < 0) return -1;
-      const rowStep = bs << 1;
-      const o00 = hr.dataOff + (((slot << hr.slotShift) | (lr << hr.blockShift) | lc) << 1);
-      const o10 = o00 + rowStep;
-      const o01 = o00 + 2;
-      const o11 = o10 + 2;
-      const oNear = o00 + (fr >= 0.5 ? rowStep : 0) + (fc >= 0.5 ? 2 : 0);
-      return bilerpAspect(
-        hr.buf, o00, o10, o01, o11, oNear,
-        (1 - fr) * (1 - fc), fr * (1 - fc), (1 - fr) * fc, fr * fc, 1
-      );
-    }
-  }
-
-  const r1 = r0 < ny - 1 ? r0 + 1 : r0;
-  const c1 = c0 < nx - 1 ? c0 + 1 : c0;
-  const o00 = hrOffset(hr, r0, c0);
-  const o10 = hrOffset(hr, r1, c0);
-  const o01 = hrOffset(hr, r0, c1);
-  const o11 = hrOffset(hr, r1, c1);
-  if (o00 < 0 || o10 < 0 || o01 < 0 || o11 < 0) return -1;
-  const oNear = hrOffset(hr, Math.round(r), Math.round(c));
-  return bilerpAspect(
-    hr.buf, o00, o10, o01, o11, oNear >= 0 ? oNear : o00,
-    (1 - fr) * (1 - fc), fr * (1 - fc), (1 - fr) * fc, fr * fc, 1
-  );
-}
-
-// Fast tile-only HR slope+aspect sampler:
-// Uses the exact clamping invariant of Catmull-Rom ([cMin, cMax]):
-//   - if cMax < 30, slope is guaranteed < 30 (skip 4x4 stencil; skip aspect if no runout)
-//   - if cMin >= 40, slope is guaranteed >= 40 so frSlope === 1.0 (skip 4x4 stencil)
-// Also shares the single sparse blockMap lookup between slope and aspect (~85-94% of pixels).
-const HR_TILE_OUT = new Float64Array(2); // [slope, aspect]
-function sampleHrForTile(hr, rCoord, cCoord, useBicubic, needRunout) {
-  const ny = hr.ny;
-  const nx = hr.nx;
-  const r = rCoord < 0 ? 0 : rCoord > ny - 1 ? ny - 1 : rCoord;
-  const c = cCoord < 0 ? 0 : cCoord > nx - 1 ? nx - 1 : cCoord;
-  const r0 = r | 0;
-  const c0 = c | 0;
-  const b = hr.buf;
-  const fr = r - r0;
-  const fc = c - c0;
-
-  if (hr.sparse) {
-    const mask = hr.blockMask;
-    const bs = mask + 1;
-    const lr = r0 & mask;
-    const lc = c0 & mask;
-    if (lr <= bs - 2 && lc <= bs - 2 && r0 + 1 < ny && c0 + 1 < nx) {
-      const slot = hr.blockMap[(r0 >> hr.blockShift) * hr.nBx + (c0 >> hr.blockShift)];
-      if (slot < 0) return false;
-      const rowStep = bs << 1;
-      const o11 = hr.dataOff + (((slot << hr.slotShift) | (lr << hr.blockShift) | lc) << 1);
-      const o21 = o11 + rowStep;
-      const v11 = b[o11], v12 = b[o11 + 2], v21 = b[o21], v22 = b[o21 + 2];
-
-      let cMin = v11 < v12 ? v11 : v12;
-      if (v21 < cMin) cMin = v21;
-      if (v22 < cMin) cMin = v22;
-      let cMax = v11 > v12 ? v11 : v12;
-      if (v21 > cMax) cMax = v21;
-      if (v22 > cMax) cMax = v22;
-
-      let sl;
-      if (cMax < 30) {
-        if (!needRunout) {
-          HR_TILE_OUT[0] = cMax;
-          HR_TILE_OUT[1] = -2; // sentinel: slope < 30 & no runout, skip pixel immediately
-          return true;
-        }
-        sl = cMax;
-      } else if (cMin >= 40 || cMin === cMax) {
-        sl = cMin;
-      } else if (!useBicubic) {
-        sl = v11 * (1 - fr) * (1 - fc) + v21 * fr * (1 - fc) + v12 * (1 - fr) * fc + v22 * fr * fc;
-      } else if (lr >= 1 && lr <= bs - 3 && lc >= 1 && lc <= bs - 3 && r0 + 2 < ny && c0 + 2 < nx) {
-        const o01 = o11 - rowStep;
-        const o31 = o21 + rowStep;
-        const q0 = cubic1D(b[o01 - 2], b[o01], b[o01 + 2], b[o01 + 4], fc);
-        const q1 = cubic1D(b[o11 - 2], v11, v12, b[o11 + 4], fc);
-        const q2 = cubic1D(b[o21 - 2], v21, v22, b[o21 + 4], fc);
-        const q3 = cubic1D(b[o31 - 2], b[o31], b[o31 + 2], b[o31 + 4], fc);
-        const val = cubic1D(q0, q1, q2, q3, fr);
-        sl = val < cMin ? cMin : val > cMax ? cMax : val;
-      } else {
-        const r1 = r0 + 1;
-        const c1 = c0 + 1;
-        const rm1 = r0 > 0 ? r0 - 1 : 0;
-        const r2 = r1 < ny - 1 ? r1 + 1 : r1;
-        const cm1 = c0 > 0 ? c0 - 1 : 0;
-        const c2 = c1 < nx - 1 ? c1 + 1 : c1;
-        const q0 = cubic1D(hrByteOr(hr, rm1, cm1, v11), hrByteOr(hr, rm1, c0, v11), hrByteOr(hr, rm1, c1, v12), hrByteOr(hr, rm1, c2, v12), fc);
-        const q1 = cubic1D(hrByteOr(hr, r0, cm1, v11), v11, v12, hrByteOr(hr, r0, c2, v12), fc);
-        const q2 = cubic1D(hrByteOr(hr, r1, cm1, v21), v21, v22, hrByteOr(hr, r1, c2, v22), fc);
-        const q3 = cubic1D(hrByteOr(hr, r2, cm1, v21), hrByteOr(hr, r2, c0, v21), hrByteOr(hr, r2, c1, v22), hrByteOr(hr, r2, c2, v22), fc);
-        const val = cubic1D(q0, q1, q2, q3, fr);
-        sl = val < cMin ? cMin : val > cMax ? cMax : val;
-      }
-
-      if (sl < 30.0 && !needRunout) {
-        HR_TILE_OUT[0] = sl;
-        HR_TILE_OUT[1] = -2;
-        return true;
-      }
-      const oNear = o11 + (fr >= 0.5 ? rowStep : 0) + (fc >= 0.5 ? 2 : 0);
-      HR_TILE_OUT[0] = sl;
-      HR_TILE_OUT[1] = bilerpAspect(
-        b, o11, o21, o11 + 2, o21 + 2, oNear,
-        (1 - fr) * (1 - fc), fr * (1 - fc), (1 - fr) * fc, fr * fc, 1
-      );
-      return true;
-    }
-  }
-
-  // Fallback for block-edge / dense HR cells
-  const r1 = r0 < ny - 1 ? r0 + 1 : r0;
-  const c1 = c0 < nx - 1 ? c0 + 1 : c0;
-  const o11 = hrOffset(hr, r0, c0);
-  const o12 = hrOffset(hr, r0, c1);
-  const o21 = hrOffset(hr, r1, c0);
-  const o22 = hrOffset(hr, r1, c1);
-  if (o11 < 0 || o12 < 0 || o21 < 0 || o22 < 0) return false;
-  const v11 = b[o11], v12 = b[o12], v21 = b[o21], v22 = b[o22];
-  let cMin = v11 < v12 ? v11 : v12;
-  if (v21 < cMin) cMin = v21;
-  if (v22 < cMin) cMin = v22;
-  let cMax = v11 > v12 ? v11 : v12;
-  if (v21 > cMax) cMax = v21;
-  if (v22 > cMax) cMax = v22;
-
-  let sl;
-  if (cMax < 30) {
-    if (!needRunout) {
-      HR_TILE_OUT[0] = cMax;
-      HR_TILE_OUT[1] = -2;
-      return true;
-    }
-    sl = cMax;
-  } else if (cMin >= 40 || cMin === cMax) {
-    sl = cMin;
-  } else if (!useBicubic) {
-    sl = v11 * (1 - fr) * (1 - fc) + v21 * fr * (1 - fc) + v12 * (1 - fr) * fc + v22 * fr * fc;
-  } else {
-    const rm1 = r0 > 0 ? r0 - 1 : 0;
-    const r2 = r1 < ny - 1 ? r1 + 1 : r1;
-    const cm1 = c0 > 0 ? c0 - 1 : 0;
-    const c2 = c1 < nx - 1 ? c1 + 1 : c1;
-    const q0 = cubic1D(hrByteOr(hr, rm1, cm1, v11), hrByteOr(hr, rm1, c0, v11), hrByteOr(hr, rm1, c1, v12), hrByteOr(hr, rm1, c2, v12), fc);
-    const q1 = cubic1D(hrByteOr(hr, r0, cm1, v11), v11, v12, hrByteOr(hr, r0, c2, v12), fc);
-    const q2 = cubic1D(hrByteOr(hr, r1, cm1, v21), v21, v22, hrByteOr(hr, r1, c2, v22), fc);
-    const q3 = cubic1D(hrByteOr(hr, r2, cm1, v21), hrByteOr(hr, r2, c0, v21), hrByteOr(hr, r2, c1, v22), hrByteOr(hr, r2, c2, v22), fc);
-    const val = cubic1D(q0, q1, q2, q3, fr);
-    sl = val < cMin ? cMin : val > cMax ? cMax : val;
-  }
-
-  if (sl < 30.0 && !needRunout) {
-    HR_TILE_OUT[0] = sl;
-    HR_TILE_OUT[1] = -2;
-    return true;
-  }
-  const oNear = hrOffset(hr, Math.round(r), Math.round(c));
-  HR_TILE_OUT[0] = sl;
-  HR_TILE_OUT[1] = bilerpAspect(
-    b, o11, o21, o12, o22, oNear >= 0 ? oNear : o11,
-    (1 - fr) * (1 - fc), fr * (1 - fc), (1 - fr) * fc, fr * fc, 1
-  );
-  return true;
-}
-
-function sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, mIdx, off, w00, w10, w01, w11, o00, o10, o01, o11, oNear) {
-  if (r0 >= 1 && r0 + 2 < ny && c0 >= 1 && c0 + 2 < nx) {
-    const rowM1 = (r0 - 1) * nx;
-    const row0 = r0 * nx;
-    const row1 = (r0 + 1) * nx;
-    const row2 = (r0 + 2) * nx;
-    const cm1 = c0 - 1, c1 = c0 + 1, c2 = c0 + 2;
-    const a00 = (rowM1 + cm1) * stride, a01 = (rowM1 + c0) * stride, a02 = (rowM1 + c1) * stride, a03 = (rowM1 + c2) * stride;
-    const a10 = (row0 + cm1) * stride,  a13 = (row0 + c2) * stride;
-    const a20 = (row1 + cm1) * stride,  a23 = (row1 + c2) * stride;
-    const a30 = (row2 + cm1) * stride,  a31 = (row2 + c0) * stride,  a32 = (row2 + c1) * stride,  a33 = (row2 + c2) * stride;
-    if (
-      buf[o00 + 5] === mIdx && buf[o01 + 5] === mIdx && buf[o10 + 5] === mIdx && buf[o11 + 5] === mIdx &&
-      buf[a00 + 5] === mIdx && buf[a01 + 5] === mIdx && buf[a02 + 5] === mIdx && buf[a03 + 5] === mIdx &&
-      buf[a10 + 5] === mIdx && buf[a13 + 5] === mIdx && buf[a20 + 5] === mIdx && buf[a23 + 5] === mIdx &&
-      buf[a30 + 5] === mIdx && buf[a31 + 5] === mIdx && buf[a32 + 5] === mIdx && buf[a33 + 5] === mIdx
-    ) {
-      const v11 = buf[o00 + off], v12 = buf[o01 + off], v21 = buf[o10 + off], v22 = buf[o11 + off];
-      let cMin = v11 < v12 ? v11 : v12;
-      if (v21 < cMin) cMin = v21;
-      if (v22 < cMin) cMin = v22;
-      let cMax = v11 > v12 ? v11 : v12;
-      if (v21 > cMax) cMax = v21;
-      if (v22 > cMax) cMax = v22;
-      if (cMin === cMax) return cMin;
-      const q0 = cubic1D(buf[a00 + off], buf[a01 + off], buf[a02 + off], buf[a03 + off], fc);
-      const q1 = cubic1D(buf[a10 + off], v11, v12, buf[a13 + off], fc);
-      const q2 = cubic1D(buf[a20 + off], v21, v22, buf[a23 + off], fc);
-      const q3 = cubic1D(buf[a30 + off], buf[a31 + off], buf[a32 + off], buf[a33 + off], fc);
-      const val = cubic1D(q0, q1, q2, q3, fr);
-      return val < cMin ? cMin : val > cMax ? cMax : val;
-    }
-  }
-  const mw00 = buf[o00 + 5] === mIdx ? w00 : 0;
-  const mw10 = buf[o10 + 5] === mIdx ? w10 : 0;
-  const mw01 = buf[o01 + 5] === mIdx ? w01 : 0;
-  const mw11 = buf[o11 + 5] === mIdx ? w11 : 0;
-  const mwSum = mw00 + mw10 + mw01 + mw11;
-  return mwSum > 1e-6
-    ? (buf[o00 + off] * mw00 + buf[o10 + off] * mw10 + buf[o01 + off] * mw01 + buf[o11 + off] * mw11) / mwSum
-    : buf[oNear + off];
-}
-
-// Load all regional binary terrain+NivoDiff grids (+ optional ~30 m sparse NDHR slope/aspect grids) into memory
+// Load all regional binary terrain+NivoDiff grids (+ optional ~30 m sparse NDHR slope/aspect grids) into SharedArrayBuffers
+// so the background tile worker thread shares the exact same memory pages with zero extra RAM copy.
 const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
   ? []
   : Array.isArray(META.regions)
   ? META.regions.map((r) => {
       const [latMin, latMax, lonMin, lonMax] = r.bounds;
       const stride = r.stride || META.stride || 12;
-      const buf = fs.readFileSync(path.join(DATA_DIR, r.file));
+      const buf = readFileIntoSharedBuffer(path.join(DATA_DIR, r.file));
       const hasPool = Number.isFinite(r.fy) && Number.isFinite(r.fx) && r.fy > 0 && r.fx > 0;
       const rScale = hasPool ? COP30_PPD / r.fy : (r.ny - 1) / (latMax - latMin);
       const cScale = hasPool ? COP30_PPD / r.fx : (r.nx - 1) / (lonMax - lonMin);
@@ -657,7 +316,7 @@ const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
       let hr = null;
       let hrRScale = 0, hrCScale = 0, hrROff = 0, hrCOff = 0;
       if (r.hr_file && fs.existsSync(path.join(DATA_DIR, r.hr_file))) {
-        hr = parseHrGrid(fs.readFileSync(path.join(DATA_DIR, r.hr_file)), r.hr_ny, r.hr_nx);
+        hr = parseHrGrid(readFileIntoSharedBuffer(path.join(DATA_DIR, r.hr_file)), r.hr_ny, r.hr_nx);
         hrRScale = COP30_PPD / r.hr_fy;
         hrCScale = COP30_PPD / r.hr_fx;
         hrROff = (r.hr_fy - 1) / (2 * r.hr_fy);
@@ -694,7 +353,7 @@ const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
   : [
       (() => {
         const stride = META.stride || 12;
-        const buf = fs.readFileSync(path.join(DATA_DIR, "alpes_nord_grid.bin"));
+        const buf = readFileIntoSharedBuffer(path.join(DATA_DIR, "alpes_nord_grid.bin"));
         const rScale = (META.ny - 1) / (META.bounds[1] - META.bounds[0]);
         const cScale = (META.nx - 1) / (META.bounds[3] - META.bounds[2]);
         const pD3Curve = computeD3RefCurve(buf, META.ny, META.nx, stride);
@@ -731,24 +390,8 @@ const D3_NORTH_SET = new Set(["N", "NE", "NW"]);
 const MUNTER_PD = { 1: 2, 2: 4, 3: 8, 4: 16, 5: 32 };
 const BERA_REF_PROB = { 1: 0.060, 2: 0.088, 3: 0.155, 4: 0.235, 5: 0.350 };
 
-// Precomputed unit-circle LUT for aspect bytes (stored as deg / 2 in 0..180)
-const SIN_A2 = new Float32Array(256);
-const COS_A2 = new Float32Array(256);
-for (let i = 0; i < 256; i++) {
-  const rad = ((i * 2) * Math.PI) / 180;
-  SIN_A2[i] = Math.sin(rad);
-  COS_A2[i] = Math.cos(rad);
-}
-
 // Automatic daily 16:00 Europe/Paris BRA + live AROME manager (zero external cron cost)
 const bra = createBraManager(META);
-
-// Precompute a 1x1 transparent PNG for out-of-bounds tiles
-const EMPTY_TILE_PNG = (() => {
-  const png = new PNG({ width: 1, height: 1 });
-  png.data[0] = 0; png.data[1] = 0; png.data[2] = 0; png.data[3] = 0;
-  return PNG.sync.write(png);
-})();
 
 function findRegion(lat, lon) {
   for (let i = 0; i < REGIONS.length; i++) {
@@ -760,43 +403,12 @@ function findRegion(lat, lon) {
   return null;
 }
 
-function bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, aspOff = 3) {
-  const a00 = buf[o00 + aspOff], a10 = buf[o10 + aspOff], a01 = buf[o01 + aspOff], a11 = buf[o11 + aspOff];
-  if (a00 === a10 && a00 === a01 && a00 === a11) return (a00 * 2) % 360;
-  const sx = SIN_A2[a00] * w00 + SIN_A2[a10] * w10 + SIN_A2[a01] * w01 + SIN_A2[a11] * w11;
-  const cx = COS_A2[a00] * w00 + COS_A2[a10] * w10 + COS_A2[a01] * w01 + COS_A2[a11] * w11;
-  if (sx * sx + cx * cx < 1e-4) return (buf[oNear + aspOff] * 2) % 360;
-  const deg = (Math.atan2(sx, cx) * 180) / Math.PI;
-  return deg < 0 ? deg + 360 : deg;
-}
-
 function azToAsp8(deg) {
   return ASPECTS_8[Math.floor((((deg % 360) + 360) % 360 + 22.5) / 45) % 8];
 }
 
-function critSetToMask(critSet) {
-  let mask = 0;
-  if (!critSet) return mask;
-  for (let i = 0; i < 8; i++) {
-    if (critSet.has(ASPECTS_8[i])) mask |= 1 << i;
-  }
-  return mask;
-}
-
-const D3_NORTH_MASK = critSetToMask(D3_NORTH_SET);
-
 // Smooth [0, 1] membership in the 8-sector BRA rose (1.0 at critical sector centers,
 // 0.0 at non-critical sector centers, linearly blended across the 45 deg transition).
-function aspectCritWeightMask(deg, mask) {
-  let d = deg % 360;
-  if (d < 0) d += 360;
-  const f = d * (1 / 45);
-  const i0 = f | 0;
-  const v0 = (mask >> (i0 & 7)) & 1;
-  const v1 = (mask >> ((i0 + 1) & 7)) & 1;
-  return v0 === v1 ? v0 : v0 + (v1 - v0) * (f - i0);
-}
-
 function aspectCritWeight(deg, critSet) {
   const f = ((((deg % 360) + 360) % 360) / 45.0);
   const i0 = f | 0;
@@ -1449,207 +1061,30 @@ app.post("/api/route", (req, res) => {
   });
 });
 
-// --- Fast 4-bit indexed PNG encoder (exact 7-color risk + runout palette) ---
-const PNG_CRC_TAB = new Uint32Array(256);
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-  PNG_CRC_TAB[n] = c >>> 0;
-}
-
-function pngCrc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = PNG_CRC_TAB[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function makePngChunk(type, payload) {
-  const out = Buffer.allocUnsafe(12 + payload.length);
-  out.writeUInt32BE(payload.length, 0);
-  out.write(type, 4, 4, "ascii");
-  payload.copy(out, 8);
-  out.writeUInt32BE(pngCrc32(out.subarray(4, 8 + payload.length)), 8 + payload.length);
-  return out;
-}
-
-const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-// Exact palette matching the risk & runout overlay RGBA values:
-// 0=transparent, 1=orange, 2=red, 3=purple, 4=runout(BRA<=2), 5=runout(BRA=3), 6=runout(BRA>=4)
-const TILE_PALETTE_RGBA = [
-  [0, 0, 0, 0],
-  [249, 115, 22, 160],
-  [239, 68, 68, 185],
-  [147, 51, 234, 205],
-  [56, 189, 248, 125],
-  [56, 189, 248, 160],
-  [56, 189, 248, 185],
-];
-const TILE_IHDR_4BIT = (() => {
-  const d = Buffer.alloc(13);
-  d.writeUInt32BE(256, 0);
-  d.writeUInt32BE(256, 4);
-  d[8] = 4; // bit depth: 4-bit indexed (2 pixels/byte)
-  d[9] = 3; // color type: indexed-color (PLTE + tRNS)
-  return makePngChunk("IHDR", d);
-})();
-const TILE_PLTE_CHUNK = (() => {
-  const d = Buffer.alloc(TILE_PALETTE_RGBA.length * 3);
-  for (let i = 0; i < TILE_PALETTE_RGBA.length; i++) {
-    d[i * 3] = TILE_PALETTE_RGBA[i][0];
-    d[i * 3 + 1] = TILE_PALETTE_RGBA[i][1];
-    d[i * 3 + 2] = TILE_PALETTE_RGBA[i][2];
-  }
-  return makePngChunk("PLTE", d);
-})();
-const TILE_TRNS_CHUNK = (() => {
-  const d = Buffer.alloc(TILE_PALETTE_RGBA.length);
-  for (let i = 0; i < TILE_PALETTE_RGBA.length; i++) d[i] = TILE_PALETTE_RGBA[i][3];
-  return makePngChunk("tRNS", d);
-})();
-const TILE_IEND_CHUNK = makePngChunk("IEND", Buffer.alloc(0));
-const TILE_PNG_HEADER = Buffer.concat([PNG_SIG, TILE_IHDR_4BIT, TILE_PLTE_CHUNK, TILE_TRNS_CHUNK]);
-
-function encodeIndexed4Png(raw4) {
-  const idat = makePngChunk("IDAT", zlib.deflateSync(raw4, { level: 1 }));
-  return Buffer.concat([TILE_PNG_HEADER, idat, TILE_IEND_CHUNK]);
-}
-
 // --- Precompiled per-massif lookup cache (rebuilt only when BRA/AROME version changes) ---
 let compiledMassifsVer = null;
 let compiledMassifsRef = null;
 let compiledMassifs = [];
 
-function compileMassifSplit(m) {
-  if (!m) {
-    return { mode: 0, alt: 0, r1: 2, r2: 2, rDef: 2, latMid: NaN, lonMid: NaN, bandMode: 0 };
-  }
-  const alt = Number(m.alt || 0);
-  const r1 = m.r1;
-  const r2 = m.r2;
-  const rDef = m.rmax ?? r1 ?? 2;
-  const latMid = m.lat_mid ?? m.lat;
-  const lonMid = m.lon_mid ?? m.lon;
-  let mode = 0;
-  let bandMode = 0;
-
-  if (r1 != null && r2 != null && r1 !== r2) {
-    if (alt > 0) {
-      const l1 = String(m.loc1 || "").toLowerCase();
-      const l2 = String(m.loc2 || "").toLowerCase();
-      const l1Above = l1.includes(">") || l1.includes("dessus");
-      const l2Below = l2.includes("<") || l2.includes("dessous");
-      mode = l1Above && l2Below ? 1 : 2;
-      bandMode = 1;
-    } else {
-      const u1 = String(m.loc1 || "").trim().toUpperCase();
-      const u2 = String(m.loc2 || "").trim().toUpperCase();
-      if (Number.isFinite(latMid)) {
-        if ((u1 === "S" || u1 === "SUD") && (u2 === "N" || u2 === "NORD")) { mode = 3; bandMode = 3; }
-        else if ((u1 === "N" || u1 === "NORD") && (u2 === "S" || u2 === "SUD")) { mode = 4; bandMode = 4; }
-      }
-      if (mode === 0 && Number.isFinite(lonMid)) {
-        if ((u1 === "E" || u1 === "EST") && (u2 === "W" || u2 === "OUEST")) { mode = 5; bandMode = 5; }
-        else if ((u1 === "W" || u1 === "OUEST") && (u2 === "E" || u2 === "EST")) { mode = 6; bandMode = 6; }
-      }
-    }
-  }
-  return { mode, alt, r1, r2, rDef, latMid, lonMid, bandMode };
-}
-
 function getCompiledMassifs() {
   const ver = bra.state.version;
   const liveRef = bra.state.liveMassifs;
   if (compiledMassifsVer === ver && compiledMassifsRef === liveRef && compiledMassifs.length === liveRef.length) {
-    return compiledMassifs;
+    return { ver, compiled: compiledMassifs };
   }
-  const baseMassifs = bra.state.baseMassifs;
-  const baseCritSets = bra.state.baseCritSets;
-  const liveCritSets = bra.state.liveCritSets;
-  const out = new Array(liveRef.length);
-  for (let i = 0; i < liveRef.length; i++) {
-    const bm = baseMassifs[i];
-    const lm = liveRef[i];
-    const baseSplit = compileMassifSplit(bm);
-    const liveSplit = compileMassifSplit(lm);
-    const baseCritFrac = bm && Array.isArray(bm.aspects) && bm.aspects.length ? bm.aspects.length / 8 : 1;
-    const liveCritFrac = lm && Array.isArray(lm.aspects) && lm.aspects.length ? lm.aspects.length / 8 : 1;
-    const zN = Number((lm && lm.snowline_n) || 0);
-    const zS = Number((lm && lm.snowline_s) || 0);
-    const hasSnow = zN > 0 || zS > 0;
-    const sn = zN > 0 ? zN : zS;
-    const ss = zS > 0 ? zS : zN;
-    const vwLive = Number((lm && lm.vw) || 0);
-    const snowLive = Number((lm && lm.snow72) || 0);
-    const meteoActive = vwLive > 4.0 && snowLive > 1.0;
-    const windFactor = meteoActive ? Math.max(0, Math.min(1, (vwLive - 4.0) / 10.0)) : 0;
-    const snowFactor = meteoActive ? Math.max(0, Math.min(1, snowLive / 30.0)) : 0;
-    const windDir = (lm && lm.wind_dir != null) ? lm.wind_dir : (bm && bm.wind_dir != null ? bm.wind_dir : 270);
-    out[i] = {
-      baseCritMask: critSetToMask(baseCritSets[i]),
-      liveCritMask: critSetToMask(liveCritSets[i]),
-      critFracShift: liveCritFrac - baseCritFrac,
-      baseSplit,
-      liveSplit,
-      hasSnow,
-      snowMid: hasSnow ? 0.5 * (sn + ss) : 0,
-      snowHalfDiff: hasSnow ? 0.5 * (sn - ss) : 0,
-      snowMin: hasSnow ? Math.min(sn, ss) : 0,
-      snowMax: hasSnow ? Math.max(sn, ss) : 0,
-      snowMinD3: hasSnow ? Math.max(900, Math.min(sn, ss) - 250) : 0,
-      snowMaxD3: hasSnow ? Math.max(900, Math.max(sn, ss) - 250) : 0,
-      meteoActive,
-      meteoCoeff: 0.22 * windFactor * snowFactor,
-      windDir,
-    };
-  }
+  compiledMassifs = compileMassifsList(
+    bra.state.baseMassifs,
+    bra.state.baseCritSets,
+    liveRef,
+    bra.state.liveCritSets
+  );
   compiledMassifsVer = ver;
   compiledMassifsRef = liveRef;
-  compiledMassifs = out;
-  return out;
+  return { ver, compiled: compiledMassifs };
 }
 
-function evalSplitDanger(sp, zElev, lat, lon) {
-  switch (sp.mode) {
-    case 1: return zElev >= sp.alt ? sp.r1 : sp.r2;
-    case 2: return zElev < sp.alt ? sp.r1 : sp.r2;
-    case 3: return lat <= sp.latMid ? sp.r1 : sp.r2;
-    case 4: return lat >= sp.latMid ? sp.r1 : sp.r2;
-    case 5: return lon >= sp.lonMid ? sp.r1 : sp.r2;
-    case 6: return lon <= sp.lonMid ? sp.r1 : sp.r2;
-    default: return sp.rDef;
-  }
-}
-
-function evalSplitBand(sp, zElev, lat, lon) {
-  switch (sp.bandMode) {
-    case 1: return zElev >= sp.alt ? 1 : 0;
-    case 3: return lat > sp.latMid ? 1 : 0;
-    case 4: return lat < sp.latMid ? 1 : 0;
-    case 5: return lon < sp.lonMid ? 1 : 0;
-    case 6: return lon > sp.lonMid ? 1 : 0;
-    default: return 0;
-  }
-}
-
-function liveBaseRefProbFast(reg, mIdx, baseSplit, zElev, lat, lon) {
-  const tbl = reg.pLiveRefTable;
-  if (tbl) {
-    const band = evalSplitBand(baseSplit, zElev, lat, lon);
-    const baseOff = (mIdx * 2 + band) * LIVE_Z_BINS;
-    if (tbl[baseOff] > 0) {
-      const f = (zElev - (LIVE_Z_MIN + LIVE_Z_STEP * 0.5)) / LIVE_Z_STEP;
-      if (f <= 0) return tbl[baseOff];
-      if (f >= LIVE_Z_BINS - 1) return tbl[baseOff + LIVE_Z_BINS - 1];
-      const i0 = f | 0;
-      return tbl[baseOff + i0] + (tbl[baseOff + i0 + 1] - tbl[baseOff + i0]) * (f - i0);
-    }
-  }
-  const dBase = evalSplitDanger(baseSplit, zElev, lat, lon);
-  return BERA_REF_PROB[Math.max(1, Math.min(5, Math.round(dBase)))] || 0.114;
-}
-
-// --- Bounded server-side LRU tile cache (24 MB ≈ 2,500–3,500 indexed PNG tiles) ---
-const TILE_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+// --- Bounded server-side LRU tile cache (20 MB ≈ 2,500–3,000 4-bit indexed PNG tiles) ---
+const TILE_CACHE_MAX_BYTES = 20 * 1024 * 1024;
 const tileCache = new Map();
 let tileCacheBytes = 0;
 let tileCacheBraVer = null;
@@ -1673,7 +1108,6 @@ function getCachedTile(key, braVer) {
   }
   const hit = tileCache.get(key);
   if (!hit) return null;
-  // O(1) LRU promotion
   tileCache.delete(key);
   tileCache.set(key, hit);
   return hit;
@@ -1701,245 +1135,90 @@ function putCachedTile(key, buf, braVer) {
   }
 }
 
-// Reusable scratch buffers (safe because tile renders execute strictly 1-at-a-time on the event loop)
-const TILE_SIZE = 256;
-const TILE_ROW_BYTES_4 = 1 + (TILE_SIZE >> 1); // 129 bytes per scanline (1 filter byte + 128 packed 4-bit bytes)
-const TILE_RAW4 = Buffer.alloc(TILE_SIZE * TILE_ROW_BYTES_4);
-const TILE_LONS = new Float64Array(TILE_SIZE);
-const TILE_CCOORDS = new Float32Array(TILE_SIZE);
-const TILE_HCCOORDS = new Float32Array(TILE_SIZE);
-const DEG2RAD = Math.PI / 180;
-
-function renderTilePng(z, x, y, activeRegions, isD3, frGroup, tracked, showRunout) {
-  const compiled = getCompiledMassifs();
-  const nMassifs = compiled.length;
-  const pOff = isD3 ? 7 : 6;
-  // Full 4x4 Catmull-Rom bicubic at z>=12 (pixel-identical); bilinear at z<=11 where 1 screen px >= 50 m
-  const useBicubic = z >= 12;
-
-  TILE_RAW4.fill(0);
-  let hasAnyPixel = false;
-  const pow2z = Math.pow(2, z);
-  const invPow2z = 1 / pow2z;
-
-  for (let px = 0; px < TILE_SIZE; px++) {
-    TILE_LONS[px] = ((x + (px + 0.5) / TILE_SIZE) * invPow2z) * 360 - 180;
-  }
-
-  for (let ri = 0; ri < activeRegions.length; ri++) {
-    const reg = activeRegions[ri];
-    const {
-      ny, nx, stride, buf, latMax, lonMin, rScale, cScale, rOff, cOff,
-      hr, hrRScale, hrCScale, hrROff, hrCOff,
-    } = reg;
-    const regHasRunout = showRunout && stride >= 12;
-    const hasForest = stride >= 12;
-
-    for (let px = 0; px < TILE_SIZE; px++) {
-      const dLon = TILE_LONS[px] - lonMin;
-      TILE_CCOORDS[px] = dLon * cScale - cOff;
-      if (hr) TILE_HCCOORDS[px] = dLon * hrCScale - hrCOff;
-    }
-
-    for (let py = 0; py < TILE_SIZE; py++) {
-      const nMerc = Math.PI - (2 * Math.PI * (y + (py + 0.5) / TILE_SIZE)) * invPow2z;
-      const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(nMerc) - Math.exp(-nMerc)));
-      const dLat = latMax - lat;
-      const rRaw = dLat * rScale - rOff;
-      if (rRaw < -0.5 || rRaw > ny - 0.5) continue;
-      const r = rRaw < 0 ? 0 : rRaw > ny - 1 ? ny - 1 : rRaw;
-
-      const r0 = r | 0;
-      const r1 = r0 < ny - 1 ? r0 + 1 : r0;
-      const fr = r - r0;
-      const rr = Math.round(r);
-      const rowOff0 = r0 * nx;
-      const rowOff1 = r1 * nx;
-      const rowNear = rr * nx;
-      const rowBase4 = py * TILE_ROW_BYTES_4 + 1;
-      const hrCoord = hr ? dLat * hrRScale - hrROff : 0;
-
-      for (let px = 0; px < TILE_SIZE; px++) {
-        const cRaw = TILE_CCOORDS[px];
-        if (cRaw < -0.5 || cRaw > nx - 0.5) continue;
-        const c = cRaw < 0 ? 0 : cRaw > nx - 1 ? nx - 1 : cRaw;
-
-        const oNear = (rowNear + Math.round(c)) * stride;
-        const mIdx = buf[oNear + 5];
-        if (mIdx === 255 || mIdx >= nMassifs) continue;
-
-        const c0 = c | 0;
-        const c1 = c0 < nx - 1 ? c0 + 1 : c0;
-        const fc = c - c0;
-
-        const o00 = (rowOff0 + c0) * stride;
-        const o10 = (rowOff1 + c0) * stride;
-        const o01 = (rowOff0 + c1) * stride;
-        const o11 = (rowOff1 + c1) * stride;
-
-        const w00 = (1 - fr) * (1 - fc);
-        const w10 = fr * (1 - fc);
-        const w01 = (1 - fr) * fc;
-        const w11 = fr * fc;
-
-        const cm = compiled[mIdx];
-        const z00 = buf[o00] | (buf[o00 + 1] << 8);
-        const z10 = buf[o10] | (buf[o10 + 1] << 8);
-        const z01 = buf[o01] | (buf[o01 + 1] << 8);
-        const z11 = buf[o11] | (buf[o11 + 1] << 8);
-        const zElev = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
-
-        if (cm.hasSnow && zElev < (isD3 ? cm.snowMinD3 : cm.snowMin)) continue;
-
-        const runoutAlpha = regHasRunout
-          ? buf[o00 + 11] * w00 + buf[o10 + 11] * w10 + buf[o01 + 11] * w01 + buf[o11 + 11] * w11
-          : 0;
-        const needRunout = regHasRunout && runoutAlpha >= 24.0;
-
-        let sl = -1;
-        let asp = -1;
-        if (hr && sampleHrForTile(hr, hrCoord, TILE_HCCOORDS[px], useBicubic, needRunout)) {
-          if (HR_TILE_OUT[1] === -2) continue;
-          sl = HR_TILE_OUT[0];
-          asp = HR_TILE_OUT[1];
-        }
-        if (sl < 0 || asp < 0) {
-          sl = buf[o00 + 2] * w00 + buf[o10 + 2] * w10 + buf[o01 + 2] * w01 + buf[o11 + 2] * w11;
-          if (sl < 30.0 && !needRunout) continue;
-          asp = bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, 3);
-        }
-
-        if (cm.hasSnow) {
-          if (isD3) {
-            if (zElev < cm.snowMaxD3) {
-              const sRaw = cm.snowMid + cm.snowHalfDiff * Math.cos(asp * DEG2RAD);
-              const sEff = sRaw > 0 ? Math.max(900, sRaw - 250) : 0;
-              if (sEff > 0 && zElev < sEff) continue;
-            }
-          } else if (zElev < cm.snowMax) {
-            const sEff = cm.snowMid + cm.snowHalfDiff * Math.cos(asp * DEG2RAD);
-            if (sEff > 0 && zElev < sEff) continue;
-          }
-        }
-
-        const dBera = isD3 ? 3 : evalSplitDanger(cm.liveSplit, zElev, lat, TILE_LONS[px]);
-
-        let palIdx = 0;
-        if (sl < 30.0) {
-          const runoutThresh = dBera >= 4 ? 24.0 : dBera >= 3 ? 26.0 : 28.0;
-          if (dBera >= 2 && runoutAlpha >= runoutThresh && ((px + py) & 7) < 2) {
-            palIdx = dBera >= 4 ? 6 : dBera >= 3 ? 5 : 4;
-          }
-        } else {
-          let critW;
-          if (isD3) {
-            const lee = -Math.cos((asp - cm.windDir) * DEG2RAD);
-            const leeW = lee <= -0.35 ? 0 : lee >= 0.05 ? 1 : (lee + 0.35) / 0.40;
-            const northW = aspectCritWeightMask(asp, D3_NORTH_MASK);
-            critW = leeW > northW ? leeW : northW;
-          } else {
-            critW = aspectCritWeightMask(asp, cm.liveCritMask);
-          }
-
-          const forestPct = hasForest
-            ? buf[o00 + 10] * w00 + buf[o10 + 10] * w10 + buf[o01 + 10] * w01 + buf[o11 + 10] * w11
-            : 0;
-
-          const pd = MUNTER_PD[dBera] || 4;
-          const frSlope = sl >= 40.0 ? 1.0 : Math.pow(2, (40.0 - sl) / 5.0);
-          const frAspect = critW === 1 ? 1.0 : critW === 0 ? 2.0 : Math.pow(2, 1.0 - critW);
-          const frTrack = tracked && (dBera === 2 || dBera === 3) ? 1.5 : 1;
-          const frForest = forestPct <= 20.0 ? 1.0 : forestPct >= 65.0 ? 2.0 : 1.0 + (forestPct - 20.0) / 45.0;
-          const rrBase = pd / (frSlope * frAspect * frGroup * frTrack * frForest);
-
-          // Exact bound shortcut: mLocal is strictly clamped to [0.45, 2.5].
-          // If rrBase * 2.5 <= 1.0, pixel is guaranteed transparent; if rrBase * 0.45 > 2.5, guaranteed purple.
-          if (rrBase * 2.5 <= 1.0) {
-            continue;
-          }
-          if (rrBase * 0.45 > 2.5) {
-            palIdx = 3;
-          } else {
-            let p9;
-            if (useBicubic) {
-              p9 = sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, mIdx, pOff, w00, w10, w01, w11, o00, o10, o01, o11, oNear) / 500.0;
-            } else {
-              const mw00 = buf[o00 + 5] === mIdx ? w00 : 0;
-              const mw10 = buf[o10 + 5] === mIdx ? w10 : 0;
-              const mw01 = buf[o01 + 5] === mIdx ? w01 : 0;
-              const mw11 = buf[o11 + 5] === mIdx ? w11 : 0;
-              const mwSum = mw00 + mw10 + mw01 + mw11;
-              p9 = (mwSum > 1e-6
-                ? (buf[o00 + pOff] * mw00 + buf[o10 + pOff] * mw10 + buf[o01 + pOff] * mw01 + buf[o11 + pOff] * mw11) / mwSum
-                : buf[oNear + pOff]) / 500.0;
-            }
-
-            let mLocal;
-            if (isD3) {
-              const pRef = d3RefProb(reg, zElev, mIdx);
-              const pc = p9 < 1e-4 ? 1e-4 : p9 > 0.999 ? 0.999 : p9;
-              mLocal = (pc / (1 - pc)) / (pRef / (1 - pRef));
-              if (mLocal < 0.45) mLocal = 0.45;
-              else if (mLocal > 2.5) mLocal = 2.5;
-            } else {
-              const pRefBaseIn = liveBaseRefProbFast(reg, mIdx, cm.baseSplit, zElev, lat, TILE_LONS[px]);
-              const pRefBase = pRefBaseIn < 0.015 ? 0.015 : pRefBaseIn > 0.49 ? 0.49 : pRefBaseIn;
-              const pc = p9 < 1e-4 ? 1e-4 : p9 > 0.999 ? 0.999 : p9;
-              const mPhys = (pc / (1 - pc)) / (pRefBase / (1 - pRefBase));
-
-              const critWBase = aspectCritWeightMask(asp, cm.baseCritMask);
-              const dCritCentered = (critW - critWBase) - cm.critFracShift;
-              const mAspect = Math.abs(dCritCentered) < 1e-6 ? 1.0 : Math.pow(1.18, dCritCentered);
-
-              let mMeteo = 1.0;
-              if (cm.meteoActive) {
-                const sx = (buf[o00 + 4] * w00 + buf[o10 + 4] * w10 + buf[o01 + 4] * w01 + buf[o11 + 4] * w11) - 40;
-                const lee = -Math.cos((asp - cm.windDir) * DEG2RAD);
-                const sxNorm = sx < -25 ? -1 : sx > 25 ? 1 : sx * 0.04;
-                let deltaLog = cm.meteoCoeff * (0.65 * lee + 0.35 * sxNorm);
-                if (deltaLog < -0.25) deltaLog = -0.25;
-                else if (deltaLog > 0.25) deltaLog = 0.25;
-                mMeteo = Math.exp(deltaLog);
-              }
-
-              mLocal = mPhys * mAspect * mMeteo;
-              if (mLocal < 0.45) mLocal = 0.45;
-              else if (mLocal > 2.5) mLocal = 2.5;
-            }
-
-            const rrNivo = rrBase * mLocal;
-            if (rrNivo > 2.5) palIdx = 3;
-            else if (rrNivo > 1.5) palIdx = 2;
-            else if (rrNivo > 1.0) palIdx = 1;
-          }
-        }
-
-        if (palIdx > 0) {
-          hasAnyPixel = true;
-          const bytePos = rowBase4 + (px >> 1);
-          if ((px & 1) === 0) {
-            TILE_RAW4[bytePos] = (TILE_RAW4[bytePos] & 0x0f) | (palIdx << 4);
-          } else {
-            TILE_RAW4[bytePos] = (TILE_RAW4[bytePos] & 0xf0) | palIdx;
-          }
-        }
-      }
-    }
-  }
-
-  return hasAnyPixel ? encodeIndexed4Png(TILE_RAW4) : EMPTY_TILE_PNG;
-}
-
-// --- Non-blocking single-tile-per-tick queue ---
-// Yields 2 ms between queued uncached tile renders so libuv completes both accept() and read()
-// for interactive /api/inspect, /api/route, and /api/meta requests without waiting for tile bursts,
-// and skips tiles aborted by zoom/pan with zero CPU cost.
+// --- Off-thread tile renderer (worker_threads + SharedArrayBuffer) ---
+// Keeps Express's main event loop 100% free in epoll_wait so /api/inspect, /api/route,
+// /api/meta, and cached tiles preempt uncached tile bursts immediately even on a 1 vCPU container.
 const tileRenderQueue = [];
 let tileQueueHead = 0;
-let tileQueueScheduled = false;
+let tileWorker = null;
+let tileWorkerSentVer = null;
+let tileWorkerSentRef = null;
+let activeTileJob = null;
+let nextTileJobId = 1;
 
-function drainTileQueue() {
-  tileQueueScheduled = false;
+function finishActiveTileJob(outBuf, err) {
+  const job = activeTileJob;
+  activeTileJob = null;
+  if (job && !job.cancelled && !job.res.destroyed && !job.res.writableEnded) {
+    if (err) {
+      job.res.status(500).end();
+    } else {
+      putCachedTile(job.cacheKey, outBuf, job.braVer);
+      job.res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${job.cacheMaxAge}` });
+      job.res.send(outBuf);
+    }
+  } else if (job && !err && outBuf) {
+    // Still cache the rendered tile even if the requester disconnected mid-render
+    putCachedTile(job.cacheKey, outBuf, job.braVer);
+  }
+  dispatchNextTileJob();
+}
+
+function getTileWorker() {
+  if (tileWorker) return tileWorker;
+  const workerRegions = REGIONS.map((reg) => ({
+    key: reg.key,
+    ny: reg.ny,
+    nx: reg.nx,
+    stride: reg.stride,
+    latMin: reg.latMin,
+    latMax: reg.latMax,
+    lonMin: reg.lonMin,
+    lonMax: reg.lonMax,
+    rScale: reg.rScale,
+    cScale: reg.cScale,
+    rOff: reg.rOff,
+    cOff: reg.cOff,
+    sab: reg.buf.buffer,
+    pD3Curve: reg.pD3Curve,
+    pD3MassifScale: reg.pD3MassifScale,
+    pLiveRefTable: reg.pLiveRefTable,
+    hrSab: reg.hr ? reg.hr.buf.buffer : null,
+    hrNy: reg.hr ? reg.hr.ny : 0,
+    hrNx: reg.hr ? reg.hr.nx : 0,
+    hrRScale: reg.hrRScale,
+    hrCScale: reg.hrCScale,
+    hrROff: reg.hrROff,
+    hrCOff: reg.hrCOff,
+  }));
+  const w = new Worker(path.join(__dirname, "tile_worker.js"), {
+    workerData: { regions: workerRegions },
+  });
+  tileWorker = w;
+  tileWorkerSentVer = null;
+  tileWorkerSentRef = null;
+  w.on("message", (msg) => {
+    if (!activeTileJob || !msg || msg.id !== activeTileJob.id) return;
+    if (msg.error) {
+      finishActiveTileJob(null, new Error(msg.error));
+    } else {
+      finishActiveTileJob(Buffer.from(msg.ab), null);
+    }
+  });
+  w.on("error", (err) => {
+    if (tileWorker === w) tileWorker = null;
+    finishActiveTileJob(null, err);
+  });
+  w.on("exit", () => {
+    if (tileWorker === w) tileWorker = null;
+    if (activeTileJob) finishActiveTileJob(null, new Error("tile worker exited"));
+  });
+  w.unref();
+  return w;
+}
+
+function dispatchNextTileJob() {
+  if (activeTileJob) return;
   while (tileQueueHead < tileRenderQueue.length) {
     const job = tileRenderQueue[tileQueueHead++];
     if (tileQueueHead >= 64 && tileQueueHead * 2 >= tileRenderQueue.length) {
@@ -1949,35 +1228,51 @@ function drainTileQueue() {
     if (job.cancelled || job.res.destroyed || job.res.writableEnded) {
       continue;
     }
-    try {
-      const braVer = bra.state.version;
-      let outBuf = getCachedTile(job.cacheKey, braVer);
-      if (!outBuf) {
-        outBuf = renderTilePng(
-          job.z, job.x, job.y, job.activeRegions, job.isD3, job.frGroup, job.tracked, job.showRunout
-        );
-        putCachedTile(job.cacheKey, outBuf, braVer);
-      }
-      if (!job.cancelled && !job.res.destroyed && !job.res.writableEnded) {
-        job.res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${job.cacheMaxAge}` });
-        job.res.send(outBuf);
-      }
-    } catch (err) {
-      if (!job.res.destroyed && !job.res.writableEnded) {
-        job.res.status(500).end();
-      }
+    const braVer = bra.state.version;
+    const hit = getCachedTile(job.cacheKey, braVer);
+    if (hit) {
+      job.res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${job.cacheMaxAge}` });
+      job.res.send(hit);
+      continue;
     }
-    // Rendered one tile — yield through setImmediate (so libuv runs poll + refreshes uv_now())
-    // and then a 3 ms timer (>1 ms integer timer quantization) so /api/inspect & /api/route
-    // reliably complete accept()+read() and preempt queued tiles.
-    if (tileQueueHead < tileRenderQueue.length) {
-      tileQueueScheduled = true;
-      setImmediate(() => setTimeout(drainTileQueue, 3));
-      return;
+
+    const w = getTileWorker();
+    w.ref();
+    const { ver, compiled } = getCompiledMassifs();
+    const needCompiled = tileWorkerSentVer !== ver || tileWorkerSentRef !== bra.state.liveMassifs;
+    if (needCompiled) {
+      tileWorkerSentVer = ver;
+      tileWorkerSentRef = bra.state.liveMassifs;
     }
+    job.id = nextTileJobId++;
+    job.braVer = ver;
+    activeTileJob = job;
+    w.postMessage({
+      type: "render",
+      id: job.id,
+      z: job.z,
+      x: job.x,
+      y: job.y,
+      regionIndices: job.regionIndices,
+      isD3: job.isD3,
+      frGroup: job.frGroup,
+      tracked: job.tracked,
+      showRunout: job.showRunout,
+      ver,
+      compiled: needCompiled ? compiled : null,
+    });
+    return;
   }
   tileRenderQueue.length = 0;
   tileQueueHead = 0;
+  if (tileWorker) tileWorker.unref();
+}
+
+function terminateTileWorker() {
+  if (!tileWorker) return Promise.resolve();
+  const w = tileWorker;
+  tileWorker = null;
+  return w.terminate().catch(() => {});
 }
 
 // On-demand Slippy Map PNG tile renderer (256x256 4-bit indexed PNG) across ALL French massifs (z=6..17)!
@@ -1996,10 +1291,14 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
   const latN = tile2lat(y, z);
   const latS = tile2lat(y + 1, z);
 
-  const activeRegions = REGIONS.filter(
-    (reg) => !(latN < reg.latMin || latS > reg.latMax || lonE < reg.lonMin || lonW > reg.lonMax)
-  );
-  if (activeRegions.length === 0) {
+  const regionIndices = [];
+  for (let i = 0; i < REGIONS.length; i++) {
+    const reg = REGIONS[i];
+    if (!(latN < reg.latMin || latS > reg.latMax || lonE < reg.lonMin || lonW > reg.lonMax)) {
+      regionIndices.push(i);
+    }
+  }
+  if (regionIndices.length === 0) {
     res.set({ "Content-Type": "image/png", "Cache-Control": "public, max-age=86400" });
     return res.send(EMPTY_TILE_PNG);
   }
@@ -2013,7 +1312,7 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
   const braVer = bra.state.version;
   const cacheKey = `${isD3 ? "d3" : braVer}|${z}/${x}/${y}|${group}|${tracked ? 1 : 0}|${showRunout ? 1 : 0}`;
 
-  // Fast path: serve cached tiles immediately without queuing
+  // Fast path: serve cached tiles immediately on main thread
   const cached = getCachedTile(cacheKey, braVer);
   if (cached) {
     res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${cacheMaxAge}` });
@@ -2021,17 +1320,26 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
   }
 
   const job = {
-    z, x, y, activeRegions, isD3, frGroup, tracked, showRunout,
-    cacheKey, cacheMaxAge, res, cancelled: false,
+    id: 0,
+    z,
+    x,
+    y,
+    regionIndices,
+    isD3,
+    frGroup,
+    tracked,
+    showRunout,
+    cacheKey,
+    cacheMaxAge,
+    braVer,
+    res,
+    cancelled: false,
   };
   res.on("close", () => {
     if (!res.writableEnded) job.cancelled = true;
   });
   tileRenderQueue.push(job);
-  if (!tileQueueScheduled) {
-    tileQueueScheduled = true;
-    setImmediate(drainTileQueue);
-  }
+  dispatchNextTileJob();
 });
 
 app.use((req, res, next) => {
@@ -2058,7 +1366,7 @@ if (require.main === module) {
   });
   const shutdown = () => {
     stats.stop();
-    stats.flush().finally(() => {
+    Promise.all([stats.flush().catch(() => {}), terminateTileWorker()]).finally(() => {
       server.close(() => process.exit(0));
     });
   };
