@@ -631,6 +631,9 @@
         );
         return;
       }
+      if (info.bra_version && state.braVersion && state.braVersion !== "init" && info.bra_version !== state.braVersion) {
+        pollBraStatusNow();
+      }
       const altVal = Number(info.bera_alt || 0);
       const hasAltSplit = info.bera_r1 != null && info.bera_r2 != null && info.bera_r1 !== info.bera_r2 && altVal > 0;
       const hasGeoSplit = !hasAltSplit && info.bera_r1 != null && info.bera_r2 != null && info.bera_r1 !== info.bera_r2 && Boolean(info.bera_loc1 || info.bera_loc2);
@@ -1559,6 +1562,29 @@
       });
     }
 
+    let fastBraPollTimer = null;
+    let fastBraPollAttempts = 0;
+
+    async function pollBraStatusNow() {
+      try {
+        const res = await fetch("/api/bra/status", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        const changed = applyBraSync(data.braSync);
+        if (changed) {
+          if (Array.isArray(data.massifs)) {
+            const merged = data.massifs.map((m) => ({ ...(MASSIF_CATALOG[m.key] || {}), ...m }));
+            populateMassifSelect(merged);
+            updateMapHint();
+          }
+          refreshRiskLayer();
+          reevaluateCurrent();
+        }
+      } catch {
+        // Ignore transient offline error
+      }
+    }
+
     function applyBraSync(braSync, fallbackDate) {
       if (!braSync) return false;
       state.expectedValidDate = braSync.expectedValidDate || "";
@@ -1569,6 +1595,7 @@
       const upN = Number(braSync.upToDateCount || 0);
       const isPartial = activeN > 0 && upN > 0 && upN < activeN;
       const isStale = braSync.upToDate === false;
+      const isSyncing = Boolean(braSync.syncInProgress) && isStale && !isPartial;
 
       let hdrLabel = shortDate ? `BRA ${shortDate}` : `BRA ${latest}`;
       let btnLabel = hdrLabel;
@@ -1576,10 +1603,30 @@
         const targetDisp = expShort || shortDate || latest;
         hdrLabel = `BRA ${targetDisp} (${upN}/${activeN} massifs)`;
         btnLabel = `BRA ${targetDisp} (${upN}/${activeN})`;
+      } else if (isSyncing) {
+        const targetDisp = expShort || shortDate || latest;
+        hdrLabel = `Synchronisation BRA ${targetDisp}…`;
+        btnLabel = `BRA ${shortDate || latest} (synchro…)`;
       } else if (isStale) {
         const baseDisp = shortDate || latest;
         hdrLabel = expShort ? `BRA ${baseDisp} (en attente ${expShort})` : `BRA ${baseDisp} (archive)`;
         btnLabel = `BRA ${baseDisp} (archive)`;
+      }
+
+      if (isSyncing && fastBraPollAttempts < 10) {
+        if (!fastBraPollTimer) {
+          fastBraPollTimer = setTimeout(() => {
+            fastBraPollTimer = null;
+            fastBraPollAttempts += 1;
+            pollBraStatusNow();
+          }, 3000);
+        }
+      } else {
+        fastBraPollAttempts = 0;
+        if (fastBraPollTimer) {
+          clearTimeout(fastBraPollTimer);
+          fastBraPollTimer = null;
+        }
       }
 
       const scenBtn = document.getElementById("scen-live");
@@ -1608,7 +1655,7 @@
         }
       }
       hdr.textContent = `${hdrLabel}${meteoTag}`;
-      hdr.style.color = isStale ? "#fbbf24" : "";
+      hdr.style.color = isStale && !isSyncing ? "#fbbf24" : "";
       const spShort = state.snowpackDate ? formatShortFrDate(state.snowpackDate) : "";
       const tipParts = [
         isPartial
@@ -1634,25 +1681,9 @@
     });
 
     // Silently auto-refresh open tabs every 2 minutes when Météo-France publishes new regional BRA bulletins
-    setInterval(async () => {
+    setInterval(() => {
       if (document.hidden) return;
-      try {
-        const res = await fetch("/api/bra/status", { cache: "no-store" });
-        if (!res.ok) return;
-        const data = await res.json();
-        const changed = applyBraSync(data.braSync);
-        if (changed) {
-          if (Array.isArray(data.massifs)) {
-            const merged = data.massifs.map((m) => ({ ...(MASSIF_CATALOG[m.key] || {}), ...m }));
-            populateMassifSelect(merged);
-            updateMapHint();
-          }
-          refreshRiskLayer();
-          reevaluateCurrent();
-        }
-      } catch {
-        // Ignore transient offline error
-      }
+      pollBraStatusNow();
     }, 2 * 60 * 1000);
 
     // Viewport-clamped floating tooltip for all [data-tip] elements (desktop hover + mobile tap)

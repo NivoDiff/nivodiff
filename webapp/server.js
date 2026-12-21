@@ -884,10 +884,11 @@ function samplePoint(lat, lon, scen, group, tracked) {
 
 app.get("/api/meta", async (req, res) => {
   stats.record("open", req);
+  await bra.hydrateFromFirestore().catch(() => {});
   if (bra.state.lastSuccessMs === 0) {
     await Promise.race([
       bra.refreshNow({ force: false }).catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 2500)),
+      new Promise((resolve) => setTimeout(resolve, 4000)),
     ]);
   } else {
     bra.maybeTriggerBackgroundRefresh();
@@ -934,6 +935,7 @@ app.get("/api/bra/status", (_req, res) => {
 });
 
 app.post("/api/bra/refresh", async (_req, res) => {
+  await bra.hydrateFromFirestore().catch(() => {});
   const braSync = await bra.refreshNow({ force: true });
   res.set("Cache-Control", "no-store");
   res.json({
@@ -1457,7 +1459,9 @@ if (require.main === module) {
     console.log(
       `NivoDiff France (${REGIONS.length} regions, ${META.massifs.length} massifs) running at http://localhost:${port}`
     );
-    bra.refreshNow({ force: false }).catch(() => {});
+    bra.hydrateFromFirestore()
+      .then(() => bra.refreshNow({ force: false }))
+      .catch(() => {});
     stats.start();
   });
   const shutdown = () => {

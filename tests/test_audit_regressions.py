@@ -487,6 +487,57 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
         assert.ok(!html.includes(': info.bera_date})'), "#sel-tag must NOT display raw issue date bera_date");
         assert.ok(!html.includes('id="btn-refresh-bra"'), "Manual BRA refresh button must be removed from UI");
         assert.ok(html.includes('fetch("/api/bra/status"'), "Open tabs should auto-poll /api/bra/status");
+        assert.ok(html.includes("braSync.syncInProgress"), "UI should show syncing state with fast retry during cold-start BRA fetch");
+
+        // Decoupled AROME + Firestore cache round-trip: slow AROME must NEVER delay BRA updates, and cold start hydrates immediately
+        {
+          const expCycle = bu.getExpectedBraCycle(new Date());
+          const staleBase = {
+            target_date: "2026-12-10",
+            massifs: [{ key: "belledonne", name: "Belledonne", r1: 2, r2: 2, rmax: 2, alt: null, date: "2026-12-09", date_validite: "2026-12-10T18:00:00", aspects: ["N"], snow72: 5, vw: 2, wind_dir: 270 }],
+          };
+          let savedSnap = null;
+          let aromeResolved = false;
+          const mgr1 = bu.createBraManager(staleBase, {
+            fetchBraFn: async () => ({
+              belledonne: {
+                r1: 2, r2: 3, rmax: 3, alt: 2000, loc1: "<2000", loc2: ">2000",
+                date: expCycle.expectedBulletinDate,
+                date_bulletin: `${expCycle.expectedBulletinDate}T16:00:00`,
+                date_validite: `${expCycle.expectedValidDate}T18:00:00`,
+                date_diffusion: `${expCycle.expectedBulletinDate}T16:02:00`,
+                aspects: ["N", "NE"],
+                accidentel: "Plaques à vent.",
+              },
+            }),
+            fetchAromeFn: () => new Promise((resolve) => {
+              const t = setTimeout(() => { aromeResolved = true; resolve({ belledonne: { snow72: 18, vw: 7, wind_dir: 240 } }); }, 1500);
+              if (t.unref) t.unref();
+            }),
+            persistSaveFn: async (snap) => { savedSnap = snap; },
+          });
+          const t0 = Date.now();
+          const sum1 = await mgr1.refreshNow({ force: true });
+          const elapsedMs = Date.now() - t0;
+          assert.ok(elapsedMs < 500, `BRA refresh must NOT wait for slow AROME (took ${elapsedMs}ms)`);
+          assert.strictEqual(aromeResolved, false, "AROME should still be running asynchronously after BRA applied");
+          assert.strictEqual(sum1.latestValidDate, expCycle.expectedValidDate);
+          assert.strictEqual(sum1.upToDate, true);
+          assert.ok(savedSnap && savedSnap.massifs.length === 1, "BRA snapshot must be persisted immediately");
+
+          // Cold start manager hydrates directly from persisted snapshot without calling Météo-France
+          let mfCalledOnColdStart = false;
+          const mgrCold = bu.createBraManager(staleBase, {
+            persistLoadFn: async () => savedSnap,
+            fetchBraFn: async () => { mfCalledOnColdStart = true; return {}; },
+          });
+          const hydrated = await mgrCold.hydrateFromFirestore();
+          assert.strictEqual(hydrated, true);
+          assert.strictEqual(mgrCold.getSyncSummary().latestValidDate, expCycle.expectedValidDate);
+          assert.strictEqual(mgrCold.getSyncSummary().upToDate, true);
+          await mgrCold.refreshNow({ force: false });
+          assert.strictEqual(mfCalledOnColdStart, false, "Hydrated up-to-date cold start must skip redundant Météo-France fetch");
+        }
 
         // Live local risk modulation must stay centered on official BRA level across aspects (no systematic +0.8..+1.0 inflation)
         if (srv) {
