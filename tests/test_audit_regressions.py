@@ -526,16 +526,37 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
           assert.strictEqual(sum1.upToDate, true);
           assert.ok(savedSnap && savedSnap.massifs.length === 1, "BRA snapshot must be persisted immediately");
 
-          // Cold start manager hydrates directly from persisted snapshot without calling Météo-France
+          // Cold start manager hydrates directly from persisted snapshot without calling Météo-France,
+          // preserves the persisted AROME lastMeteoMs (never Date.now()), and prevents concurrent
+          // maybeTriggerBackgroundRefresh() calls from firing a redundant Météo-France fetch while hydrating.
+          const oldMeteoMs = Date.now() - 40 * 60 * 1000;
+          const agedSnap = {
+            ...savedSnap,
+            meteoUpdated: true,
+            lastMeteoMs: oldMeteoMs,
+          };
           let mfCalledOnColdStart = false;
           const mgrCold = bu.createBraManager(staleBase, {
-            persistLoadFn: async () => savedSnap,
+            persistLoadFn: async () => {
+              await new Promise((r) => setTimeout(r, 40));
+              return agedSnap;
+            },
             fetchBraFn: async () => { mfCalledOnColdStart = true; return {}; },
           });
-          const hydrated = await mgrCold.hydrateFromFirestore();
+          const hydPromise = mgrCold.hydrateFromFirestore();
+          // Simulate an incoming /api/inspect arriving mid-hydration on cold start
+          mgrCold.maybeTriggerBackgroundRefresh();
+          const hydrated = await hydPromise;
+          await new Promise((r) => setTimeout(r, 20));
           assert.strictEqual(hydrated, true);
-          assert.strictEqual(mgrCold.getSyncSummary().latestValidDate, expCycle.expectedValidDate);
-          assert.strictEqual(mgrCold.getSyncSummary().upToDate, true);
+          const coldSum = mgrCold.getSyncSummary();
+          assert.strictEqual(coldSum.latestValidDate, expCycle.expectedValidDate);
+          assert.strictEqual(coldSum.upToDate, true);
+          assert.strictEqual(
+            coldSum.lastMeteoIso,
+            new Date(oldMeteoMs).toISOString(),
+            `Hydration must preserve persisted lastMeteoMs (${new Date(oldMeteoMs).toISOString()}), got ${coldSum.lastMeteoIso}`
+          );
           await mgrCold.refreshNow({ force: false });
           assert.strictEqual(mfCalledOnColdStart, false, "Hydrated up-to-date cold start must skip redundant Météo-France fetch");
         }

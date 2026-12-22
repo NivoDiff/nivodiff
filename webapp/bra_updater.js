@@ -706,6 +706,7 @@ function createBraManager(baseMeta, opts = {}) {
     inFlight: null,
     aromeInFlight: null,
     hydratePromise: null,
+    hydrateSettled: false,
   };
 
   let cachedToken = null;
@@ -795,7 +796,7 @@ function createBraManager(baseMeta, opts = {}) {
     return `${state.latestValidDate || state.latestBulletinDate || "base"}-${(h >>> 0).toString(36)}`;
   }
 
-  function applyUpdates(fetched, arome, sourceUsed) {
+  function applyUpdates(fetched, arome, sourceUsed, updateOpts = {}) {
     let appliedBra = 0;
     const hasArome = arome && Object.keys(arome).length > 0;
     state.liveMassifs = baseMassifs.map((bm, idx) => {
@@ -859,7 +860,9 @@ function createBraManager(baseMeta, opts = {}) {
     if (sourceUsed) state.source = sourceUsed;
     if (hasArome) {
       state.meteoUpdated = true;
-      state.lastMeteoMs = Date.now();
+      const ts =
+        updateOpts && Number.isFinite(updateOpts.meteoTimestampMs) ? Number(updateOpts.meteoTimestampMs) : Date.now();
+      if (ts > 0) state.lastMeteoMs = Math.max(state.lastMeteoMs, ts);
     }
     state.version = computeVersion();
     return appliedBra;
@@ -913,75 +916,91 @@ function createBraManager(baseMeta, opts = {}) {
   async function hydrateFromFirestore() {
     if (state.hydratePromise) return state.hydratePromise;
     state.hydratePromise = (async () => {
-      let snap = null;
-      if (typeof opts.persistLoadFn === "function") {
-        try {
-          snap = await opts.persistLoadFn();
-        } catch {
-          snap = null;
-        }
-      } else if (firestoreEnabled) {
-        try {
-          const token = await getFirestoreToken();
-          if (token) {
-            const ac = new AbortController();
-            const t = setTimeout(() => ac.abort(), 1500);
-            if (t.unref) t.unref();
-            try {
-              const res = await fetch(firestoreDocUrl(), {
-                headers: { Authorization: `Bearer ${token}` },
-                signal: ac.signal,
-              });
-              if (res.ok) {
-                const doc = await res.json();
-                const raw = doc && doc.fields && doc.fields.payloadJson && doc.fields.payloadJson.stringValue;
-                if (raw) snap = JSON.parse(raw);
+      try {
+        let snap = null;
+        if (typeof opts.persistLoadFn === "function") {
+          try {
+            snap = await opts.persistLoadFn();
+          } catch {
+            snap = null;
+          }
+        } else if (firestoreEnabled) {
+          try {
+            const token = await getFirestoreToken();
+            if (token) {
+              const ac = new AbortController();
+              const t = setTimeout(() => ac.abort(), 1500);
+              if (t.unref) t.unref();
+              try {
+                const res = await fetch(firestoreDocUrl(), {
+                  headers: { Authorization: `Bearer ${token}` },
+                  signal: ac.signal,
+                });
+                if (res.ok) {
+                  const doc = await res.json();
+                  const raw = doc && doc.fields && doc.fields.payloadJson && doc.fields.payloadJson.stringValue;
+                  if (raw) snap = JSON.parse(raw);
+                }
+              } finally {
+                clearTimeout(t);
               }
-            } finally {
-              clearTimeout(t);
+            }
+          } catch {
+            snap = null;
+          }
+        }
+        if (!snap || !Array.isArray(snap.massifs) || snap.massifs.length === 0) return false;
+
+        const byKey = {};
+        const metByKey = {};
+        for (const m of snap.massifs) {
+          if (m && m.key) {
+            byKey[m.key] = m;
+            if (Number.isFinite(m.snow72) && Number.isFinite(m.vw)) {
+              metByKey[m.key] = { snow72: m.snow72, vw: m.vw, wind_dir: m.wind_dir ?? null };
             }
           }
-        } catch {
-          snap = null;
         }
-      }
-      if (!snap || !Array.isArray(snap.massifs) || snap.massifs.length === 0) return false;
-
-      const byKey = {};
-      const metByKey = {};
-      for (const m of snap.massifs) {
-        if (m && m.key) {
-          byKey[m.key] = m;
-          if (Number.isFinite(m.snow72) && Number.isFinite(m.vw)) {
-            metByKey[m.key] = { snow72: m.snow72, vw: m.vw, wind_dir: m.wind_dir ?? null };
-          }
-        }
-      }
-      const savedMs = snap.savedAtIso ? Date.parse(snap.savedAtIso) : 0;
-      const applied = applyUpdates(byKey, snap.meteoUpdated ? metByKey : {}, snap.source || "firestore-cache");
-      if (snap.lastMeteoMs && Number.isFinite(snap.lastMeteoMs)) {
-        state.lastMeteoMs = Math.max(state.lastMeteoMs, Number(snap.lastMeteoMs));
-        state.meteoUpdated = true;
-      }
-      if (applied > 0) {
-        const now = new Date();
-        const cycle = getExpectedBraCycle(now);
-        const cov = computeCoverageStats(state.liveMassifs, cycle.expectedValidDate);
-        state.hydratedFromCache = true;
-        state.persistedAtIso = snap.savedAtIso || null;
-        if (cov.allUpToDate) {
-          state.lastSuccessMs = savedMs || Date.now();
-          state.lastCheckedMs = savedMs || Date.now();
-          state.lastCycleChecked = cycle.expectedValidDate;
-          state.status = "ok";
-        }
-        console.log(
-          `[BRA Cache] Hydrated ${applied} massifs from Firestore ` +
-            `(upToDate=${cov.upToDateCount}/${cov.activeMassifCount} for ${cycle.expectedValidDate}, version=${state.version})`
+        const savedMs = snap.savedAtIso ? Date.parse(snap.savedAtIso) : 0;
+        const rawSnapMeteoMs = Number(snap.lastMeteoMs);
+        const snapMeteoMs =
+          Number.isFinite(rawSnapMeteoMs) && rawSnapMeteoMs > 0
+            ? rawSnapMeteoMs
+            : snap.meteoUpdated && Number.isFinite(savedMs) && savedMs > 0
+            ? savedMs
+            : 0;
+        const applied = applyUpdates(
+          byKey,
+          snap.meteoUpdated ? metByKey : {},
+          snap.source || "firestore-cache",
+          { meteoTimestampMs: snapMeteoMs }
         );
-        return true;
+        if (snapMeteoMs > 0) {
+          state.lastMeteoMs = Math.max(state.lastMeteoMs, snapMeteoMs);
+          state.meteoUpdated = true;
+        }
+        if (applied > 0) {
+          const now = new Date();
+          const cycle = getExpectedBraCycle(now);
+          const cov = computeCoverageStats(state.liveMassifs, cycle.expectedValidDate);
+          state.hydratedFromCache = true;
+          state.persistedAtIso = snap.savedAtIso || null;
+          if (cov.allUpToDate) {
+            state.lastSuccessMs = savedMs || Date.now();
+            state.lastCheckedMs = savedMs || Date.now();
+            state.lastCycleChecked = cycle.expectedValidDate;
+            state.status = "ok";
+          }
+          console.log(
+            `[BRA Cache] Hydrated ${applied} massifs from Firestore ` +
+              `(upToDate=${cov.upToDateCount}/${cov.activeMassifCount} for ${cycle.expectedValidDate}, version=${state.version})`
+          );
+          return true;
+        }
+        return false;
+      } finally {
+        state.hydrateSettled = true;
       }
-      return false;
     })();
     return state.hydratePromise;
   }
@@ -1141,7 +1160,18 @@ function createBraManager(baseMeta, opts = {}) {
   }
 
   function maybeTriggerBackgroundRefresh() {
-    if (!state.inFlight && needsRefresh(new Date())) {
+    if (state.inFlight) return;
+    if (state.hydratePromise && !state.hydrateSettled) {
+      state.hydratePromise
+        .then(() => {
+          if (!state.inFlight && needsRefresh(new Date())) {
+            refreshNow({ force: false }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    if (needsRefresh(new Date())) {
       refreshNow({ force: false }).catch(() => {});
     }
   }
