@@ -467,7 +467,7 @@
 
     function buildRiskTileUrl() {
       const demQ = state.dem ? `&dem=${encodeURIComponent(state.dem)}` : "";
-      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}${demQ}&v=${encodeURIComponent(state.braVersion)}-fr13`;
+      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}${demQ}&v=${encodeURIComponent(state.braVersion)}-fr14`;
     }
 
     function refreshRiskLayer() {

@@ -22,10 +22,10 @@ const SPAN_DEG = 180.0 / META_NY;
 const META_SIZE = 512;
 const STEP_DEG = SPAN_DEG / META_SIZE; // Exact WGS84G level-13 pixel pitch (8.58306884765625e-5 deg)
 
-const OUT_PAD = 1; // +1 px slope/aspect overlap on each side for seamless C0 bilinear borders
-const OUT_SIZE = META_SIZE + 2 * OUT_PAD; // 514
-const RAW_PAD = OUT_PAD + 1; // +2 px raw elevation halo on each side (Horn 3x3 + bilinear overlap)
-const RAW_SIZE = META_SIZE + 2 * RAW_PAD; // 516
+const OUT_PAD = 2; // +2 px slope/aspect overlap on each side for seamless C1 clamped Catmull-Rom borders
+const OUT_SIZE = META_SIZE + 2 * OUT_PAD; // 516
+const RAW_PAD = OUT_PAD + 1; // +3 px raw elevation halo on each side (Horn 3x3 + 4x4 bicubic overlap)
+const RAW_SIZE = META_SIZE + 2 * RAW_PAD; // 518
 
 const IGN_WMS_BASE =
   "https://data.geopf.fr/wms-r/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap" +
@@ -161,6 +161,59 @@ function computeHornSlopeAspectFromBil(rawBuf, mx, my, size = META_SIZE) {
   };
 }
 
+function cubic1D(p0, p1, p2, p3, t) {
+  return p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
+}
+
+/**
+ * Clamped Catmull-Rom bicubic slope interpolation (in degrees, from 0.5-deg u8 cells).
+ * Strictly bounded within [min(s00..s11), max(s00..s11)] so steep cliffs adjacent to ridges
+ * produce smooth C1 contours with zero phantom overshoot or undershoot.
+ */
+function sampleSlopeBicubicU8(buf, outSize, r0, c0, fr, fc, s00, s10, s01, s11) {
+  if (s00 === s10 && s00 === s01 && s00 === s11) return s00 * 0.5;
+  let cMin = s00 < s01 ? s00 : s01;
+  if (s10 < cMin) cMin = s10;
+  if (s11 < cMin) cMin = s11;
+  let cMax = s00 > s01 ? s00 : s01;
+  if (s10 > cMax) cMax = s10;
+  if (s11 > cMax) cMax = s11;
+
+  if (r0 >= 1 && r0 + 2 < outSize && c0 >= 1 && c0 + 2 < outSize) {
+    const rowStep = outSize << 1;
+    const o11 = (r0 * outSize + c0) << 1;
+    const o01 = o11 - rowStep;
+    const o21 = o11 + rowStep;
+    const o31 = o21 + rowStep;
+
+    const p00 = buf[o01 - 2], p01 = buf[o01], p02 = buf[o01 + 2], p03 = buf[o01 + 4];
+    const p10 = buf[o11 - 2], p13 = buf[o11 + 4];
+    const p20 = buf[o21 - 2], p23 = buf[o21 + 4];
+    const p30 = buf[o31 - 2], p31 = buf[o31], p32 = buf[o31 + 2], p33 = buf[o31 + 4];
+
+    if (
+      p00 !== NODATA_U8 && p01 !== NODATA_U8 && p02 !== NODATA_U8 && p03 !== NODATA_U8 &&
+      p10 !== NODATA_U8 && p13 !== NODATA_U8 &&
+      p20 !== NODATA_U8 && p23 !== NODATA_U8 &&
+      p30 !== NODATA_U8 && p31 !== NODATA_U8 && p32 !== NODATA_U8 && p33 !== NODATA_U8
+    ) {
+      const q0 = cubic1D(p00, p01, p02, p03, fc);
+      const q1 = cubic1D(p10, s00, s01, p13, fc);
+      const q2 = cubic1D(p20, s10, s11, p23, fc);
+      const q3 = cubic1D(p30, p31, p32, p33, fc);
+      const val = cubic1D(q0, q1, q2, q3, fr);
+      const clamped = val < cMin ? cMin : val > cMax ? cMax : val;
+      return clamped * 0.5;
+    }
+  }
+
+  const w00 = (1 - fr) * (1 - fc);
+  const w10 = fr * (1 - fc);
+  const w01 = (1 - fr) * fc;
+  const w11 = fr * fc;
+  return (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) * 0.5;
+}
+
 /**
  * Sample slope (deg) and aspect (deg) from a packed meta-tile at inner floating-point pixel coords
  * (mr, mc) in [-0.5, size-0.5]. Returns null if any corner is nodata (caller falls back to 30 m).
@@ -190,12 +243,12 @@ function sampleMetaTileAtPixel(tile, mr, mc) {
     return null;
   }
 
+  const slope = sampleSlopeBicubicU8(buf, outSize, r0, c0, fr, fc, s00, s10, s01, s11);
+
   const w00 = (1 - fr) * (1 - fc);
   const w10 = fr * (1 - fc);
   const w01 = (1 - fr) * fc;
   const w11 = fr * fc;
-
-  const slope = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) * 0.5;
 
   const a00 = buf[o00 + 1], a10 = buf[o10 + 1], a01 = buf[o01 + 1], a11 = buf[o11 + 1];
   const sx = SIN_A2[a00] * w00 + SIN_A2[a10] * w10 + SIN_A2[a01] * w01 + SIN_A2[a11] * w11;
@@ -215,7 +268,7 @@ function sampleMetaTileAtPixel(tile, mr, mc) {
 /**
  * Zero-allocation fast sampler for tile_renderer.js hot loop.
  * Writes [slope, aspect] into `outPair`. Sets outPair[1] = -2 when slope < 30 and !needRunout
- * so the caller skips transparent flat pixels without running aspect trig.
+ * so the caller skips transparent flat pixels without running bicubic or aspect trig.
  * Returns false if any corner is nodata (caller falls back to 30 m HR grid).
  */
 function sampleMetaTileForTile(tile, mr, mc, needRunout, outPair) {
@@ -243,17 +296,25 @@ function sampleMetaTileForTile(tile, mr, mc, needRunout, outPair) {
     return false;
   }
 
-  const w00 = (1 - fr) * (1 - fc);
-  const w10 = fr * (1 - fc);
-  const w01 = (1 - fr) * fc;
-  const w11 = fr * fc;
+  // Exact fast-exit: clamped Catmull-Rom is guaranteed <= max(s00..s11), so cells strictly < 30 deg (60)
+  // skip both 4x4 bicubic evaluation and circular aspect trig.
+  if (!needRunout && s00 < 60 && s10 < 60 && s01 < 60 && s11 < 60) {
+    outPair[0] = s00 * 0.5;
+    outPair[1] = -2;
+    return true;
+  }
 
-  const slope = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) * 0.5;
+  const slope = sampleSlopeBicubicU8(buf, outSize, r0, c0, fr, fc, s00, s10, s01, s11);
   if (slope < 30.0 && !needRunout) {
     outPair[0] = slope;
     outPair[1] = -2;
     return true;
   }
+
+  const w00 = (1 - fr) * (1 - fc);
+  const w10 = fr * (1 - fc);
+  const w01 = (1 - fr) * fc;
+  const w11 = fr * fc;
 
   const a00 = buf[o00 + 1], a10 = buf[o10 + 1], a01 = buf[o01 + 1], a11 = buf[o11 + 1];
   const sx = SIN_A2[a00] * w00 + SIN_A2[a10] * w10 + SIN_A2[a01] * w01 + SIN_A2[a11] * w11;

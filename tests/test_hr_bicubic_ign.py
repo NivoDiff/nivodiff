@@ -199,7 +199,7 @@ def test_ign_8m_horn_continuity_worker_sab_lru_and_fallback() -> None:
     assert.strictEqual(sampleMetaTileForTile(flatTile, 15.5, 15.5, true, outPair), true);
     assert.ok(outPair[1] >= 0, "Runout-needed flat pixel must still compute aspect");
 
-    // 2) C0 continuity across adjacent EPSG:4326 meta-tiles (mx0, my0) and (mx0+1, my0) on a curved ridge
+    // 2) C0/C1 continuity across adjacent EPSG:4326 meta-tiles (mx0, my0) and (mx0+1, my0) on a curved ridge
     const ridgeFn = (lat, lon, z) => z + 80 * Math.sin(lon * 80) * Math.cos(lat * 80);
     const tileL = computeHornSlopeAspectFromBil(makePlaneBil(mx0, my0, 0.4, -0.3, ridgeFn), mx0, my0, size);
     const tileR = computeHornSlopeAspectFromBil(makePlaneBil(mx0 + 1, my0, 0.4, -0.3, ridgeFn), mx0 + 1, my0, size);
@@ -210,6 +210,22 @@ def test_ign_8m_horn_continuity_worker_sab_lru_and_fallback() -> None:
       assert.ok(Math.abs(sL.slope - sR.slope) < 1e-6, `Slope seam across meta-tile border: ${sL.slope} vs ${sR.slope}`);
       const dAsp = Math.min(Math.abs(sL.aspect - sR.aspect), 360 - Math.abs(sL.aspect - sR.aspect));
       assert.ok(dAsp < 1e-4, `Aspect seam across meta-tile border: ${sL.aspect} vs ${sR.aspect}`);
+    }
+
+    // 2b) Clamped Catmull-Rom zero-overshoot check on sharp 10 deg -> 50 deg cliff step inside meta-tile
+    const stepTile = computeHornSlopeAspectFromBil(makePlaneBil(mx0, my0, 0, 0), mx0, my0, size);
+    for (let or = 0; or < stepTile.outSize; or++) {
+      for (let oc = 0; oc < stepTile.outSize; oc++) {
+        const o = (or * stepTile.outSize + oc) * 2;
+        stepTile.buf[o] = oc < 16 ? 20 : 100; // 10 deg vs 50 deg (0.5 deg units)
+        stepTile.buf[o + 1] = 0;
+      }
+    }
+    for (let t = 0.05; t < 1.0; t += 0.15) {
+      const sFlatAdj = sampleMetaTileAtPixel(stepTile, 10.3, 14 - stepTile.outPad + t);
+      assert.strictEqual(sFlatAdj.slope, 10.0, `Bicubic overshoot leaked onto flat cell: ${sFlatAdj.slope}`);
+      const sTrans = sampleMetaTileAtPixel(stepTile, 10.3, 15 - stepTile.outPad + t);
+      assert.ok(sTrans.slope >= 10.0 && sTrans.slope <= 50.0, `Bicubic out of [10, 50]: ${sTrans.slope}`);
     }
 
     // 3) Nodata (-99999) returns null/false cleanly so server falls back to 30 m grid
