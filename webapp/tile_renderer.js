@@ -1,6 +1,11 @@
 "use strict";
 
 const zlib = require("zlib");
+const {
+  SPAN_DEG: IGN_SPAN_DEG,
+  STEP_DEG: IGN_STEP_DEG,
+  sampleMetaTileForTile,
+} = require("./ign_dem");
 
 const ASPECTS_8 = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
 const D3_NORTH_SET = new Set(["N", "NE", "NW"]);
@@ -616,9 +621,11 @@ const TILE_RAW4 = Buffer.alloc(TILE_SIZE * TILE_ROW_BYTES_4);
 const TILE_LONS = new Float64Array(TILE_SIZE);
 const TILE_CCOORDS = new Float32Array(TILE_SIZE);
 const TILE_HCCOORDS = new Float32Array(TILE_SIZE);
+const TILE_IGN_DX = new Int8Array(TILE_SIZE);
+const TILE_IGN_MC = new Float32Array(TILE_SIZE);
 const DEG2RAD = Math.PI / 180;
 
-function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked, showRunout) {
+function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked, showRunout, ignPatch = null) {
   const nMassifs = compiled.length;
   const pOff = isD3 ? 7 : 6;
   const useBicubic = z >= 12;
@@ -630,6 +637,22 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
 
   for (let px = 0; px < TILE_SIZE; px++) {
     TILE_LONS[px] = ((x + (px + 0.5) / TILE_SIZE) * invPow2z) * 360 - 180;
+  }
+
+  if (ignPatch) {
+    const { mx0, nX } = ignPatch;
+    for (let px = 0; px < TILE_SIZE; px++) {
+      const lon = TILE_LONS[px];
+      const mx = Math.floor((lon + 180.0) / IGN_SPAN_DEG);
+      const dx = mx - mx0;
+      if (dx >= 0 && dx < nX) {
+        TILE_IGN_DX[px] = dx;
+        const tileLonMin = -180.0 + mx * IGN_SPAN_DEG;
+        TILE_IGN_MC[px] = (lon - tileLonMin) / IGN_STEP_DEG - 0.5;
+      } else {
+        TILE_IGN_DX[px] = -1;
+      }
+    }
   }
 
   for (let ri = 0; ri < activeRegions.length; ri++) {
@@ -664,6 +687,18 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
       const rowNear = rr * nx;
       const rowBase4 = py * TILE_ROW_BYTES_4 + 1;
       const hrCoord = hr ? dLat * hrRScale - hrROff : 0;
+
+      let ignRowBase = -1;
+      let ignMr = 0;
+      if (ignPatch) {
+        const my = Math.floor((90.0 - lat) / IGN_SPAN_DEG);
+        const dy = my - ignPatch.my0;
+        if (dy >= 0 && dy < ignPatch.nY) {
+          ignRowBase = dy * ignPatch.nX;
+          const tileLatMax = 90.0 - my * IGN_SPAN_DEG;
+          ignMr = (tileLatMax - lat) / IGN_STEP_DEG - 0.5;
+        }
+      }
 
       for (let px = 0; px < TILE_SIZE; px++) {
         const cRaw = TILE_CCOORDS[px];
@@ -704,7 +739,18 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
 
         let sl = -1;
         let asp = -1;
-        if (hr && sampleHrForTile(hr, hrCoord, TILE_HCCOORDS[px], useBicubic, needRunout)) {
+        if (ignRowBase >= 0) {
+          const dx = TILE_IGN_DX[px];
+          if (dx >= 0) {
+            const tile = ignPatch.tiles[ignRowBase + dx];
+            if (tile && sampleMetaTileForTile(tile, ignMr, TILE_IGN_MC[px], needRunout, HR_TILE_OUT)) {
+              if (HR_TILE_OUT[1] === -2) continue;
+              sl = HR_TILE_OUT[0];
+              asp = HR_TILE_OUT[1];
+            }
+          }
+        }
+        if ((sl < 0 || asp < 0) && hr && sampleHrForTile(hr, hrCoord, TILE_HCCOORDS[px], useBicubic, needRunout)) {
           if (HR_TILE_OUT[1] === -2) continue;
           sl = HR_TILE_OUT[0];
           asp = HR_TILE_OUT[1];

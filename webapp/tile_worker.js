@@ -2,6 +2,7 @@
 
 const { parentPort, workerData } = require("worker_threads");
 const { parseHrGrid, renderTilePng } = require("./tile_renderer");
+const { hydrateWorkerPatch } = require("./ign_dem");
 
 // Reconstruct lightweight region descriptors pointing directly into the parent's
 // SharedArrayBuffers (zero bytes copied for the ~155 MB binary DEM/model grids).
@@ -46,6 +47,7 @@ parentPort.on("message", (msg) => {
         compiledMassifs = msg.compiled;
       }
       const activeRegions = msg.regionIndices.map((i) => REGIONS[i]);
+      const ignPatch = msg.ignPatch ? hydrateWorkerPatch(msg.ignPatch) : null;
       const pngBuf = renderTilePng(
         msg.z,
         msg.x,
@@ -55,7 +57,8 @@ parentPort.on("message", (msg) => {
         msg.isD3,
         msg.frGroup,
         msg.tracked,
-        msg.showRunout
+        msg.showRunout,
+        ignPatch
       );
       // Copy into a dedicated transferable ArrayBuffer (tiny ~5-12 KB) for zero-copy return
       const ab = pngBuf.buffer.slice(pngBuf.byteOffset, pngBuf.byteOffset + pngBuf.byteLength);

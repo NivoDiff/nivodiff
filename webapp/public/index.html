@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>NivoDiff — Carte Avalanche Massifs Français</title>
-  <meta name="description" content="Carte interactive du risque d'avalanche de plaques sèches sur les 36 massifs français : BRA Météo-France synchronisé chaque jour, physique du manteau neigeux, pentes à ~30 m, forêt, GPX et méthode de Munter continue." />
+  <meta name="description" content="Carte interactive du risque d'avalanche de plaques sèches sur les 36 massifs français : BRA Météo-France synchronisé chaque jour, physique du manteau neigeux, pentes IGN ~8 m, forêt, GPX et méthode de Munter continue." />
   <meta name="theme-color" content="#0f172a" />
   <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
@@ -14,14 +14,14 @@
   <meta property="og:site_name" content="NivoDiff" />
   <meta property="og:url" content="https://nivodiff.cloud.run/" />
   <meta property="og:title" content="NivoDiff — Carte Avalanche · Massifs Français" />
-  <meta property="og:description" content="Modélisation physique du risque d'avalanche sur les 36 massifs français : BRA Météo-France auto, pentes à ~30 m, forêt, tracé GPX et méthode de Munter continue." />
+  <meta property="og:description" content="Modélisation physique du risque d'avalanche sur les 36 massifs français : BRA Météo-France auto, pentes IGN ~8 m, forêt, tracé GPX et méthode de Munter continue." />
   <meta property="og:image" content="https://nivodiff.cloud.run/og-banner.jpg" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta property="og:image:alt" content="NivoDiff — Modélisation physique du risque d'avalanche sur les massifs français" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="NivoDiff — Carte Avalanche · Massifs Français" />
-  <meta name="twitter:description" content="Modélisation physique du risque d'avalanche sur les 36 massifs français : BRA auto, pentes à ~30 m, GPX et méthode de Munter continue." />
+  <meta name="twitter:description" content="Modélisation physique du risque d'avalanche sur les 36 massifs français : BRA auto, pentes IGN ~8 m, GPX et méthode de Munter continue." />
   <meta name="twitter:image" content="https://nivodiff.cloud.run/og-banner.jpg" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
@@ -389,12 +389,14 @@
     const hasSharedPt = Number.isFinite(qLat) && Number.isFinite(qLon);
     const VALID_GROUPS = ["small_spaced", "small_unspaced", "large_spaced", "large_unspaced"];
     const qGroupRaw = qs.get("group") === "unspaced" ? "large_unspaced" : qs.get("group");
+    const qDem = qs.get("dem") === "30m" ? "30m" : "";
 
     const state = {
       layer: "nivodiff",
       scen: qs.get("scen") === "d3" ? "d3" : "live",
       group: VALID_GROUPS.includes(qGroupRaw) ? qGroupRaw : "large_unspaced",
       tracked: qs.get("tracked") === "1",
+      dem: qDem,
       showRunout: true,
       overlay: "risk",
       basemap: "ign",
@@ -464,7 +466,8 @@
     const traceRedoStack = [];
 
     function buildRiskTileUrl() {
-      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}&v=${encodeURIComponent(state.braVersion)}-fr12`;
+      const demQ = state.dem ? `&dem=${encodeURIComponent(state.dem)}` : "";
+      return `/api/tile/{z}/{x}/{y}.png?layer=${state.layer}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}&runout=${state.showRunout ? 1 : 0}${demQ}&v=${encodeURIComponent(state.braVersion)}-fr13`;
     }
 
     function refreshRiskLayer() {
@@ -758,6 +761,10 @@
       document.getElementById("box-elev").dataset.tip = elevBaseTip + snowTxt;
 
       document.getElementById("m-slope").textContent = `${info.slope}°`;
+      const demLabel = info.dem_source === "ign_8m"
+        ? "MNT IGN RGE ALTI (~8 m)"
+        : "MNT Copernicus 30 m";
+      document.getElementById("box-slope").dataset.tip = `Inclinaison locale (${demLabel}). C'est surtout à partir de 30° que les plaques se déclenchent, et le risque grimpe vite à 35° et 40°.`;
       document.getElementById("m-aspect").textContent = info.aspect8;
       const aspSub = document.getElementById("m-aspect-sub");
       const cw = typeof info.critWeight === "number" ? info.critWeight : (info.inCrit ? 1 : 0);
@@ -793,6 +800,7 @@
       u.searchParams.set("scen", state.scen);
       u.searchParams.set("group", state.group);
       if (state.tracked) u.searchParams.set("tracked", "1");
+      if (state.dem) u.searchParams.set("dem", state.dem);
       return u.toString();
     }
 
@@ -829,7 +837,8 @@
         syncUrlBar();
       }
       try {
-        const url = `/api/inspect?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}`;
+        const demQ = state.dem ? `&dem=${encodeURIComponent(state.dem)}` : "";
+        const url = `/api/inspect?lat=${lat.toFixed(5)}&lon=${lon.toFixed(5)}&scen=${state.scen}&group=${state.group}&tracked=${state.tracked ? 1 : 0}${demQ}`;
         const res = await fetch(url, { priority: "high", signal: inspectController.signal });
         if (!res.ok) return;
         const data = await res.json();
@@ -1162,7 +1171,7 @@
         const res = await fetch("/api/route", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ points: state.tracePts, scen: state.scen, group: state.group, tracked: state.tracked }),
+          body: JSON.stringify({ points: state.tracePts, scen: state.scen, group: state.group, tracked: state.tracked, dem: state.dem || undefined }),
           priority: "high",
           signal: traceController.signal,
         });

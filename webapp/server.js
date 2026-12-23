@@ -7,6 +7,12 @@ const { Worker } = require("worker_threads");
 const { createBraManager, dangerForElevation, snowlineForAspect } = require("./bra_updater");
 const { createStatsTracker } = require("./stats");
 const {
+  createIgnDemCache,
+  latLonToMetaKey,
+  sampleMetaTileAtLatLon,
+  serializePatchForWorker,
+} = require("./ign_dem");
+const {
   EMPTY_TILE_PNG,
   parseHrGrid,
   sampleHrSlope,
@@ -39,6 +45,7 @@ function readFileIntoSharedBuffer(filePath) {
 const app = express();
 app.use(express.json({ limit: "256kb" }));
 const stats = createStatsTracker();
+const ignDem = createIgnDemCache();
 
 const DATA_DIR = path.join(__dirname, "data");
 const FRANCE_META_PATH = path.join(DATA_DIR, "france_meta.json");
@@ -542,7 +549,7 @@ function localDangerRGB(dLocal) {
   return [r | 0, g | 0, b | 0];
 }
 
-function samplePoint(lat, lon, scen, group, tracked) {
+function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
   const reg = findRegion(lat, lon);
   if (!reg) return null;
 
@@ -596,7 +603,16 @@ function samplePoint(lat, lon, scen, group, tracked) {
   const z = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
 
   let sl = -1, asp = -1;
-  if (reg.hr) {
+  let demSource = "copernicus_30m";
+  if (ignTile) {
+    const ignSample = sampleMetaTileAtLatLon(ignTile, lat, lon);
+    if (ignSample) {
+      sl = ignSample.slope;
+      asp = ignSample.aspect;
+      demSource = "ign_8m";
+    }
+  }
+  if ((sl < 0 || asp < 0) && reg.hr) {
     const hrCoord = (reg.latMax - lat) * reg.hrRScale - reg.hrROff;
     const hcCoord = (lon - reg.lonMin) * reg.hrCScale - reg.hrCOff;
     sl = sampleHrSlope(reg.hr, hrCoord, hcCoord);
@@ -695,6 +711,7 @@ function samplePoint(lat, lon, scen, group, tracked) {
     runoutAlpha: Math.round(runoutAlpha),
     isRunoutExposed,
     bra_version: bra.state.version,
+    dem_source: demSource,
     z: Math.round(z),
     slope: Math.round(sl),
     aspect: Math.round(asp),
@@ -747,6 +764,7 @@ app.get("/api/bra/status", (_req, res) => {
   res.set("Cache-Control", "no-store");
   res.json({
     braSync: bra.getSyncSummary(),
+    ignDem: ignDem.stats(),
     massifs: bra.state.liveMassifs.map((m) => ({
       key: m.key,
       name: m.name,
@@ -784,7 +802,7 @@ app.post("/api/bra/refresh", async (req, res) => {
   });
 });
 
-app.get("/api/inspect", (req, res) => {
+app.get("/api/inspect", async (req, res) => {
   stats.record("inspect", req);
   bra.maybeTriggerBackgroundRefresh();
   const lat = parseFloat(req.query.lat);
@@ -795,8 +813,25 @@ app.get("/api/inspect", (req, res) => {
   const scen = req.query.scen === "d3" ? "d3" : "live";
   const group = normalizeGroup(req.query.group);
   const tracked = req.query.tracked === "1" || req.query.tracked === "true";
+  const useIgn = req.query.dem !== "30m";
 
-  const info = samplePoint(lat, lon, scen, group, tracked);
+  let ignTile = null;
+  if (useIgn && findRegion(lat, lon)) {
+    // 0 ms when already cached by map tiles; soft-capped at 1200 ms on cold clicks so /api/inspect never feels sluggish
+    // (the background fetch still completes and populates the RAM cache for tiles).
+    const tilePromise = ignDem.getMetaTileForLatLon(lat, lon, { priority: true }).catch(() => null);
+    let softTimer = null;
+    ignTile = await Promise.race([
+      tilePromise,
+      new Promise((resolve) => {
+        softTimer = setTimeout(() => resolve(null), 1200);
+        if (softTimer.unref) softTimer.unref();
+      }),
+    ]);
+    if (softTimer) clearTimeout(softTimer);
+  }
+
+  const info = samplePoint(lat, lon, scen, group, tracked, ignTile);
   if (!info) {
     return res.json({ outOfBounds: true, bounds: META.bounds });
   }
@@ -814,7 +849,7 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-app.post("/api/route", (req, res) => {
+app.post("/api/route", async (req, res) => {
   stats.record("route", req);
   bra.maybeTriggerBackgroundRefresh();
   const rawPts = Array.isArray(req.body?.points) ? req.body.points : [];
@@ -837,6 +872,24 @@ app.post("/api/route", (req, res) => {
   const scen = req.body.scen === "d3" ? "d3" : "live";
   const group = normalizeGroup(req.body.group);
   const tracked = Boolean(req.body.tracked);
+  const useIgn = req.body.dem !== "30m";
+
+  // Pre-fetch unique IGN ~8 m meta-tiles overlapped by the route (typically 1..4 tiles)
+  const routeIgnTiles = new Map();
+  if (useIgn) {
+    const uniq = new Map();
+    for (let i = 0; i < pts.length; i++) {
+      if (!findRegion(pts[i][0], pts[i][1])) continue;
+      const mk = latLonToMetaKey(pts[i][0], pts[i][1]);
+      if (!uniq.has(mk.key) && uniq.size < 16) uniq.set(mk.key, mk);
+    }
+    await Promise.all(
+      Array.from(uniq.values()).map(async (mk) => {
+        const tile = await ignDem.getMetaTile(mk.mx, mk.my).catch(() => null);
+        if (tile) routeIgnTiles.set(mk.key, tile);
+      })
+    );
+  }
 
   const classifyPoint = (info) => {
     if (info.isSnowFree) return { level: "snowfree", code: "N", rank: 0 };
@@ -877,7 +930,10 @@ app.post("/api/route", (req, res) => {
       if (i > 0 && s === 0) continue;
       const t = s / subSteps;
       const curKm = distKm + segKm * t;
-      const info = samplePoint(latA + (latB - latA) * t, lonA + (lonB - lonA) * t, scen, group, tracked);
+      const sLat = latA + (latB - latA) * t;
+      const sLon = lonA + (lonB - lonA) * t;
+      const sIgnTile = routeIgnTiles.size > 0 ? routeIgnTiles.get(latLonToMetaKey(sLat, sLon).key) || null : null;
+      const info = samplePoint(sLat, sLon, scen, group, tracked, sIgnTile);
       if (!info) continue;
       if (s === 0) waypointElevs[i] = info.z;
       if (s === subSteps) waypointElevs[i + 1] = info.z;
@@ -1153,11 +1209,11 @@ function finishActiveTileJob(outBuf, err) {
     if (err) {
       job.res.status(500).end();
     } else {
-      putCachedTile(job.cacheKey, outBuf, job.braVer);
+      if (!job.skipCache) putCachedTile(job.cacheKey, outBuf, job.braVer);
       job.res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${job.cacheMaxAge}` });
       job.res.send(outBuf);
     }
-  } else if (job && !err && outBuf) {
+  } else if (job && !err && outBuf && !job.skipCache) {
     // Still cache the rendered tile even if the requester disconnected mid-render
     putCachedTile(job.cacheKey, outBuf, job.braVer);
   }
@@ -1229,11 +1285,13 @@ function dispatchNextTileJob() {
       continue;
     }
     const braVer = bra.state.version;
-    const hit = getCachedTile(job.cacheKey, braVer);
-    if (hit) {
-      job.res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${job.cacheMaxAge}` });
-      job.res.send(hit);
-      continue;
+    if (!job.skipCache) {
+      const hit = getCachedTile(job.cacheKey, braVer);
+      if (hit) {
+        job.res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${job.cacheMaxAge}` });
+        job.res.send(hit);
+        continue;
+      }
     }
 
     const w = getTileWorker();
@@ -1258,6 +1316,7 @@ function dispatchNextTileJob() {
       frGroup: job.frGroup,
       tracked: job.tracked,
       showRunout: job.showRunout,
+      ignPatch: job.ignPatch || null,
       ver,
       compiled: needCompiled ? compiled : null,
     });
@@ -1276,7 +1335,7 @@ function terminateTileWorker() {
 }
 
 // On-demand Slippy Map PNG tile renderer (256x256 4-bit indexed PNG) across ALL French massifs (z=6..17)!
-app.get("/api/tile/:z/:x/:y.png", (req, res) => {
+app.get("/api/tile/:z/:x/:y.png", async (req, res) => {
   bra.maybeTriggerBackgroundRefresh();
   const z = parseInt(req.params.z, 10);
   const x = parseInt(req.params.x, 10);
@@ -1307,16 +1366,63 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
   const group = normalizeGroup(req.query.group);
   const tracked = req.query.tracked === "1" || req.query.tracked === "true";
   const showRunout = req.query.runout !== "0";
+  const useIgn = z >= 14 && req.query.dem !== "30m" && ignDem.stats().enabled;
   const frGroup = groupReductionFR(group);
-  const cacheMaxAge = req.query.v ? 3600 : 300;
+  const baseCacheMaxAge = req.query.v ? 3600 : 300;
   const braVer = bra.state.version;
-  const cacheKey = `${isD3 ? "d3" : braVer}|${z}/${x}/${y}|${group}|${tracked ? 1 : 0}|${showRunout ? 1 : 0}`;
+  const demTag = useIgn ? "ign" : "30m";
+  const cacheKey = `${isD3 ? "d3" : braVer}|${z}/${x}/${y}|${group}|${tracked ? 1 : 0}|${showRunout ? 1 : 0}|${demTag}`;
 
   // Fast path: serve cached tiles immediately on main thread
   const cached = getCachedTile(cacheKey, braVer);
   if (cached) {
-    res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${cacheMaxAge}` });
+    res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${baseCacheMaxAge}` });
     return res.send(cached);
+  }
+
+  let aborted = false;
+  let activeJobRef = null;
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      aborted = true;
+      if (activeJobRef) activeJobRef.cancelled = true;
+    }
+  });
+
+  // For z >= 14, fetch IGN ~8 m native EPSG:4326 meta-tiles on demand (only if tile touches a French BRA massif)
+  let workerIgnPatch = null;
+  let ignFallback = false;
+  if (useIgn) {
+    const nMassifs = bra.state.liveMassifs.length;
+    let touchesMassif = false;
+    outerProbe: for (let ri = 0; ri < regionIndices.length; ri++) {
+      const reg = REGIONS[regionIndices[ri]];
+      for (let py = 0; py < 4; py++) {
+        const latP = latN + ((py + 0.5) / 4) * (latS - latN);
+        const rr = Math.round((reg.latMax - latP) * reg.rScale - reg.rOff);
+        if (rr < 0 || rr >= reg.ny) continue;
+        for (let px = 0; px < 4; px++) {
+          const lonP = lonW + ((px + 0.5) / 4) * (lonE - lonW);
+          const cc = Math.round((lonP - reg.lonMin) * reg.cScale - reg.cOff);
+          if (cc < 0 || cc >= reg.nx) continue;
+          const mIdx = reg.buf[(rr * reg.nx + cc) * reg.stride + 5];
+          if (mIdx !== 255 && mIdx < nMassifs) {
+            touchesMassif = true;
+            break outerProbe;
+          }
+        }
+      }
+    }
+    if (touchesMassif) {
+      const patch = await ignDem.getPatchForBbox(latS, latN, lonW, lonE).catch(() => null);
+      if (aborted || res.destroyed || res.writableEnded) return;
+      if (patch) {
+        workerIgnPatch = serializePatchForWorker(patch);
+      } else {
+        // Temporary IGN miss/timeout: serve clean 30 m fallback without poisoning the `ign` LRU key
+        ignFallback = true;
+      }
+    }
   }
 
   const job = {
@@ -1329,15 +1435,16 @@ app.get("/api/tile/:z/:x/:y.png", (req, res) => {
     frGroup,
     tracked,
     showRunout,
+    ignPatch: workerIgnPatch,
     cacheKey,
-    cacheMaxAge,
+    cacheMaxAge: ignFallback ? 60 : baseCacheMaxAge,
+    skipCache: ignFallback,
     braVer,
     res,
-    cancelled: false,
+    cancelled: aborted,
   };
-  res.on("close", () => {
-    if (!res.writableEnded) job.cancelled = true;
-  });
+  activeJobRef = job;
+  if (job.cancelled || res.destroyed || res.writableEnded) return;
   tileRenderQueue.push(job);
   dispatchNextTileJob();
 });
@@ -1378,6 +1485,7 @@ module.exports = {
   app,
   bra,
   stats,
+  ignDem,
   REGIONS,
   samplePoint,
   aspectCritWeight,

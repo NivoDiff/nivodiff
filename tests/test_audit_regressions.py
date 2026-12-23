@@ -5,6 +5,7 @@ and Node.js / frontend webapp edge cases discovered during the full project audi
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import subprocess
 import textwrap
 
@@ -905,6 +906,7 @@ def test_tile_indexed4_lru_cache_and_inspect_preemption() -> None:
     proc = subprocess.run(
         ["node", "-e", script],
         cwd=str(REPO_ROOT / "webapp"),
+        env={**os.environ, "NIVODIFF_DISABLE_IGN_DEM": "1"},
         capture_output=True,
         text=True,
         check=True,

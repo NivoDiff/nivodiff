@@ -118,3 +118,163 @@ def test_ign_wmts_basemaps_and_slopes_present_in_frontend() -> None:
     assert 'id="overlay-slopes"' in html
     assert 'id="chk-ign-slopes"' not in html
     assert "maxNativeZoom: 16" in html
+
+
+def test_ign_8m_horn_continuity_worker_sab_lru_and_fallback() -> None:
+    """Verify IGN native EPSG:4326 Horn 3x3 dx/dy scaling, C0 cross-border continuity, SharedArrayBuffer worker roundtrip, fast tile sampler, nodata fallback, LRU cap, and in-flight dedup."""
+    js = r"""
+    const assert = require("assert");
+    const ign = require("./ign_dem");
+
+    const {
+      META_SIZE,
+      RAW_PAD,
+      SPAN_DEG,
+      EARTH_M_PER_DEG,
+      latLonToMetaKey,
+      metaTileBboxDeg,
+      computeHornSlopeAspectFromBil,
+      sampleMetaTileAtPixel,
+      sampleMetaTileForTile,
+      serializePatchForWorker,
+      hydrateWorkerPatch,
+      createIgnDemCache,
+    } = ign;
+
+    const size = 32;
+    const rawW = size + 2 * RAW_PAD;
+    const stepDeg = SPAN_DEG / size;
+    const { mx: mx0, my: my0 } = latLonToMetaKey(45.15, 5.95); // Belledonne
+
+    function makePlaneBil(mx, my, gx, gy, fnExtra = null) {
+      const { latMax, lonMin } = metaTileBboxDeg(mx, my);
+      const { latMax: latRef, lonMin: lonRef } = metaTileBboxDeg(mx0, my0);
+      const f32 = new Float32Array(rawW * rawW);
+      for (let rr = 0; rr < rawW; rr++) {
+        const innerR = rr - RAW_PAD;
+        const lat = latMax - (innerR + 0.5) * stepDeg;
+        const cosLat = Math.cos((lat * Math.PI) / 180.0);
+        for (let cc = 0; cc < rawW; cc++) {
+          const innerC = cc - RAW_PAD;
+          const lon = lonMin + (innerC + 0.5) * stepDeg;
+          let z = 2000 + gx * (lon - lonRef) * EARTH_M_PER_DEG * cosLat + gy * (lat - latRef) * EARTH_M_PER_DEG;
+          if (fnExtra) z = fnExtra(lat, lon, z, rr, cc);
+          f32[rr * rawW + cc] = z;
+        }
+      }
+      return Buffer.from(f32.buffer);
+    }
+
+    // 1) Exact 35 deg slope facing each cardinal direction (N=0, E=90, S=180, W=270) + SharedArrayBuffer backing
+    const t35 = Math.tan((35.0 * Math.PI) / 180.0);
+    const cases = [
+      { name: "North", gx: 0, gy: -t35, expAsp: 0 },
+      { name: "East",  gx: -t35, gy: 0, expAsp: 90 },
+      { name: "South", gx: 0, gy: t35, expAsp: 180 },
+      { name: "West",  gx: t35, gy: 0, expAsp: 270 },
+    ];
+    const outPair = new Float64Array(2);
+    for (const tc of cases) {
+      const bil = makePlaneBil(mx0, my0, tc.gx, tc.gy);
+      const tile = computeHornSlopeAspectFromBil(bil, mx0, my0, size);
+      assert.ok(tile.sab instanceof SharedArrayBuffer, "Tile must be backed by SharedArrayBuffer");
+      const s = sampleMetaTileAtPixel(tile, 15.5, 15.5);
+      assert.ok(s !== null, `${tc.name}: expected valid sample`);
+      assert.ok(Math.abs(s.slope - 35.0) <= 0.6, `${tc.name}: expected slope ~35 deg, got ${s.slope}`);
+      const dAsp = Math.min(Math.abs(s.aspect - tc.expAsp), 360 - Math.abs(s.aspect - tc.expAsp));
+      assert.ok(dAsp <= 2.1, `${tc.name}: expected aspect ~${tc.expAsp}, got ${s.aspect}`);
+
+      // Verify zero-copy worker roundtrip + fast tile sampler parity
+      const hydrated = hydrateWorkerPatch(serializePatchForWorker({ mx0, my0, nX: 1, nY: 1, tiles: [tile] }));
+      assert.strictEqual(hydrated.tiles[0].buf.buffer, tile.sab, "Worker patch must reuse same SharedArrayBuffer");
+      assert.strictEqual(sampleMetaTileForTile(hydrated.tiles[0], 15.5, 15.5, false, outPair), true);
+      assert.ok(Math.abs(outPair[0] - s.slope) < 1e-9);
+      assert.ok(Math.abs(outPair[1] - s.aspect) < 1e-9);
+    }
+
+    // 1b) Fast tile sampler flat-slope skip (< 30 deg without runout -> outPair[1] === -2)
+    const flatTile = computeHornSlopeAspectFromBil(makePlaneBil(mx0, my0, 0, -Math.tan((15.0 * Math.PI) / 180.0)), mx0, my0, size);
+    assert.strictEqual(sampleMetaTileForTile(flatTile, 15.5, 15.5, false, outPair), true);
+    assert.strictEqual(outPair[1], -2, "Expected -2 fast skip sentinel on flat slope without runout");
+    assert.strictEqual(sampleMetaTileForTile(flatTile, 15.5, 15.5, true, outPair), true);
+    assert.ok(outPair[1] >= 0, "Runout-needed flat pixel must still compute aspect");
+
+    // 2) C0 continuity across adjacent EPSG:4326 meta-tiles (mx0, my0) and (mx0+1, my0) on a curved ridge
+    const ridgeFn = (lat, lon, z) => z + 80 * Math.sin(lon * 80) * Math.cos(lat * 80);
+    const tileL = computeHornSlopeAspectFromBil(makePlaneBil(mx0, my0, 0.4, -0.3, ridgeFn), mx0, my0, size);
+    const tileR = computeHornSlopeAspectFromBil(makePlaneBil(mx0 + 1, my0, 0.4, -0.3, ridgeFn), mx0 + 1, my0, size);
+    for (let mr = 2.25; mr < size - 2; mr += 3.5) {
+      const sL = sampleMetaTileAtPixel(tileL, mr, size - 0.5);
+      const sR = sampleMetaTileAtPixel(tileR, mr, -0.5);
+      assert.ok(sL && sR, "Border samples must be valid");
+      assert.ok(Math.abs(sL.slope - sR.slope) < 1e-6, `Slope seam across meta-tile border: ${sL.slope} vs ${sR.slope}`);
+      const dAsp = Math.min(Math.abs(sL.aspect - sR.aspect), 360 - Math.abs(sL.aspect - sR.aspect));
+      assert.ok(dAsp < 1e-4, `Aspect seam across meta-tile border: ${sL.aspect} vs ${sR.aspect}`);
+    }
+
+    // 3) Nodata (-99999) returns null/false cleanly so server falls back to 30 m grid
+    const bilNodata = makePlaneBil(mx0, my0, 0.5, 0, (_lat, _lon, z, rr, cc) => (rr === 10 && cc === 10 ? -99999 : z));
+    const tileND = computeHornSlopeAspectFromBil(bilNodata, mx0, my0, size);
+    assert.strictEqual(sampleMetaTileAtPixel(tileND, 10 - RAW_PAD, 10 - RAW_PAD), null);
+    assert.strictEqual(sampleMetaTileForTile(tileND, 10 - RAW_PAD, 10 - RAW_PAD, false, outPair), false);
+
+    // 4) Async LRU cache cap + in-flight deduplication + error cooldown fallback
+    (async () => {
+      const fullRawW = META_SIZE + 2 * RAW_PAD;
+      const validBuf = Buffer.alloc(fullRawW * fullRawW * 4);
+      const f32 = new Float32Array(validBuf.buffer);
+      f32.fill(1800.0);
+
+      let calls = 0;
+      const cache = createIgnDemCache({
+        enabled: true,
+        maxTiles: 2,
+        failCooldownMs: 60000,
+        fetcher: async () => {
+          calls++;
+          await new Promise((r) => setTimeout(r, 15));
+          return validBuf;
+        },
+      });
+
+      const [a, b, c, d] = await Promise.all([
+        cache.getMetaTile(mx0, my0),
+        cache.getMetaTile(mx0, my0),
+        cache.getMetaTile(mx0, my0),
+        cache.getMetaTile(mx0, my0),
+      ]);
+      assert.ok(a && a === b && b === c && c === d, "Concurrent callers must share single in-flight tile");
+      assert.strictEqual(calls, 1, `Expected 1 deduplicated fetch, got ${calls}`);
+
+      await cache.getMetaTile(mx0 + 1, my0);
+      await cache.getMetaTile(mx0 + 2, my0);
+      const st = cache.stats();
+      assert.strictEqual(st.cachedTiles, 2, `LRU must cap at 2 tiles, got ${st.cachedTiles}`);
+      assert.strictEqual(st.evictions, 1, `Expected 1 eviction, got ${st.evictions}`);
+
+      const failCache = createIgnDemCache({
+        enabled: true,
+        fetcher: async () => { throw new Error("timeout"); },
+      });
+      const resFail = await failCache.getMetaTile(mx0, my0);
+      assert.strictEqual(resFail, null);
+      assert.strictEqual(failCache.stats().errors, 1);
+
+      console.log("IGN_8M_UNIT_OK");
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+    """
+    proc = subprocess.run(
+        ["node", "-e", js],
+        cwd=str(WEBAPP_DIR),
+        env={**os.environ, "NIVODIFF_SKIP_GRIDS": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "IGN_8M_UNIT_OK" in proc.stdout
+
