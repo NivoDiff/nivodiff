@@ -19,6 +19,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import pandas as pd
 import requests
 import tifffile
 import torch
@@ -30,6 +31,13 @@ from nivodiff.data.native_stability import (
     compute_ski_penetration_from_profile,
     load_latest_live_kinematics,
     load_latest_live_stability,
+)
+from nivodiff.data.safran_lite import (
+    MassifNivoseMorningState,
+    SafranLiteOI,
+    eval_nivose_ri_pixels,
+    fetch_live_nivose_season,
+    fetch_live_open_meteo_season,
 )
 from nivodiff.data.snowpack_io import SnowProfile, collate_profiles
 from nivodiff.data.snowpack_runner import (
@@ -55,6 +63,8 @@ ROOT = Path(__file__).resolve().parents[1]
 COP30_DIR = ROOT / "data" / "raw" / "terrain" / "cop30"
 TERRAIN_DIR = ROOT / "data" / "raw" / "terrain"
 LIVE_SP_DIR = ROOT / "data" / "processed" / "live_snowpack"
+LIVE_SP_V5E_DIR = ROOT / "data" / "processed" / "live_snowpack_v5e"
+LIVE_V5E_METEO_DIR = ROOT / "data" / "raw" / "live_meteo_v5e"
 OUT_DIR = ROOT / "webapp" / "data"
 
 ALL_MASSIF_KEYS: List[str] = list(ALL_FRANCE_MASSIFS.keys())
@@ -220,7 +230,7 @@ def fetch_latest_bra_all36(target_day: date) -> Dict[str, Dict[str, Any]]:
     return found
 
 
-def fetch_live_arome_all36() -> Dict[str, Dict[str, float]]:
+def fetch_live_arome_all36(use_snapshot_fallback: bool = True) -> Dict[str, Dict[str, float]]:
     """Fetch 72h live AROME/ARPEGE wind & snowfall summary for all 36 massifs (2 batched calls)."""
     from datetime import datetime, timezone
 
@@ -248,60 +258,68 @@ def fetch_live_arome_all36() -> Dict[str, Dict[str, float]]:
         lats = ",".join(f"{ALL_FRANCE_MASSIFS[k].lat_center:.4f}" for k in chunk)
         lons = ",".join(f"{ALL_FRANCE_MASSIFS[k].lon_center:.4f}" for k in chunk)
         elevs = ",".join("2500" for _ in chunk)
-        try:
-            r = requests.get(
-                url_base,
-                params={
-                    "latitude": lats,
-                    "longitude": lons,
-                    "elevation": elevs,
-                    "hourly": "temperature_2m,precipitation,snowfall,wind_speed_10m,wind_direction_10m",
-                    "past_days": 3,
-                    "forecast_days": 1,
-                    "wind_speed_unit": "ms",
-                    "timezone": "UTC",
-                },
-                timeout=20,
-            )
-            r.raise_for_status()
-            raw = r.json()
-            items = raw if isinstance(raw, list) else [raw]
-            for mk, item in zip(chunk, items):
-                h = item.get("hourly") or {}
-                times = h.get("time") or []
-                idxs = [i for i, ts in enumerate(times) if t_min <= str(ts) <= t_max]
-                if not idxs:
-                    n_all = len(h.get("temperature_2m") or [])
-                    idxs = list(range(max(0, n_all - 72), n_all))
-                if len(idxs) > 72:
-                    idxs = idxs[-72:]
-                ta = _clean_arr(h.get("temperature_2m"), idxs, 0.0)
-                pr = _clean_arr(h.get("precipitation"), idxs, 0.0)
-                sf = _clean_arr(h.get("snowfall"), idxs, 0.0)
-                vw = _clean_arr(h.get("wind_speed_10m"), idxs, 0.0)
-                wd = _clean_arr(h.get("wind_direction_10m"), idxs, 270.0)
-                # Open-Meteo snowfall is in cm (1 cm fresh snow ≈ 1 mm SWE)
-                snow_h = np.where(sf > 0, sf, np.where(ta <= 1.0, pr, 0.0))
-                snow24 = float(np.sum(snow_h[-24:]))
-                snow72 = float(np.sum(snow_h))
-                vw_mean = float(np.mean(vw))
-                vw_max = float(np.max(vw))
-                w3 = np.power(np.clip(vw, 0.0, None), 3.0)
-                rad = np.deg2rad(wd)
-                wx, wy = float(np.sum(w3 * np.sin(rad))), float(np.sum(w3 * np.cos(rad)))
-                wdir = float((math.degrees(math.atan2(wx, wy)) + 360.0) % 360.0) if (wx or wy) else 270.0
-                out[mk] = {
-                    "snow24_mm": round(snow24, 1),
-                    "snow72_mm": round(snow72, 1),
-                    "vw72_mean": round(vw_mean, 1),
-                    "vw72_max": round(vw_max, 1),
-                    "wind_drift_idx": round(snow72 * vw_mean / 10.0, 2),
-                    "wind72_dir_from_deg": round(wdir, 0),
-                    "ta24_mean": round(float(np.mean(ta[-24:])), 1),
-                }
-        except Exception as exc:
-            print(f"  WARNING live AROME chunk failed: {exc}", flush=True)
-    if len(out) < len(ALL_MASSIF_KEYS):
+        raw = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                r = requests.get(
+                    url_base,
+                    params={
+                        "latitude": lats,
+                        "longitude": lons,
+                        "elevation": elevs,
+                        "hourly": "temperature_2m,precipitation,snowfall,wind_speed_10m,wind_direction_10m",
+                        "past_days": 3,
+                        "forecast_days": 1,
+                        "wind_speed_unit": "ms",
+                        "timezone": "UTC",
+                    },
+                    timeout=25,
+                )
+                r.raise_for_status()
+                raw = r.json()
+                break
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(1.5 * (attempt + 1))
+        if raw is None:
+            print(f"  WARNING live AROME chunk failed after 3 attempts: {last_exc}", flush=True)
+            continue
+        items = raw if isinstance(raw, list) else [raw]
+        for mk, item in zip(chunk, items):
+            h = item.get("hourly") or {}
+            times = h.get("time") or []
+            idxs = [i for i, ts in enumerate(times) if t_min <= str(ts) <= t_max]
+            if not idxs:
+                n_all = len(h.get("temperature_2m") or [])
+                idxs = list(range(max(0, n_all - 72), n_all))
+            if len(idxs) > 72:
+                idxs = idxs[-72:]
+            ta = _clean_arr(h.get("temperature_2m"), idxs, 0.0)
+            pr = _clean_arr(h.get("precipitation"), idxs, 0.0)
+            sf = _clean_arr(h.get("snowfall"), idxs, 0.0)
+            vw = _clean_arr(h.get("wind_speed_10m"), idxs, 0.0)
+            wd = _clean_arr(h.get("wind_direction_10m"), idxs, 270.0)
+            # Open-Meteo snowfall is in cm (1 cm fresh snow ≈ 1 mm SWE)
+            snow_h = np.where(sf > 0, sf, np.where(ta <= 1.0, pr, 0.0))
+            snow24 = float(np.sum(snow_h[-24:]))
+            snow72 = float(np.sum(snow_h))
+            vw_mean = float(np.mean(vw))
+            vw_max = float(np.max(vw))
+            w3 = np.power(np.clip(vw, 0.0, None), 3.0)
+            rad = np.deg2rad(wd)
+            wx, wy = float(np.sum(w3 * np.sin(rad))), float(np.sum(w3 * np.cos(rad)))
+            wdir = float((math.degrees(math.atan2(wx, wy)) + 360.0) % 360.0) if (wx or wy) else 270.0
+            out[mk] = {
+                "snow24_mm": round(snow24, 1),
+                "snow72_mm": round(snow72, 1),
+                "vw72_mean": round(vw_mean, 1),
+                "vw72_max": round(vw_max, 1),
+                "wind_drift_idx": round(snow72 * vw_mean / 10.0, 2),
+                "wind72_dir_from_deg": round(wdir, 0),
+                "ta24_mean": round(float(np.mean(ta[-24:])), 1),
+            }
+    if use_snapshot_fallback and len(out) < len(ALL_MASSIF_KEYS):
         snap_path = ROOT / "data" / "raw" / "live_meteo" / "cloudrun_meta_snapshot.json"
         if snap_path.exists():
             try:
@@ -649,6 +667,191 @@ def ensure_live_snowpack_all36(target_day: date) -> Tuple[Dict[str, Dict[Tuple[i
     return all_profs, sp_date_str
 
 
+def _run_live_sp_v5e_one(args: Tuple[str, int, str, str, str]) -> Tuple[str, int, bool]:
+    import shutil
+
+    mk, elev, start_d, end_d, pq_str = args
+    try:
+        df = pd.read_parquet(pq_str)
+        actual_end = min(end_d, str(df["timestamp"].iloc[-1])[:10])
+        season_lbl = f"{start_d[:4]}_{int(start_d[:4])+1}_live"
+        last_exc: Optional[Exception] = None
+        for step_min, stab in ((30.0, "MO_MICHLMAYR"), (15.0, "MO_MICHLMAYR"), (15.0, "NEUTRAL")):
+            try:
+                run_snowpack_season(
+                    massif_key=mk,
+                    elevation_m=elev,
+                    season_label=season_lbl,
+                    start_date=start_d,
+                    end_date=actual_end,
+                    meteo_df=df,
+                    work_root=LIVE_SP_V5E_DIR,
+                    atmospheric_stability=stab,
+                    calculation_step_length=step_min,
+                    height_new_elem=0.03,
+                )
+                return mk, elev, True
+            except RuntimeError as exc:
+                last_exc = exc
+                rdir = LIVE_SP_V5E_DIR / f"{mk}_{int(elev)}m_{season_lbl}"
+                if rdir.exists():
+                    shutil.rmtree(rdir, ignore_errors=True)
+        raise last_exc or RuntimeError("SNOWPACK v5e failed")
+    except Exception as exc:
+        print(f"    WARNING live v5e SNOWPACK failed for {mk} {elev}m: {exc}", flush=True)
+        return mk, elev, False
+
+
+def ensure_live_snowpack_v5e_all36(
+    target_day: date,
+) -> Tuple[
+    Dict[str, Dict[Tuple[int, str], SnowProfile]],
+    str,
+    Dict[str, MassifNivoseMorningState],
+    str,
+    int,
+    Dict[str, Dict[str, float]],
+]:
+    """Ensure all 36 French massifs have fresh v5e SAFRAN-lite live SNOWPACK profiles & morning Nivôse states.
+
+    100% free of NASA POWER: assimilates all 27 live Météo-France Nivôse stations (`BASE/HOR`) into
+    Open-Meteo `era5_seamless` (Oct 1..J-5) + `meteofrance` AROME/ARPEGE (J-6..today) via `SafranLiteOI`.
+    """
+    t0 = time.perf_counter()
+    y0 = target_day.year if target_day.month >= 10 else target_day.year - 1
+    season_start = date(y0, 10, 1)
+    start_d = season_start.isoformat()
+    end_d = target_day.isoformat()
+
+    print(f"  [v5e] Fetching live Météo-France Nivôse obs ({y0}-09-29..{end_d}) + Open-Meteo ERA5/AROME...", flush=True)
+    niv_dfs, niv_latest_str = fetch_live_nivose_season(
+        start_date=f"{y0}-09-29",
+        end_date=end_d,
+        cache_dir=LIVE_V5E_METEO_DIR / "nivose",
+    )
+    m_dfs, s_dfs, stitch_cutoff = fetch_live_open_meteo_season(
+        target_day=target_day,
+        season_start=season_start,
+        cache_dir=LIVE_V5E_METEO_DIR / "open_meteo",
+    )
+    n_niv_active = sum(1 for df in niv_dfs.values() if len(df) > 0)
+    print(
+        f"  [v5e] Synced {n_niv_active}/27 Nivôse stations (latest={niv_latest_str or 'n/a'}) + "
+        f"{len(m_dfs)}/36 massif & {len(s_dfs)}/27 station Open-Meteo feeds in {time.perf_counter()-t0:.1f}s",
+        flush=True,
+    )
+
+    grid_ts = pd.date_range(
+        f"{y0}-09-30T00:00:00Z",
+        f"{end_d}T12:00:00Z",
+        freq="h",
+        tz="UTC",
+    )
+    oi = SafranLiteOI(
+        grid_ts=grid_ts,
+        nivose_dfs=niv_dfs,
+        era_station_dfs=s_dfs,
+        era_massif_dfs=m_dfs,
+        arome_start_utc=stitch_cutoff,
+    )
+    niv_states = oi.compute_live_morning_states(target_day, ALL_MASSIF_KEYS)
+
+    # Also build recent 72h meteo fallback from OI forcing in case AROME summary endpoint missed a massif
+    oi_meteo_fallback: Dict[str, Dict[str, float]] = {}
+
+    all_profs: Dict[str, Dict[Tuple[int, str], SnowProfile]] = {}
+    stale_jobs: List[Tuple[str, int, str, str, str]] = []
+    stale_massifs: List[str] = []
+    oi_dir = LIVE_V5E_METEO_DIR / "oi_hourly"
+    oi_dir.mkdir(parents=True, exist_ok=True)
+    LIVE_SP_V5E_DIR.mkdir(parents=True, exist_ok=True)
+
+    def _summary_72h(df_h: pd.DataFrame) -> Dict[str, float]:
+        w72 = df_h.tail(72)
+        ta = w72["temperature_c"].to_numpy(dtype=np.float64)
+        pr = w72["precip_mm"].to_numpy(dtype=np.float64)
+        vw = w72["wind_ms"].to_numpy(dtype=np.float64)
+        wd = w72["wind_dir_deg"].to_numpy(dtype=np.float64)
+        sn = np.where(ta <= 1.2, pr, 0.0)
+        sn72 = float(sn.sum())
+        sn24 = float(sn[-24:].sum())
+        vw_m = float(vw.mean())
+        w3 = np.power(np.clip(vw, 0.0, None), 3.0)
+        rad = np.deg2rad(wd)
+        wx, wy = float((w3 * np.sin(rad)).sum()), float((w3 * np.cos(rad)).sum())
+        wdir = float((math.degrees(math.atan2(wx, wy)) + 360.0) % 360.0) if (wx or wy) else 270.0
+        return {
+            "snow24_mm": round(sn24, 1),
+            "snow72_mm": round(sn72, 1),
+            "vw72_mean": round(vw_m, 1),
+            "vw72_max": round(float(vw.max()), 1),
+            "wind_drift_idx": round(sn72 * vw_m / 10.0, 2),
+            "wind72_dir_from_deg": round(wdir, 0),
+            "ta24_mean": round(float(ta[-24:].mean()), 1),
+        }
+
+    for mk in ALL_MASSIF_KEYS:
+        pmap = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk)
+        pro_d = _latest_pro_date(LIVE_SP_V5E_DIR, mk)
+        if len(pmap) >= 1 and pro_d is not None and pro_d >= target_day:
+            all_profs[mk] = pmap
+            pq25 = oi_dir / f"{mk}_2500m.parquet"
+            if pq25.exists():
+                oi_meteo_fallback[mk] = _summary_72h(pd.read_parquet(pq25))
+            else:
+                oi_meteo_fallback[mk] = _summary_72h(oi.build_massif_hourly(mk, 2500))
+        else:
+            stale_massifs.append(mk)
+            for elev in (2100, 2500):
+                df_h = oi.build_massif_hourly(mk, elev)
+                pq = oi_dir / f"{mk}_{elev}m.parquet"
+                df_h.to_parquet(pq, index=False)
+                if elev == 2500:
+                    oi_meteo_fallback[mk] = _summary_72h(df_h)
+                stale_jobs.append((mk, elev, start_d, end_d, str(pq)))
+
+    if stale_jobs:
+        t_sp = time.perf_counter()
+        print(
+            f"  [v5e] Running SAFRAN-lite live SNOWPACK for {len(stale_massifs)}/36 massifs "
+            f"({len(stale_jobs)} runs -> {end_d})...",
+            flush=True,
+        )
+        with ProcessPoolExecutor(max_workers=4) as pool:
+            done_sp = 0
+            for mk, elev, ok in pool.map(_run_live_sp_v5e_one, stale_jobs):
+                done_sp += 1
+                if done_sp % 18 == 0 or done_sp == len(stale_jobs):
+                    print(
+                        f"    [live SNOWPACK v5e] {done_sp}/{len(stale_jobs)} done ({time.perf_counter()-t_sp:.1f}s)",
+                        flush=True,
+                    )
+        for mk in stale_massifs:
+            all_profs[mk] = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk)
+
+    non_empty = [k for k, p in all_profs.items() if p]
+    for mk in ALL_MASSIF_KEYS:
+        if not all_profs.get(mk) and non_empty:
+            c0 = ALL_FRANCE_MASSIFS[mk]
+            nearest = min(
+                non_empty,
+                key=lambda k2: (ALL_FRANCE_MASSIFS[k2].lat_center - c0.lat_center) ** 2
+                + (ALL_FRANCE_MASSIFS[k2].lon_center - c0.lon_center) ** 2,
+            )
+            all_profs[mk] = all_profs[nearest]
+            print(f"  [v5e] Fallback live profile for snow-free {mk} -> {nearest}", flush=True)
+
+    fresh_dates = [d for mk in ALL_MASSIF_KEYS if (d := _latest_pro_date(LIVE_SP_V5E_DIR, mk)) is not None]
+    sp_date_str = max(fresh_dates).isoformat() if fresh_dates else end_d
+    n_at_target = sum(1 for d in fresh_dates if d >= target_day)
+    print(
+        f"  [v5e] Live SAFRAN-lite SNOWPACK synchronized: {n_at_target}/{len(ALL_MASSIF_KEYS)} massifs "
+        f"at {sp_date_str} (total {time.perf_counter()-t0:.1f}s)",
+        flush=True,
+    )
+    return all_profs, sp_date_str, niv_states, niv_latest_str, n_niv_active, oi_meteo_fallback
+
+
 def build_region_grid(
     region_name: str,
     cfg: Dict[str, Any],
@@ -658,6 +861,7 @@ def build_region_grid(
     bundle: Any,
     force_rebuild: bool = False,
     all_kin: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
+    niv_states: Optional[Dict[str, MassifNivoseMorningState]] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     lat_min, lat_max, lon_min, lon_max = cfg["bounds"]
@@ -922,6 +1126,19 @@ def build_region_grid(
                     sn24_i, sn72_i, vwmax_i, drift_i, ta_i, lee_i, float(sx_c[i]), drift_i * max(lee_i, 0.0),
                 ]
                 X_bera[j] = [float(d_lvl), float(in_c), float(d_lvl * in_c), float(rmax_lvl), float(rmax_lvl - d_lvl)]
+            X_niv_c = None
+            if bool(getattr(bundle, "uses_nivose_ri", False)):
+                X_niv_c = np.zeros((ml, 8), dtype=np.float32)
+                for j, i in enumerate(sub_idx):
+                    mk = ALL_MASSIF_KEYS[int(midx_c[i])]
+                    st_m = (niv_states or {}).get(mk)
+                    X_niv_c[j] = eval_nivose_ri_pixels(
+                        st_m,
+                        np.array([z_c[i]], dtype=np.float64),
+                        np.array([sl_c[i]], dtype=np.float64),
+                        np.array([lee_k[j]], dtype=np.float64),
+                        is_d3=is_d3,
+                    )[0]
             out = bundle.predict_grid(
                 profiles=profs_k,
                 slopes=slopes_eff_c[sub_idx],
@@ -933,6 +1150,7 @@ def build_region_grid(
                 X_bera_raw=X_bera,
                 X_native_raw=X_nat,
                 X_kin_raw=X_kin,
+                X_nivose_raw=X_niv_c,
             )
             p9[sub_idx] = out["p_b9_emp"]
             trig = out["pred_b4"].trigger
@@ -1019,6 +1237,7 @@ def build_region_grid(
         uses_nat = bool(getattr(bundle, "uses_native_stability", False))
         uses_kin = bool(getattr(bundle, "uses_surface_kinematics", False))
         uses_weac3 = bool(getattr(bundle, "uses_weac3", False))
+        uses_nivose_ri = bool(getattr(bundle, "uses_nivose_ri", False))
         use_richter = bool(getattr(bundle, "uses_richter_in_analytical", False))
         scaler_dim = len(bundle.scaler_mean) if bundle.scaler_mean is not None else 15
         n_features_gbdt = int(getattr(bundle.b9_gbdt, "n_features_in_", 0))
@@ -1093,6 +1312,12 @@ def build_region_grid(
             X_bera_m[:, 2] = d_lvl_m * in_c_m
             X_bera_m[:, 3] = rmax_m
             X_bera_m[:, 4] = rmax_m - d_lvl_m
+
+            X_niv_m = (
+                eval_nivose_ri_pixels((niv_states or {}).get(mk), zm, slm, leem, is_d3=is_d3)
+                if uses_nivose_ri
+                else None
+            )
 
             li0_m, lt_m = _trilerp_idx(leem, lee_lut)
             si0_m, st_m = _trilerp_idx(sxm, sx_lut)
@@ -1236,6 +1461,8 @@ def build_region_grid(
                                 parts.append(np.broadcast_to(kin_vec, (nc, 2)))
                         if uses_weac3 and xw_c is not None:
                             parts.append(xw_c)
+                        if uses_nivose_ri and X_niv_m is not None:
+                            parts.append(X_niv_m[sc])
 
                         n_hyb = sum(p.shape[1] for p in parts)
                         n_need = (n_features_gbdt - n_hyb) if n_features_gbdt > 0 else 5
@@ -1398,11 +1625,18 @@ def main() -> None:
 
     if args.ckpt is not None:
         ckpt_path = args.ckpt
-        v_tag = "_v4" if "v4" in ckpt_path.name else ("_v3" if "v3" in ckpt_path.name else "")
+        v_tag = (
+            "_v5e"
+            if "v5e" in ckpt_path.name
+            else ("_v4" if "v4" in ckpt_path.name else ("_v3" if "v3" in ckpt_path.name else ""))
+        )
         calib_path = ROOT / "data" / "processed" / f"empirical_calibration_france{v_tag}_report.json"
     else:
-        ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v4_calibrated.pt"
-        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v4_report.json"
+        ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v5e_calibrated.pt"
+        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v5e_report.json"
+        if not ckpt_path.exists():
+            ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v4_calibrated.pt"
+            calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v4_report.json"
         if not ckpt_path.exists():
             ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v3_calibrated.pt"
             calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v3_report.json"
@@ -1415,10 +1649,15 @@ def main() -> None:
 
     print(f"Using calibrated checkpoint: {ckpt_path.name}", flush=True)
     bundle = load_hybrid_live_bundle(ckpt_path)
+    is_v5e = bool(getattr(bundle, "uses_nivose_ri", False))
     default_ver = (
-        "NivoDiff v4 (Camptocamp + Skitour)"
-        if getattr(bundle, "b9_gbdt_skitour", None) is not None
-        else "NivoDiff v3"
+        "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses)"
+        if is_v5e
+        else (
+            "NivoDiff v4 (Camptocamp + Skitour)"
+            if getattr(bundle, "b9_gbdt_skitour", None) is not None
+            else "NivoDiff v3"
+        )
     )
     if calib_path.exists():
         calib = json.loads(calib_path.read_text(encoding="utf-8"))
@@ -1442,13 +1681,28 @@ def main() -> None:
                 },
             }
 
-    print("1/3 Fetching live BRA + 72h AROME + SNOWPACK for all 36 French massifs...", flush=True)
+    print(
+        f"1/3 Fetching live BRA + 72h AROME + {'v5e SAFRAN-lite (ERA5/AROME + 27 Nivôses)' if is_v5e else 'SNOWPACK'} "
+        "for all 36 French massifs...",
+        flush=True,
+    )
     bra_all = fetch_latest_bra_all36(target_day)
-    arome_all = fetch_live_arome_all36()
-    all_profs, snowpack_date = ensure_live_snowpack_all36(target_day)
+    arome_all = fetch_live_arome_all36(use_snapshot_fallback=not is_v5e)
+    niv_states: Optional[Dict[str, MassifNivoseMorningState]] = None
+    niv_latest_str = ""
+    n_niv_active = 0
+    oi_meteo_fallback: Dict[str, Dict[str, float]] = {}
+    if is_v5e:
+        sp_dir = LIVE_SP_V5E_DIR
+        all_profs, snowpack_date, niv_states, niv_latest_str, n_niv_active, oi_meteo_fallback = (
+            ensure_live_snowpack_v5e_all36(target_day)
+        )
+    else:
+        sp_dir = LIVE_SP_DIR
+        all_profs, snowpack_date = ensure_live_snowpack_all36(target_day)
 
     all_stab: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
-        mk: load_latest_live_stability(LIVE_SP_DIR, mk) for mk in ALL_MASSIF_KEYS
+        mk: load_latest_live_stability(sp_dir, mk) for mk in ALL_MASSIF_KEYS
     }
     non_empty_s = [k for k, v in all_stab.items() if v]
     for mk in ALL_MASSIF_KEYS:
@@ -1463,7 +1717,7 @@ def main() -> None:
     print(f"  Loaded native SNOWPACK stability for {len(non_empty_s)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
 
     all_kin: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
-        mk: load_latest_live_kinematics(LIVE_SP_DIR, mk) for mk in ALL_MASSIF_KEYS
+        mk: load_latest_live_kinematics(sp_dir, mk) for mk in ALL_MASSIF_KEYS
     }
     non_empty_k = [k for k, v in all_kin.items() if v]
     for mk in ALL_MASSIF_KEYS:
@@ -1481,7 +1735,7 @@ def main() -> None:
     for mk in ALL_MASSIF_KEYS:
         cfg = ALL_FRANCE_MASSIFS[mk]
         b = bra_all.get(mk, {})
-        met = arome_all.get(
+        met = arome_all.get(mk) or oi_meteo_fallback.get(
             mk,
             {
                 "snow24_mm": 0.0, "snow72_mm": 0.0, "vw72_mean": 3.0, "vw72_max": 5.0,
@@ -1522,7 +1776,15 @@ def main() -> None:
     regions_meta = []
     for rname, rcfg in FRANCE_REGIONS.items():
         rm = build_region_grid(
-            rname, rcfg, m_meta, all_profs, all_stab, bundle, force_rebuild=args.force, all_kin=all_kin
+            rname,
+            rcfg,
+            m_meta,
+            all_profs,
+            all_stab,
+            bundle,
+            force_rebuild=args.force,
+            all_kin=all_kin,
+            niv_states=niv_states,
         )
         rm["fy"] = int(rcfg["fy"])
         rm["fx"] = int(rcfg["fx"])
@@ -1540,9 +1802,9 @@ def main() -> None:
     )
     latest_date = valid_dates[len(valid_dates) // 2] if valid_dates else ""
     cal_blk = calib.get("calibration_nested_2a_bra") or calib["b9_calibrated_nested_oof"]
-    meta = {
+    meta: Dict[str, Any] = {
         "stride": 12,
-        "model_version": calib.get("version", "NivoDiff v3"),
+        "model_version": calib.get("version", default_ver),
         "target_date": latest_date,
         "snowpack_date": snowpack_date,
         "bounds": [41.68, 46.42, -1.32, 9.30],
@@ -1588,6 +1850,10 @@ def main() -> None:
             ],
         },
     }
+    if is_v5e:
+        meta["forcing_pipeline"] = "SAFRAN-lite (ERA5-Seamless / AROME + 27 Nivôses)"
+        meta["nivose_date"] = niv_latest_str
+        meta["nivose_stations_active"] = int(n_niv_active)
     meta_path = OUT_DIR / "france_meta.json"
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     total_mb = sum((OUT_DIR / r["file"]).stat().st_size for r in regions_meta) / 1e6

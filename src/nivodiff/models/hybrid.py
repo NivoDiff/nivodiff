@@ -172,6 +172,7 @@ class HybridLiveBundle:
     uses_native_stability: bool = False
     uses_surface_kinematics: bool = False
     uses_weac3: bool = False
+    uses_nivose_ri: bool = False
     uses_richter_in_analytical: bool = False
     b1_scaler: Optional[Any] = None
     b1_logreg: Optional[Any] = None
@@ -228,6 +229,7 @@ class HybridLiveBundle:
         X_bera_raw: Optional[np.ndarray] = None,
         X_native_raw: Optional[np.ndarray] = None,
         X_kin_raw: Optional[np.ndarray] = None,
+        X_nivose_raw: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """Run differentiable physics + hybrid models + empirical probabilities on a slope grid."""
         batch = collate_profiles(profiles)
@@ -273,6 +275,11 @@ class HybridLiveBundle:
             if self.uses_weac3:
                 from nivodiff.physics.anticrack import compute_weac_mixed_mode_features
                 parts.append(compute_weac_mixed_mode_features(profiles, slopes))
+            if self.uses_nivose_ri:
+                if X_nivose_raw is not None:
+                    parts.append(np.asarray(X_nivose_raw, dtype=np.float32))
+                else:
+                    parts.append(np.zeros((len(profiles), 8), dtype=np.float32))
             X_hyb = np.hstack(parts).astype(np.float32)
 
         if self.b8_gbdt is not None and X_hyb is not None:

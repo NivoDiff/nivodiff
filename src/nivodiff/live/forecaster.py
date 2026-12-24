@@ -262,6 +262,7 @@ def load_hybrid_live_bundle(ckpt_path: Path):
         uses_native_stability=bool(ckpt.get("uses_native_stability", False)),
         uses_surface_kinematics=bool(ckpt.get("uses_surface_kinematics", False)),
         uses_weac3=bool(ckpt.get("uses_weac3", False)),
+        uses_nivose_ri=bool(ckpt.get("uses_nivose_ri", False)),
         uses_richter_in_analytical=bool(ckpt.get("uses_richter_in_analytical", False)),
         b1_scaler=ckpt.get("b1_scaler"),
         b1_logreg=ckpt.get("b1_logreg"),

@@ -1690,7 +1690,10 @@
           : hdrLabel,
       ];
       if (meteoFull) tipParts.push(meteoFull);
-      if (spShort) tipParts.push(`Manteau neigeux SNOWPACK simulé au ${spShort}`);
+      if (spShort) {
+        const nivTxt = state.nivoseCount ? ` (ERA5/AROME + ${state.nivoseCount} Nivôses)` : "";
+        tipParts.push(`Manteau neigeux SNOWPACK${nivTxt} simulé au ${spShort}`);
+      }
       hdr.title = tipParts.join(" · ");
       const changed = braSync.version && braSync.version !== state.braVersion;
       if (braSync.version) state.braVersion = braSync.version;
@@ -1701,6 +1704,7 @@
     // (avoids fetching a wasted first batch of tiles with v=init before /api/meta responds).
     metaFetchPromise.then((r) => r.json()).then((meta) => {
       if (meta.snowpack_date) state.snowpackDate = meta.snowpack_date;
+      if (meta.nivose_stations_active) state.nivoseCount = meta.nivose_stations_active;
       applyBraSync(meta.braSync, meta.target_date);
       populateMassifSelect(meta.massifs);
       updateMapHint();
