@@ -80,16 +80,57 @@ def _align_df_to_v5_archive(
     else:
         df["event_date"] = pd.to_datetime(df["event_date"]).dt.tz_localize(None).dt.normalize().astype("datetime64[ns]")
 
-    if "sim_elev" not in df.columns:
-        site_elev = df["elevation_max"].fillna(df["dem_elevation_m"]).fillna(2300.0)
-        df["sim_elev"] = np.where(site_elev < 2300.0, DEFAULT_ELEVATIONS_M[0], DEFAULT_ELEVATIONS_M[1])
-    else:
-        df["sim_elev"] = df["sim_elev"].astype(int)
-
     m5 = meteo_v5.copy()
     m5["date"] = pd.to_datetime(m5["date"]).dt.tz_localize(None).dt.normalize().astype("datetime64[ns]")
     m5["sim_elev"] = m5["sim_elev"].astype(int)
 
+    # Discover available elevation bands per massif directly from the archive's meteo table
+    bands_by_massif: Dict[str, Tuple[int, ...]] = {
+        str(mk): tuple(sorted(int(e) for e in grp["sim_elev"].unique()))
+        for mk, grp in m5.groupby("massif", sort=False)
+    }
+
+    site_elev = df["elevation_max"].fillna(df["dem_elevation_m"]).fillna(2300.0).to_numpy(dtype=np.float64)
+    massif_arr = df["massif"].astype(str).to_numpy()
+    aspect_arr = df["sim_aspect"].astype(str).to_numpy()
+    date_arr = df["event_date"].dt.strftime("%Y-%m-%d").to_numpy()
+
+    profs: List[SnowProfile] = []
+    summaries: List[np.ndarray] = []
+    valid_mask = np.zeros(len(df), dtype=bool)
+    chosen_elev = np.full(len(df), 2500, dtype=np.int32)
+    prof_cache: Dict[Tuple[str, int, str, str], Any] = {}
+
+    for i in range(len(df)):
+        mk = massif_arr[i]
+        bands = bands_by_massif.get(mk, tuple(DEFAULT_ELEVATIONS_M))
+        zi = float(site_elev[i])
+        # Primary snap: nearest band; fallback prefers higher bands if a low band (e.g. 1700m) is snow-free
+        primary = min(bands, key=lambda e: (abs(zi - float(e)), -e))
+        cand_order = [primary] + sorted(
+            [e for e in bands if e != primary],
+            key=lambda e: (0 if e > primary else 1, abs(e - primary)),
+        )
+        found_prof = None
+        found_el = primary
+        for el in cand_order:
+            key = (mk, int(el), aspect_arr[i], date_arr[i])
+            if key not in prof_cache:
+                prof_cache[key] = archive_v5.get_profile(*key)
+            prof = prof_cache[key]
+            if prof is not None and prof.num_layers >= 2 and prof.total_depth >= 0.10:
+                found_prof = prof
+                found_el = int(el)
+                break
+        if found_prof is None:
+            continue
+        chosen_elev[i] = found_el
+        profs.append(found_prof)
+        summaries.append(extract_snowpack_summary_features(found_prof))
+        valid_mask[i] = True
+
+    df["sim_elev"] = chosen_elev
+    df = df.loc[valid_mask].reset_index(drop=True)
     df = df.merge(
         m5,
         left_on=["massif", "sim_elev", "event_date"],
@@ -106,22 +147,7 @@ def _align_df_to_v5_archive(
         df["winstral_sx_deg"] = np.array([compute_winstral_sx(h_mat[i], w_dir[i]) for i in range(len(df))], dtype=np.float32)
         df["lee_alignment"] = np.array([compute_lee_alignment(asp_deg[i], w_dir[i]) for i in range(len(df))], dtype=np.float32)
 
-    profs: List[SnowProfile] = []
-    summaries: List[np.ndarray] = []
-    valid_mask = np.zeros(len(df), dtype=bool)
-    prof_cache: Dict[Tuple[str, int, str, str], Any] = {}
-    for i, row in df.iterrows():
-        key = (str(row["massif"]), int(row["sim_elev"]), str(row["sim_aspect"]), row["event_date"].strftime("%Y-%m-%d"))
-        if key not in prof_cache:
-            prof_cache[key] = archive_v5.get_profile(*key)
-        prof = prof_cache[key]
-        if prof is None or prof.num_layers < 2 or prof.total_depth < 0.10:
-            continue
-        profs.append(prof)
-        summaries.append(extract_snowpack_summary_features(prof))
-        valid_mask[i] = True
-
-    return df.loc[valid_mask].reset_index(drop=True), profs, np.vstack(summaries), valid_mask
+    return df, profs, np.vstack(summaries), valid_mask
 
 
 def _build_56_features(df: pd.DataFrame, profs: List[SnowProfile], X_snow: np.ndarray, sp_lookup: dict) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:

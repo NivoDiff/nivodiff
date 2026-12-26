@@ -42,8 +42,11 @@ from nivodiff.data.safran_lite import (
 from nivodiff.data.snowpack_io import SnowProfile, collate_profiles
 from nivodiff.data.snowpack_runner import (
     OPEN_METEO_HOURLY_VARS,
+    massif_elevations_m,
+    nearest_massif_elevation_m,
     open_meteo_to_dataframe,
     run_snowpack_season,
+    vertical_band_weights,
 )
 from nivodiff.data.terrain import azimuth_to_aspect_8, compute_lee_alignment, compute_runout_alpha_grid
 from nivodiff.live.forecaster import (
@@ -403,10 +406,14 @@ def fetch_recent_open_meteo_all36(past_days: int = 6) -> Dict[str, dict]:
     return out
 
 
-def _latest_pro_date(live_sp_dir: Path, massif_key: str) -> Optional[date]:
-    """Return the oldest (bottleneck) latest timestamp date across 2100m and 2500m .pro files."""
+def _latest_pro_date(
+    live_sp_dir: Path,
+    massif_key: str,
+    elevations: Optional[Tuple[int, ...]] = None,
+) -> Optional[date]:
+    """Return the oldest (bottleneck) latest timestamp date across required elevation .pro files."""
     dates: List[date] = []
-    for elev in (2100, 2500):
+    for elev in (elevations if elevations is not None else (2100, 2500)):
         matches = sorted(live_sp_dir.glob(f"{massif_key}_{elev}m_*_live"))
         if not matches:
             return None
@@ -791,8 +798,9 @@ def ensure_live_snowpack_v5e_all36(
         }
 
     for mk in ALL_MASSIF_KEYS:
-        pmap = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk)
-        pro_d = _latest_pro_date(LIVE_SP_V5E_DIR, mk)
+        m_elevs = massif_elevations_m(mk, four_band=True)
+        pmap = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
+        pro_d = _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
         if len(pmap) >= 1 and pro_d is not None and pro_d >= target_day:
             all_profs[mk] = pmap
             pq25 = oi_dir / f"{mk}_2500m.parquet"
@@ -802,7 +810,7 @@ def ensure_live_snowpack_v5e_all36(
                 oi_meteo_fallback[mk] = _summary_72h(oi.build_massif_hourly(mk, 2500))
         else:
             stale_massifs.append(mk)
-            for elev in (2100, 2500):
+            for elev in m_elevs:
                 df_h = oi.build_massif_hourly(mk, elev)
                 pq = oi_dir / f"{mk}_{elev}m.parquet"
                 df_h.to_parquet(pq, index=False)
@@ -813,7 +821,7 @@ def ensure_live_snowpack_v5e_all36(
     if stale_jobs:
         t_sp = time.perf_counter()
         print(
-            f"  [v5e] Running SAFRAN-lite live SNOWPACK for {len(stale_massifs)}/36 massifs "
+            f"  [v5e] Running SAFRAN-lite 4-band live SNOWPACK for {len(stale_massifs)}/36 massifs "
             f"({len(stale_jobs)} runs -> {end_d})...",
             flush=True,
         )
@@ -821,13 +829,14 @@ def ensure_live_snowpack_v5e_all36(
             done_sp = 0
             for mk, elev, ok in pool.map(_run_live_sp_v5e_one, stale_jobs):
                 done_sp += 1
-                if done_sp % 18 == 0 or done_sp == len(stale_jobs):
+                if done_sp % 20 == 0 or done_sp == len(stale_jobs):
                     print(
                         f"    [live SNOWPACK v5e] {done_sp}/{len(stale_jobs)} done ({time.perf_counter()-t_sp:.1f}s)",
                         flush=True,
                     )
         for mk in stale_massifs:
-            all_profs[mk] = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk)
+            m_elevs = massif_elevations_m(mk, four_band=True)
+            all_profs[mk] = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
 
     non_empty = [k for k, p in all_profs.items() if p]
     for mk in ALL_MASSIF_KEYS:
@@ -841,7 +850,11 @@ def ensure_live_snowpack_v5e_all36(
             all_profs[mk] = all_profs[nearest]
             print(f"  [v5e] Fallback live profile for snow-free {mk} -> {nearest}", flush=True)
 
-    fresh_dates = [d for mk in ALL_MASSIF_KEYS if (d := _latest_pro_date(LIVE_SP_V5E_DIR, mk)) is not None]
+    fresh_dates = [
+        d
+        for mk in ALL_MASSIF_KEYS
+        if (d := _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=massif_elevations_m(mk, four_band=True))) is not None
+    ]
     sp_date_str = max(fresh_dates).isoformat() if fresh_dates else end_d
     n_at_target = sum(1 for d in fresh_dates if d >= target_day)
     print(
@@ -1005,9 +1018,17 @@ def build_region_grid(
     def _pick_station(mapping: Dict[Tuple[int, str], Any], se: int, a4: str) -> Any:
         if not mapping:
             return None
-        for key in ((se, a4), (2500, a4), (se, "N"), (2500, "N")):
-            if key in mapping:
-                return mapping[key]
+        if (se, a4) in mapping:
+            return mapping[(se, a4)]
+        # Walk nearest available elevations on requested aspect (prefer higher band if low band melted out)
+        elevs_avail = sorted({int(e) for (e, _) in mapping.keys()})
+        ordered = sorted(elevs_avail, key=lambda e: (0 if e >= se else 1, abs(e - se)))
+        for cand_e in ordered:
+            if (cand_e, a4) in mapping:
+                return mapping[(cand_e, a4)]
+        for cand_e in ordered:
+            if (cand_e, "N") in mapping:
+                return mapping[(cand_e, "N")]
         return next(iter(mapping.values()))
 
     def _eval_massif_danger_vec(
@@ -1066,7 +1087,9 @@ def build_region_grid(
                 mm = m_meta[mk]
                 mi = mm["meteo"]
                 zi = float(z_c[i])
-                se = 2100 if zi < 2300.0 else 2500
+                pmap = all_profs[mk]
+                avail_e = sorted({int(e) for (e, _) in pmap.keys()}) or [2100, 2500]
+                se = nearest_massif_elevation_m(mk, zi, available=avail_e)
                 wdir = float(mi["wind72_dir_from_deg"])
                 asp8 = azimuth_to_aspect_8(float(asp_c[i]))
                 a4 = ASPECT_TO_4[asp8]
@@ -1323,7 +1346,6 @@ def build_region_grid(
             si0_m, st_m = _trilerp_idx(sxm, sx_lut)
             ki0_m, kt_m = _trilerp_idx(sleffm, sl_lut)
 
-            we_hi = np.clip((zm - 2100.0) / 400.0, 0.0, 1.0).astype(np.float32)
             q_asp = (aspm % 360.0) / 90.0
             a0 = np.floor(q_asp).astype(np.int32) % 4
             wa1 = (q_asp - np.floor(q_asp)).astype(np.float32)
@@ -1335,8 +1357,11 @@ def build_region_grid(
             drifts_a = np.full(n_lut, drift_i, dtype=np.float32)
             sn72s_a = np.full(n_lut, sn72_i, dtype=np.float32)
 
-            for se_i, se in ((0, 2100), (1, 2500)):
-                we = (1.0 - we_hi) if se_i == 0 else we_hi
+            avail_elevs = sorted({int(e) for (e, _) in pmap.keys()}) or [2100, 2500]
+            we_mat = vertical_band_weights(zm, avail_elevs)
+
+            for se_i, se in enumerate(avail_elevs):
+                we = we_mat[:, se_i]
                 for a4_i, a4 in enumerate(asp4_names):
                     wa = np.where(a0 == a4_i, 1.0 - wa1, np.where(a1 == a4_i, wa1, 0.0)).astype(np.float32)
                     w_st = we * wa
@@ -1854,6 +1879,7 @@ def main() -> None:
         meta["forcing_pipeline"] = "SAFRAN-lite (ERA5-Seamless / AROME + 27 Nivôses)"
         meta["nivose_date"] = niv_latest_str
         meta["nivose_stations_active"] = int(n_niv_active)
+        meta["snowpack_elevations_m"] = sorted({int(e) for pm in all_profs.values() for (e, _) in pm.keys()})
     meta_path = OUT_DIR / "france_meta.json"
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     total_mb = sum((OUT_DIR / r["file"]).stat().st_size for r in regions_meta) / 1e6

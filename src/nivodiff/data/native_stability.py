@@ -184,10 +184,14 @@ def parse_latest_pro_stability(pro_path: Path) -> np.ndarray:
     return np.asarray(_pack_risk(sn38, sk38, sdef, ssi_min, rc_min), dtype=np.float32)
 
 
-def load_latest_live_stability(live_snowpack_dir: Path, massif_key: str) -> Dict[Tuple[int, str], np.ndarray]:
+def load_latest_live_stability(
+    live_snowpack_dir: Path,
+    massif_key: str,
+    elevations: Tuple[int, ...] = (1700, 2100, 2500, 3000),
+) -> Dict[Tuple[int, str], np.ndarray]:
     """Load latest native stability vectors matching ``_load_latest_live_profiles`` keys."""
     out: Dict[Tuple[int, str], np.ndarray] = {}
-    for elev in (2100, 2500):
+    for elev in elevations:
         matches = sorted(live_snowpack_dir.glob(f"{massif_key}_{elev}m_*_live"))
         if not matches:
             continue
@@ -373,10 +377,14 @@ def parse_latest_pro_kinematics(pro_path: Path) -> np.ndarray:
     return np.asarray(_compute_kinematics_from_arrays(h_raw, rho_raw, visc_raw), dtype=np.float32)
 
 
-def load_latest_live_kinematics(live_snowpack_dir: Path, massif_key: str) -> Dict[Tuple[int, str], np.ndarray]:
+def load_latest_live_kinematics(
+    live_snowpack_dir: Path,
+    massif_key: str,
+    elevations: Tuple[int, ...] = (1700, 2100, 2500, 3000),
+) -> Dict[Tuple[int, str], np.ndarray]:
     """Load latest ``[visc_top40, Pk]`` vectors matching ``load_latest_live_stability`` keys."""
     out: Dict[Tuple[int, str], np.ndarray] = {}
-    for elev in (2100, 2500):
+    for elev in elevations:
         matches = sorted(live_snowpack_dir.glob(f"{massif_key}_{elev}m_*_live"))
         if not matches:
             continue

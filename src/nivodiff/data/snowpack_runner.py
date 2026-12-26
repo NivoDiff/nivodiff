@@ -64,6 +64,64 @@ STUDY_WINTERS_9Y: Tuple[Tuple[str, str, str], ...] = (
 )
 
 DEFAULT_ELEVATIONS_M: Tuple[int, ...] = (2100, 2500)
+EXTENDED_ELEVATIONS_M: Tuple[int, ...] = (1700, 2100, 2500, 3000)
+HIGH_BAND_MIN_MASSIF_MAX_M: float = 2850.0
+
+
+def massif_elevations_m(massif_key: str, four_band: bool = True) -> Tuple[int, ...]:
+    """Return SNOWPACK simulation elevations for a French BRA massif.
+
+    In 4-band mode:
+      - Low band (1700 m), mid bands (2100 m, 2500 m) run on all 36 massifs.
+      - High alpine band (3000 m) runs adaptively on massifs with ele_max >= 2850 m
+        (26/36 massifs), avoiding unphysical stations above Prealps / Basque summits.
+    """
+    if not four_band:
+        return DEFAULT_ELEVATIONS_M
+    cfg = get_massif(massif_key)
+    if float(cfg.ele_max) >= HIGH_BAND_MIN_MASSIF_MAX_M:
+        return (1700, 2100, 2500, 3000)
+    return (1700, 2100, 2500)
+
+
+def nearest_massif_elevation_m(
+    massif_key: str,
+    site_elev_m: float,
+    available: Optional[Sequence[int]] = None,
+) -> int:
+    """Snap a site elevation to the nearest available SNOWPACK elevation band."""
+    bands = tuple(sorted(int(e) for e in (available if available is not None else massif_elevations_m(massif_key))))
+    if not bands:
+        return 2500
+    z = float(site_elev_m)
+    return min(bands, key=lambda e: (abs(z - float(e)), -e))
+
+
+def vertical_band_weights(z_m: np.ndarray, elevs: Sequence[int]) -> np.ndarray:
+    """Compute piecewise-linear vertical blending weights across sorted elevation bands.
+
+    Returns an ``(N, K)`` float32 matrix whose rows sum strictly to 1.0, clamped to the
+    lowest/highest band outside ``[elevs[0], elevs[-1]]``.
+    """
+    z = np.asarray(z_m, dtype=np.float64).reshape(-1)
+    bands = np.asarray(sorted(int(e) for e in elevs), dtype=np.float64)
+    k = len(bands)
+    w = np.zeros((len(z), k), dtype=np.float32)
+    if k == 0:
+        return w
+    if k == 1:
+        w[:, 0] = 1.0
+        return w
+    z_clamped = np.clip(z, bands[0], bands[-1])
+    hi_idx = np.clip(np.searchsorted(bands, z_clamped, side="right"), 1, k - 1)
+    lo_idx = hi_idx - 1
+    span = np.maximum(bands[hi_idx] - bands[lo_idx], 1.0)
+    alpha = ((z_clamped - bands[lo_idx]) / span).astype(np.float32)
+    rows = np.arange(len(z))
+    w[rows, lo_idx] = 1.0 - alpha
+    w[rows, hi_idx] += alpha
+    return w
+
 
 # Virtual slopes matching SLF SNOWPACK NUMBER_SLOPES = 5 convention:
 # suffix "" = flat, "1" = N (0°), "2" = E (90°), "3" = S (180°), "4" = W (270°)
