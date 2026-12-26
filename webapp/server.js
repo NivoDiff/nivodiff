@@ -11,6 +11,7 @@ const {
   createIgnDemCache,
   latLonToMetaKey,
   sampleMetaTileAtLatLon,
+  sampleMicroReliefAtLatLon,
   serializePatchForWorker,
 } = require("./ign_dem");
 const {
@@ -619,16 +620,29 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
   const z10 = buf[o10] | (buf[o10 + 1] << 8);
   const z01 = buf[o01] | (buf[o01 + 1] << 8);
   const z11 = buf[o11] | (buf[o11 + 1] << 8);
-  const z = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
+  let z = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
+
+  const baseM = bra.state.baseMassifs[rawMIdx];
+  const liveM = bra.state.liveMassifs[rawMIdx];
+  const windDirLive = liveM.wind_dir ?? baseM.wind_dir ?? 270;
 
   let sl = -1, asp = -1;
   let demSource = "copernicus_30m";
+  let ignMicro = null;
   if (ignTile) {
-    const ignSample = sampleMetaTileAtLatLon(ignTile, lat, lon);
-    if (ignSample) {
-      sl = ignSample.slope;
-      asp = ignSample.aspect;
+    ignMicro = sampleMicroReliefAtLatLon(ignTile, lat, lon, windDirLive);
+    if (ignMicro) {
+      z = ignMicro.elev;
+      sl = ignMicro.slope;
+      asp = ignMicro.aspect;
       demSource = "ign_8m";
+    } else {
+      const ignSample = sampleMetaTileAtLatLon(ignTile, lat, lon);
+      if (ignSample) {
+        sl = ignSample.slope;
+        asp = ignSample.aspect;
+        demSource = "ign_8m";
+      }
     }
   }
   if ((sl < 0 || asp < 0) && reg.hr) {
@@ -642,9 +656,8 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     asp = bilerpAspect(buf, o00, o10, o01, o11, oNear, w00, w10, w01, w11, 3);
   }
   const asp8 = azToAsp8(asp);
-  const sx = bilerpU8(4) - 40;
-  const baseM = bra.state.baseMassifs[rawMIdx];
-  const liveM = bra.state.liveMassifs[rawMIdx];
+  const sxGrid = bilerpU8(4) - 40;
+  const sx = ignMicro ? ignMicro.sx8m : sxGrid;
 
   const isD3 = scen === "d3";
   const p9 = sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, rawMIdx, isD3 ? 7 : 6, w00, w10, w01, w11, o00, o10, o01, o11, oNear) / 500.0;
@@ -656,7 +669,7 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
   let danger, critW, dLocal, dLocalRaw, mLocal, pLive;
   if (isD3) {
     danger = 3;
-    const lee = -Math.cos(((asp - (liveM.wind_dir ?? baseM.wind_dir ?? 270)) * Math.PI) / 180);
+    const lee = -Math.cos(((asp - windDirLive) * Math.PI) / 180);
     const leeW = Math.max(0, Math.min(1, (lee + 0.35) / 0.40));
     const northW = aspectCritWeight(asp, D3_NORTH_SET);
     critW = Math.max(leeW, northW);
@@ -673,7 +686,7 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     const critWBase = aspectCritWeight(asp, bra.state.baseCritSets[rawMIdx]);
     danger = dangerForElevation(liveM, z, lat, lon);
     critW = aspectCritWeight(asp, bra.state.liveCritSets[rawMIdx]);
-    const res = computePixelLiveRisk(p9, pRefBase, critWBase, danger, critW, asp, sx, baseM, liveM);
+    const res = computePixelLiveRisk(p9, pRefBase, critWBase, danger, critW, asp, sxGrid, baseM, liveM);
     dLocal = res.dLocal;
     dLocalRaw = res.dLocalRaw;
     mLocal = res.mLocal;
@@ -698,6 +711,21 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
   const frTotal = frSlope * frAspect * frGroup * frTrack * frForest;
   const rrMunter = pd / frTotal;
   const rrNivo = rrMunter * mLocal;
+
+  const microRelief = ignMicro
+    ? {
+        source: "ign_8m",
+        curv_prof: Number(ignMicro.curvProf.toFixed(2)),
+        curv_plan: Number(ignMicro.curvPlan.toFixed(2)),
+        tpi_25m: Number(ignMicro.tpi25.toFixed(1)),
+        tpi_80m: Number(ignMicro.tpi80.toFixed(1)),
+        slope_std_25m: Number(ignMicro.slopeStd25.toFixed(1)),
+        slope_max_30m: Math.round(ignMicro.slopeMax30),
+        sx_8m: Math.round(ignMicro.sx8m),
+        trap_score: Number(ignMicro.trapScore.toFixed(2)),
+        kind: ignMicro.kind,
+      }
+    : null;
 
   return {
     lat: Number(lat.toFixed(5)),
@@ -735,6 +763,7 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     isRunoutExposed,
     bra_version: bra.state.version,
     dem_source: demSource,
+    micro_relief: microRelief,
     z: Math.round(z),
     slope: Math.round(sl),
     aspect: Math.round(asp),
@@ -1139,6 +1168,8 @@ app.post("/api/route", async (req, res) => {
   let maxSlope = 0;
   let prevElev = null;
   let runoutHits = 0;
+  let terrainTrapHits = 0;
+  let convexRolloverHits = 0;
   let maxRank = 0;
   let maxLevel = "safe";
   const expM = { critical: 0, danger: 0, caution: 0, runout: 0, safe: 0, snowfree: 0 };
@@ -1184,6 +1215,10 @@ app.post("/api/route", async (req, res) => {
       if (info.isSnowFree) continue;
       if (info.slope > maxSlope) maxSlope = info.slope;
       if (info.isRunoutExposed) runoutHits++;
+      if (info.micro_relief) {
+        if (info.micro_relief.kind === "terrain_trap") terrainTrapHits++;
+        else if (info.micro_relief.kind === "convex_rollover") convexRolloverHits++;
+      }
       const gate = 1.0 / (1.0 + Math.exp(-(info.slope - 28.5) / 2.2));
       const runoutBonus = info.isRunoutExposed ? 0.35 : 0;
       const score = info.rrNivo * gate * (1 + Math.max(0, info.slope - 28) * 0.04) + runoutBonus;
@@ -1340,6 +1375,8 @@ app.post("/api/route", async (req, res) => {
     dplusM: Math.round(dplusM),
     maxSlope: Math.round(maxSlope),
     runoutHits,
+    terrainTrapHits,
+    convexRolloverHits,
     maxLevel: maxRank === 0 ? "safe" : maxLevel,
     exposure,
     passages: topPassages,

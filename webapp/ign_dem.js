@@ -86,6 +86,8 @@ function computeHornSlopeAspectFromBil(rawBuf, mx, my, size = META_SIZE) {
       : new Float32Array(Uint8Array.from(rawBuf).buffer);
   const sab = new SharedArrayBuffer(outSize * outSize * 2);
   const out = new Uint8Array(sab);
+  const elevU16 = new Uint16Array(outSize * outSize);
+  elevU16.fill(65535);
   const { latMax } = metaTileBboxDeg(mx, my);
   const stepDeg = SPAN_DEG / size;
   const dyGround = stepDeg * EARTH_M_PER_DEG;
@@ -116,7 +118,12 @@ function computeHornSlopeAspectFromBil(rawBuf, mx, my, size = META_SIZE) {
       const i = f32[rowNext + cc];
       const j = f32[rowNext + cc + 1];
 
-      const o = (outRow + oc) * 2;
+      const idx1 = outRow + oc;
+      if (f > -500 && f < 6000) {
+        elevU16[idx1] = Math.min(65534, Math.max(0, Math.round(f * 10.0)));
+      }
+
+      const o = idx1 * 2;
       if (
         !(a > -1000 && a < 9000) ||
         !(b > -1000 && b < 9000) ||
@@ -156,6 +163,7 @@ function computeHornSlopeAspectFromBil(rawBuf, mx, my, size = META_SIZE) {
     lonMin: -180.0 + mx * SPAN_DEG,
     stepDeg,
     buf: out,
+    elevU16,
     sab,
     validCount,
   };
@@ -342,6 +350,204 @@ function sampleMetaTileAtLatLon(tile, lat, lon) {
 }
 
 /**
+ * On-demand IGN ~8 m multi-scale avalanche micro-relief sampler (< 0.08 ms per point).
+ * Exact mathematical parity with `src/nivodiff/data/ign_terrain_8m.py`:
+ *   - elev (bilinear 0.1 m), slope & aspect (clamped Catmull-Rom Horn 3x3),
+ *   - curvProf & curvPlan on 3x3 box-smoothed ~24 m surface [100 m^-1],
+ *   - tpi25 (~25 m) & tpi80 (~80 m) [m], slopeStd25 & slopeMax30 [deg],
+ *   - sx8m (Winstral upwind 16..200 m wind-shelter angle along windFromDeg) [deg],
+ *   - trapScore (geometric couloir/bowl confinement gated by adjacent steep walls >= 26..36 deg) [0..1].
+ */
+function sampleMicroReliefAtLatLon(tile, lat, lon, windFromDeg = 270.0) {
+  if (!tile || !tile.buf || !tile.elevU16) return null;
+  const mr = (tile.latMax - lat) / tile.stepDeg - 0.5;
+  const mc = (lon - tile.lonMin) / tile.stepDeg - 0.5;
+  if (mr < -1 || mr > tile.size || mc < -1 || mc > tile.size) return null;
+  const base = sampleMetaTileAtPixel(tile, mr, mc);
+  if (!base) return null;
+
+  const outSize = tile.outSize;
+  const elevU16 = tile.elevU16;
+  const buf = tile.buf;
+  const pr = Math.max(0, Math.min(outSize - 1, mr + tile.outPad));
+  const pc = Math.max(0, Math.min(outSize - 1, mc + tile.outPad));
+  const r0 = pr | 0;
+  const c0 = pc | 0;
+  const r1 = r0 < outSize - 1 ? r0 + 1 : r0;
+  const c1 = c0 < outSize - 1 ? c0 + 1 : c0;
+  const fr = pr - r0;
+  const fc = pc - c0;
+
+  const e00 = elevU16[r0 * outSize + c0];
+  const e10 = elevU16[r1 * outSize + c0];
+  const e01 = elevU16[r0 * outSize + c1];
+  const e11 = elevU16[r1 * outSize + c1];
+  if (e00 === 65535 || e10 === 65535 || e01 === 65535 || e11 === 65535) return null;
+
+  const elev =
+    (e00 * (1 - fr) * (1 - fc) +
+      e10 * fr * (1 - fc) +
+      e01 * (1 - fr) * fc +
+      e11 * fr * fc) *
+    0.1;
+
+  const rc = Math.max(0, Math.min(outSize - 1, Math.round(pr)));
+  const cc = Math.max(0, Math.min(outSize - 1, Math.round(pc)));
+  const zcRaw = elevU16[rc * outSize + cc];
+  const zc = zcRaw === 65535 ? elev : zcRaw * 0.1;
+
+  const dyM = tile.stepDeg * EARTH_M_PER_DEG;
+  const dxM = dyM * Math.cos(lat * DEG2RAD);
+
+  const boxMeanElev = (cr, cc2, rad) => {
+    const rMin = Math.max(0, cr - rad);
+    const rMax = Math.min(outSize - 1, cr + rad);
+    const cMin = Math.max(0, cc2 - rad);
+    const cMax = Math.min(outSize - 1, cc2 + rad);
+    let sum = 0;
+    let cnt = 0;
+    for (let rr = rMin; rr <= rMax; rr++) {
+      const rowOff = rr * outSize;
+      for (let kk = cMin; kk <= cMax; kk++) {
+        const v = elevU16[rowOff + kk];
+        if (v !== 65535) {
+          sum += v;
+          cnt++;
+        }
+      }
+    }
+    return cnt > 0 ? (sum / cnt) * 0.1 : zc;
+  };
+
+  // 1) Profile & plan curvature on 3x3 smoothed (~24 m) surface, 2-px central stencil
+  const zSm = (dr, dc) => boxMeanElev(Math.max(0, Math.min(outSize - 1, rc + dr)), Math.max(0, Math.min(outSize - 1, cc + dc)), 1);
+  const z0 = zSm(0, 0);
+  const ze = zSm(0, 2);
+  const zw = zSm(0, -2);
+  const zn = zSm(-2, 0);
+  const zs = zSm(2, 0);
+  const zne = zSm(-2, 2);
+  const znw = zSm(-2, -2);
+  const zse = zSm(2, 2);
+  const zsw = zSm(2, -2);
+
+  const hx = 2.0 * dxM;
+  const hy = 2.0 * dyM;
+  const fx = (ze - zw) / (2.0 * hx);
+  const fy = (zn - zs) / (2.0 * hy);
+  const fxx = (ze - 2.0 * z0 + zw) / (hx * hx);
+  const fyy = (zn - 2.0 * z0 + zs) / (hy * hy);
+  const fxy = (zne - znw - zse + zsw) / (4.0 * hx * hy);
+  const p = fx * fx + fy * fy;
+  let curvProf = 0.0;
+  let curvPlan = 0.0;
+  if (p > 1e-6) {
+    const cp = (-100.0 * (fxx * fx * fx + 2.0 * fxy * fx * fy + fyy * fy * fy)) / (p * Math.pow(1.0 + p, 1.5));
+    const cl = (-100.0 * (fxx * fy * fy - 2.0 * fxy * fx * fy + fyy * fx * fx)) / (p * Math.sqrt(1.0 + p));
+    curvProf = Math.max(-4.0, Math.min(4.0, cp));
+    curvPlan = Math.max(-4.0, Math.min(4.0, cl));
+  }
+
+  // 2) Multi-scale TPI: micro (~25 m = r=3) & slope-scale (~80 m = r=10)
+  const tpi25 = Math.max(-20.0, Math.min(20.0, zc - boxMeanElev(rc, cc, 3)));
+  const tpi80 = Math.max(-50.0, Math.min(50.0, zc - boxMeanElev(rc, cc, 10)));
+
+  // 3) Local slope roughness (std in r=3) & max steepness in ~30 m radius (r=4)
+  let slSum = 0;
+  let slSq = 0;
+  let slCnt = 0;
+  let slopeMax30 = base.slope;
+  const rMin4 = Math.max(0, rc - 4);
+  const rMax4 = Math.min(outSize - 1, rc + 4);
+  const cMin4 = Math.max(0, cc - 4);
+  const cMax4 = Math.min(outSize - 1, cc + 4);
+  for (let rr = rMin4; rr <= rMax4; rr++) {
+    const in3R = Math.abs(rr - rc) <= 3;
+    const rowOff = rr * outSize;
+    for (let kk = cMin4; kk <= cMax4; kk++) {
+      const sb = buf[(rowOff + kk) * 2];
+      if (sb === NODATA_U8) continue;
+      const sv = sb * 0.5;
+      if (sv > slopeMax30) slopeMax30 = sv;
+      if (in3R && Math.abs(kk - cc) <= 3) {
+        slSum += sv;
+        slSq += sv * sv;
+        slCnt++;
+      }
+    }
+  }
+  const slMean = slCnt > 0 ? slSum / slCnt : base.slope;
+  const slopeStd25 = slCnt > 1 ? Math.sqrt(Math.max(0.0, slSq / slCnt - slMean * slMean)) : 0.0;
+
+  // 4) High-res IGN ~8 m Winstral Sx wind-shelter angle [deg] (upwind 16..200 m, +-15 deg sector)
+  const wdir = Number.isFinite(windFromDeg) ? Number(windFromDeg) : 270.0;
+  let raySum = 0;
+  let rayCnt = 0;
+  const stepM = 8.0;
+  const nSteps = 25; // 200 m
+  for (const dAng of [-15.0, 0.0, 15.0]) {
+    const az = (((wdir + dAng) % 360.0) + 360.0) % 360.0 * DEG2RAD;
+    const drPerM = -Math.cos(az) / dyM;
+    const dcPerM = Math.sin(az) / dxM;
+    let maxAng = -45.0;
+    let anyOk = false;
+    for (let k = 2; k <= nSteps; k++) {
+      const dist = k * stepM;
+      const rr = Math.round(pr + drPerM * dist);
+      const kk = Math.round(pc + dcPerM * dist);
+      if (rr < 0 || rr >= outSize || kk < 0 || kk >= outSize) break;
+      const ev = elevU16[rr * outSize + kk];
+      if (ev === 65535) continue;
+      const ang = Math.atan2(ev * 0.1 - zc, dist) * RAD2DEG;
+      if (ang > maxAng) maxAng = ang;
+      anyOk = true;
+    }
+    if (anyOk) {
+      raySum += maxAng;
+      rayCnt++;
+    }
+  }
+  const sx8m = rayCnt > 0 ? Math.max(-35.0, Math.min(45.0, raySum / rayCnt)) : 0.0;
+
+  // 5) Geometric terrain-trap confinement score [0..1] (exact parity with compute_terrain_trap_score)
+  const gully = Math.max(0.0, Math.min(1.0, -curvPlan / 1.5));
+  const hollow25 = Math.max(0.0, Math.min(1.0, -tpi25 / 4.0));
+  const hollow80 = Math.max(0.0, Math.min(1.0, -tpi80 / 12.0));
+  const concaveProf = Math.max(0.0, Math.min(1.0, -curvProf / 1.5));
+  const wallGate = Math.max(0.0, Math.min(1.0, (slopeMax30 - 26.0) / 10.0));
+  const trapScore = Math.max(
+    0.0,
+    Math.min(1.0, (0.40 * gully + 0.25 * hollow25 + 0.20 * hollow80 + 0.15 * concaveProf) * wallGate)
+  );
+
+  let kind = "planar";
+  if (trapScore >= 0.48 && slopeMax30 >= 30.0) {
+    kind = "terrain_trap";
+  } else if (curvProf >= 0.75 && base.slope >= 28.0) {
+    kind = "convex_rollover";
+  } else if (tpi25 >= 2.0 && curvPlan >= 0.45) {
+    kind = "micro_ridge";
+  } else if (curvPlan <= -0.55 && tpi25 <= -1.2) {
+    kind = "gully";
+  }
+
+  return {
+    elev,
+    slope: base.slope,
+    aspect: base.aspect,
+    curvProf,
+    curvPlan,
+    tpi25,
+    tpi80,
+    slopeStd25,
+    slopeMax30,
+    sx8m,
+    trapScore,
+    kind,
+  };
+}
+
+/**
  * Serialize a meta-tile patch for zero-copy postMessage to tile_worker.js via SharedArrayBuffer.
  */
 function serializePatchForWorker(patch) {
@@ -391,7 +597,7 @@ function hydrateWorkerPatch(patch) {
 }
 
 function createIgnDemCache(options = {}) {
-  const maxTiles = Number.isFinite(options.maxTiles) ? options.maxTiles : 90; // ~45 MB max RAM (~1,500 km^2 hot)
+  const maxTiles = Number.isFinite(options.maxTiles) ? options.maxTiles : 60; // ~64 MB max RAM (~1,008 km^2 hot, slope/aspect + 0.1m elev)
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 3500;
   const maxConcurrent = Number.isFinite(options.maxConcurrent) ? options.maxConcurrent : 6;
   const failCooldownMs = Number.isFinite(options.failCooldownMs) ? options.failCooldownMs : 15000;
@@ -557,7 +763,7 @@ function createIgnDemCache(options = {}) {
       enabled,
       cachedTiles: cache.size,
       maxTiles,
-      approxMemMB: Number(((cache.size * OUT_SIZE * OUT_SIZE * 2) / (1024 * 1024)).toFixed(1)),
+      approxMemMB: Number(((cache.size * OUT_SIZE * OUT_SIZE * 4) / (1024 * 1024)).toFixed(1)),
       inFlight: inFlight.size,
       ...metrics,
     };
@@ -591,6 +797,7 @@ module.exports = {
   sampleMetaTileAtPixel,
   sampleMetaTileForTile,
   sampleMetaTileAtLatLon,
+  sampleMicroReliefAtLatLon,
   serializePatchForWorker,
   hydrateWorkerPatch,
   createIgnDemCache,

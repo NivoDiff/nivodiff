@@ -388,7 +388,7 @@
             <div class="muted">Alt.<span class="tip-q">?</span></div>
             <div id="m-elev" class="mono" style="font-weight:600;margin-top:2px;">—</div>
           </div>
-          <div id="box-slope" class="kpi-box has-tip" data-tip="Inclinaison moyenne sur ~60 m. C'est surtout à partir de 30° que les plaques se déclenchent, et le risque grimpe vite à 35° et 40°.">
+          <div id="box-slope" class="kpi-box has-tip" data-tip="Inclinaison locale (MNT IGN ~8 m). C'est surtout à partir de 30° que les plaques se déclenchent, et le risque grimpe vite à 35° et 40°.">
             <div class="muted">Pente<span class="tip-q">?</span></div>
             <div id="m-slope" class="mono" style="font-weight:600;margin-top:2px;">—</div>
           </div>
@@ -397,7 +397,7 @@
             <div id="m-aspect" class="mono" style="font-weight:600;margin-top:2px;">—</div>
             <div id="m-aspect-sub" class="asp-sub">—</div>
           </div>
-          <div id="box-sx" class="kpi-box has-tip" data-tip="Effet du relief sur le vent (en degrés) : positif (+) = pente ou combe abritée où la neige s'accumule en plaque à vent ; négatif (−) = crête ou croupe exposée, souvent soufflée ou décapée.">
+          <div id="box-sx" class="kpi-box has-tip" data-tip="Abri au vent local (Winstral Sx sur MNT IGN ~8 m, en degrés) : positif (+) = combe ou pente abritée où la neige s'accumule en plaque à vent ; négatif (−) = crête ou croupe exposée, souvent décapée.">
             <div class="muted">Abri au vent<span class="tip-q">?</span></div>
             <div id="m-sx" class="mono" style="font-weight:600;margin-top:2px;">—</div>
           </div>
@@ -772,6 +772,16 @@
         advice = `Risque résiduel élevé (${info.rrNivo.toFixed(2)}, risque local ${info.dLocal.toFixed(1)}) sur cette pente ${info.aspect8} à ${info.slope}°. Adapte vers < 30° ou une autre orientation.`;
       } else {
         advice = `Risque résiduel critique (${info.rrNivo.toFixed(2)} > 2.5, risque local ${info.dLocal.toFixed(1)}) sur cette pente ${info.aspect8} à ${info.slope}°. Évite ce secteur et privilégie des pentes < 30° hors coulée amont.`;
+      }
+      const mr = info.micro_relief;
+      if (!info.isSnowFree && mr && mr.source === "ign_8m") {
+        if (mr.kind === "terrain_trap") {
+          advice += ` Relief IGN ~8 m : piège de terrain marqué (couloir ou combe encaissée, pente jusqu'à ${mr.slope_max_30m}° dans les 30 m).`;
+        } else if (mr.kind === "convex_rollover" && info.slope >= 30) {
+          advice += ` Relief IGN ~8 m : rupture de pente convexe marquée (zone de tension fréquente des plaques).`;
+        } else if (info.slope < 30 && !info.isRunoutExposed && mr.slope_max_30m >= 35 && mr.slope_max_30m >= info.slope + 8) {
+          advice += ` Relief IGN ~8 m : raidissement local jusqu'à ${mr.slope_max_30m}° à moins de 30 m.`;
+        }
       }
       document.getElementById("plain-advice").textContent = advice;
       const braSumEl = document.getElementById("bra-summary");
