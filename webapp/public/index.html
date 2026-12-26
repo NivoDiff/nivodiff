@@ -791,20 +791,6 @@
       if (info.forestPct >= 25) {
         chips.push(`<span class="badge has-tip" style="color:#4ade80;font-size:10.5px;" data-tip="Couverture forestière (${info.forestPct} %) : les arbres freinent la propagation des plaques sèches et réduisent le risque (×${info.frForest}).">Forêt ${info.forestPct}% (×${info.frForest})</span>`);
       }
-      if (!info.isSnowFree) {
-        const regLabel = info.runoutRegime === "bra2" ? "dès BRA 2" : info.runoutRegime === "bra3" ? "dès BRA 3" : info.runoutRegime === "bra4" ? "dès BRA 4–5" : "";
-        if (info.isRunoutExposed) {
-          const tip = info.runoutModel === "voellmy_salm_60m"
-            ? `Simulation physique d'avalanche (Voellmy-Salm 60 m) : ce point (< 30°) est dans la zone d'arrêt d'une coulée amont (${regLabel || "au BRA actuel"}), en intégrant relief, couloirs, élan sur replat et freinage forestier.`
-            : "Une pente de départ raide (≥ 35°) se trouve directement au-dessus de ce point : une coulée pourrait l'atteindre.";
-          chips.push(`<span class="badge has-tip" style="color:#38bdf8;font-size:10.5px;" data-tip="${tip}">Coulée amont${regLabel ? " (" + regLabel + ")" : ""}</span>`);
-        } else if (regLabel) {
-          const tip = info.slope >= 30
-            ? `Zone traversée par une propagation physique d'avalanche (${regLabel}, modèle Voellmy-Salm 60 m : couloirs, inertie et freinage forêt).`
-            : `Hors zone d'arrêt au BRA actuel (${info.danger}/5), mais atteignable par une grande coulée amont ${regLabel} (modèle physique Voellmy-Salm 60 m).`;
-          chips.push(`<span class="badge has-tip" style="color:#7dd3fc;opacity:0.85;font-size:10.5px;" data-tip="${tip}">Coulée ${regLabel}</span>`);
-        }
-      }
       if (chips.length > 0) {
         tbEl.style.display = "flex";
         tbEl.innerHTML = chips.join("");
