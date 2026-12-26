@@ -855,6 +855,162 @@ app.post("/api/grids/refresh", async (_req, res) => {
   });
 });
 
+// --- Lightweight French mountain place search (36 BRA massifs + IGN Géoplateforme PositionOfInterest) ---
+const SEARCH_CACHE_MAX = 200;
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
+const searchCache = new Map();
+const MOUNTAIN_KINDS_BOOST = new Set([
+  "sommet",
+  "col",
+  "refuge",
+  "glacier",
+  "cirque",
+  "crête",
+  "pic",
+  "montagne",
+  "lac",
+  "station de ski",
+  "domaine skiable",
+  "vallée",
+  "gorge",
+]);
+
+function normalizeSearchText(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function isInsideBraMassif(lat, lon) {
+  const reg = findRegion(lat, lon);
+  if (!reg) return false;
+  const rr = Math.round((reg.latMax - lat) * reg.rScale - reg.rOff);
+  const cc = Math.round((lon - reg.lonMin) * reg.cScale - reg.cOff);
+  if (rr < 0 || rr >= reg.ny || cc < 0 || cc >= reg.nx) return false;
+  const mIdx = reg.buf[(rr * reg.nx + cc) * reg.stride + 5];
+  return mIdx !== 255 && mIdx < bra.state.liveMassifs.length;
+}
+
+function zoomForPlaceKind(kind) {
+  const k = normalizeSearchText(kind);
+  if (k === "massif") return 11;
+  if (k === "administratif" || k === "commune" || k === "ville") return 13;
+  return 14;
+}
+
+app.get("/api/search", async (req, res) => {
+  const rawQ = String(req.query.q || "").trim();
+  if (rawQ.length < 2 || rawQ.length > 80) {
+    return res.json({ query: rawQ, results: [] });
+  }
+  const normQ = normalizeSearchText(rawQ);
+  const cached = searchCache.get(normQ);
+  if (cached && Date.now() - cached.ts < SEARCH_CACHE_TTL_MS) {
+    res.set("Cache-Control", "public, max-age=300");
+    return res.json({ query: rawQ, results: cached.results });
+  }
+
+  // 1) Instant local match against the 36 official BRA massifs
+  const massifMatches = [];
+  for (const m of bra.state.liveMassifs) {
+    const nm = normalizeSearchText(m.name);
+    if (nm.includes(normQ)) {
+      const starts = nm.startsWith(normQ) ? 1 : 0;
+      massifMatches.push({
+        name: m.name,
+        detail: `${m.mountain || "Massif BRA"} · BRA ${m.rmax || m.r1 || "?"}`,
+        kind: "massif",
+        massifKey: m.key,
+        lat: Number(m.lat),
+        lon: Number(m.lon),
+        zoom: 11,
+        inCoverage: true,
+        _score: 120 + starts * 30,
+      });
+    }
+  }
+
+  // 2) IGN Géoplateforme Autocomplétion (zero-key official French peaks, cols, refuges, resorts, villages)
+  let ignResults = [];
+  if (process.env.NIVODIFF_DISABLE_IGN_SEARCH !== "1") {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 3500);
+    if (timer.unref) timer.unref();
+    try {
+      const url = `https://data.geopf.fr/geocodage/completion/?text=${encodeURIComponent(rawQ)}&type=PositionOfInterest&maximumResponses=10`;
+      const r = await fetch(url, {
+        headers: { "User-Agent": "nivodiff-france-webapp/1.0", Accept: "application/json" },
+        signal: ac.signal,
+      });
+      if (r.ok) {
+        const data = await r.json();
+        if (data && Array.isArray(data.results)) {
+          ignResults = data.results
+            .map((it, idx) => {
+              const lat = Number(it.y);
+              const lon = Number(it.x);
+              if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+              const full = String(it.fulltext || "").trim();
+              if (!full) return null;
+              const parts = full.split(",");
+              const name = parts[0].trim();
+              const detail = parts.slice(1).join(",").trim() || String(it.city || "").trim();
+              const kind = String(it.kind || "lieu").trim();
+              const kindNorm = normalizeSearchText(kind);
+              const inRegion = findRegion(lat, lon) !== null;
+              const inCov = inRegion && (REGIONS.length === 0 || isInsideBraMassif(lat, lon));
+              let score = 50 - idx * 2;
+              if (inCov) score += 80;
+              else if (inRegion) score += 45;
+              if (MOUNTAIN_KINDS_BOOST.has(kindNorm)) score += 35;
+              else if (kindNorm === "administratif") score += 15;
+              if (normalizeSearchText(name).startsWith(normQ)) score += 15;
+              return {
+                name,
+                detail,
+                kind,
+                lat: Number(lat.toFixed(5)),
+                lon: Number(lon.toFixed(5)),
+                zoom: zoomForPlaceKind(kind),
+                inCoverage: inCov,
+                _score: score,
+              };
+            })
+            .filter(Boolean);
+        }
+      }
+    } catch {
+      // Fall back gracefully to local massif matches if IGN is temporarily unreachable
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Merge, rank (mountain coverage + alpine POI kinds first), and deduplicate
+  const merged = massifMatches.concat(ignResults).sort((a, b) => b._score - a._score);
+  const results = [];
+  const seen = new Set();
+  for (const item of merged) {
+    const dedupKey = `${normalizeSearchText(item.name)}|${item.lat.toFixed(2)}|${item.lon.toFixed(2)}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    const { _score, ...clean } = item;
+    results.push(clean);
+    if (results.length >= 7) break;
+  }
+
+  if (searchCache.size >= SEARCH_CACHE_MAX) {
+    const oldest = searchCache.keys().next().value;
+    if (oldest !== undefined) searchCache.delete(oldest);
+  }
+  searchCache.set(normQ, { ts: Date.now(), results });
+
+  res.set("Cache-Control", "public, max-age=300");
+  return res.json({ query: rawQ, results });
+});
+
 app.get("/api/inspect", async (req, res) => {
   stats.record("inspect", req);
   bra.maybeTriggerBackgroundRefresh();

@@ -915,4 +915,48 @@ def test_tile_indexed4_lru_cache_and_inspect_preemption() -> None:
     assert "OK indexed4=" in proc.stdout
 
 
+def test_place_search_and_alphabetical_massifs() -> None:
+    """Verify alphabetical massif sorting in index.html and /api/search local massif matching."""
+    html = (REPO_ROOT / "webapp" / "public" / "index.html").read_text(encoding="utf-8")
+    assert 'localeCompare(String(b.name || ""), "fr"' in html
+    assert 'id="place-search-input"' in html
+    assert "/api/search?q=" in html
+
+    script = textwrap.dedent(
+        """\
+        const assert = require("assert");
+        const http = require("http");
+        const srv = require("./server.js");
+        const server = http.createServer(srv.app);
+        server.listen(0, "127.0.0.1", async () => {
+          try {
+            const p = server.address().port;
+            const rShort = await (await fetch(`http://127.0.0.1:${p}/api/search?q=a`)).json();
+            assert.deepStrictEqual(rShort.results, []);
+            const rMas = await (await fetch(`http://127.0.0.1:${p}/api/search?q=devoluy`)).json();
+            assert(rMas.results.length >= 1, "Expected accent-insensitive massif match for devoluy");
+            assert.strictEqual(rMas.results[0].massifKey, "devoluy");
+            assert.strictEqual(rMas.results[0].kind, "massif");
+            console.log("SEARCH_TEST_OK");
+            server.close(() => process.exit(0));
+          } catch (err) {
+            console.error(err);
+            server.close(() => process.exit(1));
+          }
+        });
+        """
+    )
+    proc = subprocess.run(
+        ["node", "-e", script],
+        cwd=str(REPO_ROOT / "webapp"),
+        env={**os.environ, "NIVODIFF_SKIP_GRIDS": "1", "NIVODIFF_DISABLE_IGN_SEARCH": "1", "BRA_CACHE_DISABLED": "1"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"Search test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SEARCH_TEST_OK" in proc.stdout
+
+
+
 

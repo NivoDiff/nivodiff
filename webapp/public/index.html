@@ -88,6 +88,48 @@
     }
     .massif-bar select { cursor: pointer; max-width: 215px; outline: none; }
     .massif-bar button:hover, .massif-bar select:hover { border-color: var(--primary); }
+    .place-search {
+      position: relative; pointer-events: auto; display: flex; align-items: center;
+      width: 235px; max-width: calc(100vw - 68px);
+    }
+    .place-search-input {
+      width: 100%; background: rgba(17, 24, 39, 0.94); border: 1px solid var(--border);
+      color: var(--fg); padding: 5px 26px 5px 11px; border-radius: 999px;
+      font: inherit; font-size: 12px; outline: none;
+    }
+    .place-search-input::placeholder { color: var(--muted); }
+    .place-search-input:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25); }
+    .place-search-clear {
+      position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+      background: transparent !important; border: none !important; color: var(--muted) !important;
+      padding: 2px 5px !important; font-size: 14px !important; line-height: 1; display: none;
+    }
+    .place-search-clear:hover { color: var(--fg) !important; }
+    .place-search-list {
+      position: absolute; top: calc(100% + 5px); left: 0; right: 0; min-width: 260px;
+      max-height: 290px; overflow-y: auto; display: none; z-index: 900;
+      background: rgba(15, 23, 42, 0.98); backdrop-filter: blur(8px);
+      border: 1px solid var(--border); border-radius: 10px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55); padding: 4px;
+    }
+    .place-search-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      width: 100%; text-align: left; padding: 7px 9px !important; border-radius: 7px !important;
+      background: transparent !important; border: none !important; color: var(--fg) !important;
+      cursor: pointer; font-size: 12px !important;
+    }
+    .place-search-item:hover, .place-search-item.active {
+      background: rgba(59, 130, 246, 0.2) !important;
+    }
+    .place-search-main { min-width: 0; flex: 1; }
+    .place-search-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .place-search-sub { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .place-kind-pill {
+      font-size: 9.5px; font-weight: 600; padding: 2px 6px; border-radius: 999px; flex-shrink: 0;
+      background: rgba(30, 41, 59, 0.95); border: 1px solid var(--border); color: #93c5fd;
+      text-transform: capitalize;
+    }
+    .place-search-empty { padding: 8px 10px; font-size: 11.5px; color: var(--muted); }
     .map-hint {
       position: absolute; bottom: 56px; left: 12px; z-index: 450; display: none;
       max-width: min(460px, calc(100% - 24px));
@@ -186,6 +228,7 @@
       #map-wrap { height: 55vh; }
       aside { width: 100%; height: 45vh; border-left: none; border-top: 1px solid var(--border); }
       .massif-bar { left: 46px; }
+      .place-search { width: 195px; }
     }
   </style>
 </head>
@@ -195,7 +238,7 @@
     <div id="map-wrap">
       <div id="map"></div>
 
-      <!-- Quick Region Pills + 36-Massif Selector -->
+      <!-- Quick Region Pills + 36-Massif Selector + Place Search -->
       <div class="massif-bar">
         <button onclick="flyToMassif('alpes_nord')">Alpes du Nord</button>
         <button onclick="flyToMassif('alpes_sud')">Alpes du Sud</button>
@@ -205,6 +248,19 @@
         <select id="massif-select" aria-label="Choisir un massif français" onchange="onSelectMassif(this.value)">
           <option value="">Aller au massif (36)…</option>
         </select>
+        <div class="place-search" id="place-search-wrap">
+          <input
+            id="place-search-input"
+            class="place-search-input"
+            type="search"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Rechercher un sommet, col, refuge ou commune"
+            placeholder="Sommet, col, refuge, lieu…"
+          />
+          <button id="place-search-clear" class="place-search-clear" type="button" aria-label="Effacer la recherche">×</button>
+          <div id="place-search-list" class="place-search-list" role="listbox"></div>
+        </div>
       </div>
 
       <!-- Floating Hint & Legend -->
@@ -1566,6 +1622,7 @@
       if (!Array.isArray(massifs)) return;
       MASSIF_CATALOG = {};
       const sel = document.getElementById("massif-select");
+      const prevVal = sel.value;
       const order = ["Alpes du Nord", "Alpes du Sud", "Pyrénées", "Corse"];
       const groups = {};
       massifs.forEach((m) => {
@@ -1578,6 +1635,7 @@
       order.concat(Object.keys(groups).filter((g) => !order.includes(g))).forEach((gName) => {
         const list = groups[gName];
         if (!list || !list.length) return;
+        list.sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "fr", { sensitivity: "base" }));
         const og = document.createElement("optgroup");
         og.label = `${gName} (${list.length})`;
         list.forEach((m) => {
@@ -1598,7 +1656,171 @@
         });
         sel.appendChild(og);
       });
+      if (prevVal) sel.value = prevVal;
     }
+
+    // --- Interactive mountain place search bar (36 BRA massifs + IGN Géoplateforme) ---
+    (function initPlaceSearch() {
+      const wrap = document.getElementById("place-search-wrap");
+      const inp = document.getElementById("place-search-input");
+      const clearBtn = document.getElementById("place-search-clear");
+      const listEl = document.getElementById("place-search-list");
+      if (!wrap || !inp || !listEl) return;
+
+      let debounceTimer = null;
+      let abortCtrl = null;
+      let items = [];
+      let activeIdx = -1;
+
+      // Prevent clicks/scrolls inside search bar from panning/zooming Leaflet behind it
+      if (window.L && L.DomEvent) {
+        L.DomEvent.disableClickPropagation(wrap);
+        L.DomEvent.disableScrollPropagation(wrap);
+      }
+
+      function closeList() {
+        listEl.style.display = "none";
+        activeIdx = -1;
+      }
+
+      function highlightActive() {
+        const btns = listEl.querySelectorAll(".place-search-item");
+        btns.forEach((b, i) => b.classList.toggle("active", i === activeIdx));
+      }
+
+      function selectItem(it) {
+        if (!it) return;
+        inp.value = it.name;
+        clearBtn.style.display = "block";
+        closeList();
+        const sel = document.getElementById("massif-select");
+        if (it.massifKey && sel) sel.value = it.massifKey;
+        const targetZoom = Math.max(Number(it.zoom || 14), it.kind === "massif" ? 11 : 14);
+        map.flyTo([it.lat, it.lon], targetZoom, { duration: 0.7 });
+        if (it.inCoverage !== false) {
+          inspectPoint(it.lat, it.lon, true);
+        }
+      }
+
+      function renderResults(resList) {
+        items = Array.isArray(resList) ? resList : [];
+        activeIdx = items.length > 0 ? 0 : -1;
+        listEl.innerHTML = "";
+        if (items.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "place-search-empty";
+          empty.textContent = "Aucun lieu trouvé";
+          listEl.appendChild(empty);
+          listEl.style.display = "block";
+          return;
+        }
+        items.forEach((it, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "place-search-item" + (idx === 0 ? " active" : "");
+          btn.setAttribute("role", "option");
+
+          const main = document.createElement("div");
+          main.className = "place-search-main";
+          const nm = document.createElement("div");
+          nm.className = "place-search-name";
+          nm.textContent = it.name;
+          main.appendChild(nm);
+          if (it.detail) {
+            const sub = document.createElement("div");
+            sub.className = "place-search-sub";
+            sub.textContent = it.detail;
+            main.appendChild(sub);
+          }
+
+          const pill = document.createElement("span");
+          pill.className = "place-kind-pill";
+          pill.textContent = it.kind === "administratif" ? "Commune" : (it.kind || "Lieu");
+
+          btn.appendChild(main);
+          btn.appendChild(pill);
+          btn.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            selectItem(it);
+          });
+          listEl.appendChild(btn);
+        });
+        listEl.style.display = "block";
+      }
+
+      async function runQuery(q) {
+        if (abortCtrl) abortCtrl.abort();
+        abortCtrl = new AbortController();
+        try {
+          const r = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { signal: abortCtrl.signal });
+          if (!r.ok) return;
+          const data = await r.json();
+          if (inp.value.trim() === q) {
+            renderResults(data.results || []);
+          }
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+        }
+      }
+
+      inp.addEventListener("input", () => {
+        const q = inp.value.trim();
+        clearBtn.style.display = q ? "block" : "none";
+        if (debounceTimer) clearTimeout(debounceTimer);
+        if (q.length < 2) {
+          items = [];
+          closeList();
+          return;
+        }
+        debounceTimer = setTimeout(() => runQuery(q), 200);
+      });
+
+      inp.addEventListener("focus", () => {
+        if (items.length > 0 && inp.value.trim().length >= 2) {
+          listEl.style.display = "block";
+        }
+      });
+
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          closeList();
+          inp.blur();
+          return;
+        }
+        if (e.key === "ArrowDown" && items.length > 0) {
+          e.preventDefault();
+          listEl.style.display = "block";
+          activeIdx = (activeIdx + 1) % items.length;
+          highlightActive();
+        } else if (e.key === "ArrowUp" && items.length > 0) {
+          e.preventDefault();
+          listEl.style.display = "block";
+          activeIdx = (activeIdx - 1 + items.length) % items.length;
+          highlightActive();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          if (items.length > 0) {
+            selectItem(items[activeIdx >= 0 ? activeIdx : 0]);
+          } else if (inp.value.trim().length >= 2) {
+            runQuery(inp.value.trim()).then(() => {
+              if (items.length > 0) selectItem(items[0]);
+            });
+          }
+        }
+      });
+
+      clearBtn.addEventListener("click", () => {
+        inp.value = "";
+        clearBtn.style.display = "none";
+        items = [];
+        closeList();
+        inp.focus();
+      });
+
+      document.addEventListener("click", (e) => {
+        if (!wrap.contains(e.target)) closeList();
+      });
+    })();
 
     let fastBraPollTimer = null;
     let fastBraPollAttempts = 0;
