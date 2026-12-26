@@ -31,12 +31,29 @@ concurrency:
 jobs:
   sync-bra:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Trigger live BRA + AROME refresh and verify Firestore persistence
         run: |
           set -euo pipefail
-          RESP=$(curl -fsS --max-time 60 -X POST "https://nivodiff.cloud.run/api/bra/refresh?waitArome=1")
+          # Wake Cloud Run cleanly if scaled to zero before issuing the full BRA + AROME refresh
+          curl -fsS --max-time 30 "https://nivodiff.cloud.run/api/meta" > /dev/null || true
+
+          RESP=""
+          for attempt in 1 2 3; do
+            echo "Attempt ${attempt}/3: POST /api/bra/refresh?waitArome=1"
+            if RESP=$(curl -fsS --max-time 120 -X POST "https://nivodiff.cloud.run/api/bra/refresh?waitArome=1"); then
+              break
+            fi
+            echo "Attempt ${attempt} failed, retrying in 10s..."
+            RESP=""
+            sleep 10
+          done
+          if [ -z "$RESP" ]; then
+            echo "All 3 BRA + AROME sync attempts failed." >&2
+            exit 1
+          fi
+
           echo "$RESP" | jq '.braSync'
           UP=$(echo "$RESP" | jq -r '.braSync.upToDateCount // 0')
           ACT=$(echo "$RESP" | jq -r '.braSync.activeMassifCount // 0')
