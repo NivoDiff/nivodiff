@@ -40,6 +40,16 @@ parentPort.on("message", (msg) => {
     compiledMassifs = msg.compiled;
     return;
   }
+  if (msg.type === "grid_update" && Array.isArray(msg.regions)) {
+    for (let i = 0; i < msg.regions.length && i < REGIONS.length; i++) {
+      const upd = msg.regions[i];
+      if (!upd || REGIONS[i].key !== upd.key) continue;
+      REGIONS[i].pD3Curve = upd.pD3Curve;
+      REGIONS[i].pD3MassifScale = upd.pD3MassifScale;
+      REGIONS[i].pLiveRefTable = upd.pLiveRefTable;
+    }
+    return;
+  }
   if (msg.type === "render") {
     try {
       if (msg.compiled) {

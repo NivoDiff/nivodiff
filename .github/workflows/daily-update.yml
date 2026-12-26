@@ -1,37 +1,37 @@
 name: Daily SNOWPACK & Grid Refresh
 
-# Refreshes 36-massif live SNOWPACK profiles (NASA POWER + Open-Meteo stitch),
-# rebuilds the 3 full-resolution France binary grids, and redeploys Cloud Run.
+# Automatically refreshes all 36 French massifs twice daily (05:30 & 17:30 Europe/Paris winter):
+#   1. Assimilates all 27 live Météo-France Nivôse stations into Open-Meteo ERA5 + AROME/ARPEGE.
+#   2. Runs 3-band adaptive SLF SNOWPACK 3.7.0 (2100/2500/3000 m, 98 runs across 36 massifs).
+#   3. Rebuilds the 3 France regional grids and validates 36-massif invariants & regressions.
+#   4. Publishes compact 5-channel planar gzip patches (~7.6 MB total) to the rolling
+#      `live-grids` GitHub Release using the built-in GITHUB_TOKEN (zero custom secrets needed).
+#   5. Triggers zero-downtime in-place hot-reload on https://nivodiff.cloud.run/api/grids/refresh
+#      and verifies the live Cloud Run instance matches the freshly built patch_id.
 #
-# Activation (2 minutes):
-#   1. In GitHub repo Settings -> Secrets and variables -> Actions, add:
-#      - GCP_CREDENTIALS_JSON : Service-account JSON key with Cloud Run Admin +
-#        Service Account User roles on your GCP project.
-#      - GCP_PROJECT_ID       : <your-gcp-project-id>
-#      - NIVODIFF_CKPT_URL    : Direct URL to calibrated .pt checkpoint
-#        (e.g. hosted as a GitHub Release asset).
-#   2. Enable the workflow in the Actions tab (runs daily at 16:30 UTC / 17:30 Paris).
+# To temporarily pause scheduled runs without editing this file, set repo variable
+# DISABLE_DAILY_SNOWPACK=true (manual workflow_dispatch still works anytime).
 
 on:
   schedule:
-    # 05:30 Paris (winter) — captures overnight AROME snowfall & wind before morning departures
+    # 05:30 Paris (winter) / 06:30 Paris (summer) — captures overnight AROME snowfall/wind & Nivôses
     - cron: "30 4 * * *"
-    # 17:30 Paris (winter) — right after Météo-France's 16:00 BRA publication for next-day planning
+    # 17:30 Paris (winter) / 18:30 Paris (summer) — after 16:00 BRA & daytime AROME/Nivôse updates
     - cron: "30 16 * * *"
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: daily-snowpack-refresh
   cancel-in-progress: false
 
 jobs:
-  refresh-and-deploy:
+  refresh-and-publish:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    if: ${{ vars.ENABLE_DAILY_DEPLOY == 'true' || github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 35
+    if: ${{ vars.DISABLE_DAILY_SNOWPACK != 'true' || github.event_name == 'workflow_dispatch' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -50,93 +50,120 @@ jobs:
           cache: "npm"
           cache-dependency-path: webapp/package-lock.json
 
-      - name: Install SLF SNOWPACK & Python dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libmeteoio3 snowpack || true
-          pip install --quiet -e ".[dev]"
-
-      - name: Cache terrain tiles, seasonal forcing & live SNOWPACK profiles
+      - name: Cache SLF SNOWPACK 3.7.0 & MeteoIO 2.11.0 binaries
+        id: snowpack_cache
         uses: actions/cache@v4
         with:
-          path: |
-            data/raw/terrain
-            data/raw/live_meteo
-            data/raw/live_meteo_v5e
-            data/processed/live_snowpack
-            data/processed/live_snowpack_v5e
-            webapp/data/*_hr.bin
-          key: nivodiff-terrain-v4
+          path: tools/snowpack
+          key: slf-snowpack-3.7.0-meteoio-2.11.0-ubuntu24-v1
 
-      - name: Download calibrated checkpoint & DEM if needed
-        id: ckpt_setup
-        env:
-          NIVODIFF_CKPT_URL: ${{ secrets.NIVODIFF_CKPT_URL }}
+      - name: Install SLF SNOWPACK 3.7.0 & MeteoIO 2.11.0 (WSL official packages)
+        if: steps.snowpack_cache.outputs.cache-hit != 'true'
         run: |
-          mkdir -p data/processed
-          if [ -n "$NIVODIFF_CKPT_URL" ]; then
-            case "$NIVODIFF_CKPT_URL" in
-              *v5e*) CKPT_DST="data/processed/nivodiff_france_9y_v5e_calibrated.pt" ;;
-              *v4*)  CKPT_DST="data/processed/nivodiff_france_9y_v4_calibrated.pt" ;;
-              *)     CKPT_DST="data/processed/nivodiff_france_9y_v3_calibrated.pt" ;;
-            esac
-            if [ ! -f "$CKPT_DST" ]; then
-              curl -fsSL "$NIVODIFF_CKPT_URL" -o "$CKPT_DST"
-            fi
-          fi
-          if [ -f data/processed/nivodiff_france_9y_v5e_calibrated.pt ] || [ -f data/processed/nivodiff_france_9y_v4_calibrated.pt ] || [ -f data/processed/nivodiff_france_9y_v3_calibrated.pt ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-            PYTHONPATH=. python scripts/download_france_terrain.py
-          else
-            echo "::warning::NIVODIFF_CKPT_URL secret not configured; skipping grid rebuild."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          mkdir -p tools/snowpack /tmp/wsl-pkgs
+          curl -fsSL "https://gitlabext.wsl.ch/api/v4/projects/30/packages/generic/meteoio/2.11.0/MeteoIO-2.11.0-x86_64.deb" \
+            -o /tmp/wsl-pkgs/meteoio.deb
+          curl -fsSL "https://gitlabext.wsl.ch/api/v4/projects/32/packages/generic/snowpack/3.7.0/Snowpack-3.7.0-x86_64.deb" \
+            -o /tmp/wsl-pkgs/snowpack.deb
+          dpkg-deb -x /tmp/wsl-pkgs/meteoio.deb tools/snowpack
+          dpkg-deb -x /tmp/wsl-pkgs/snowpack.deb tools/snowpack
+          rm -rf /tmp/wsl-pkgs
 
-      - name: Sync 36-massif live SNOWPACK & rebuild 143 m + 60 m France grids
-        if: ${{ steps.ckpt_setup.outputs.ready == 'true' }}
+      - name: Verify SLF SNOWPACK binary & install Python/Node dependencies
         run: |
-          PYTHONPATH=. python scripts/build_webapp_france_grids.py --force
-          if [ ! -f webapp/data/alpes_hr.bin ]; then
-            PYTHONPATH=. python scripts/build_hr_topo.py
-          fi
-
-      - name: Install webapp dependencies & run non-regression & 36-massif grid invariant suite
-        if: ${{ steps.ckpt_setup.outputs.ready == 'true' }}
-        run: |
+          set -euo pipefail
+          LD_LIBRARY_PATH="${PWD}/tools/snowpack/usr/lib" tools/snowpack/usr/bin/snowpack --version || true
+          test -x tools/snowpack/usr/bin/snowpack
+          pip install --quiet --index-url https://download.pytorch.org/whl/cpu torch
+          pip install --quiet -e ".[dev]"
           cd webapp && npm ci --omit=dev
-          cd .. && PYTHONPATH=. pytest tests/test_audit_regressions.py tests/test_grid_invariants.py -q
 
-      - name: Check GCP deploy credentials
-        id: gcp_auth_check
-        if: ${{ steps.ckpt_setup.outputs.ready == 'true' }}
-        env:
-          GCP_CREDENTIALS_JSON: ${{ secrets.GCP_CREDENTIALS_JSON }}
+      - name: Cache Copernicus 30 m DEM & ESA WorldCover terrain tiles
+        uses: actions/cache@v4
+        with:
+          path: data/raw/terrain
+          key: nivodiff-terrain-v5
+
+      - name: Ensure Copernicus 30 m DEM & ESA WorldCover forest grids
+        run: PYTHONPATH=. python scripts/download_france_terrain.py
+
+      - name: Run 36-massif SAFRAN-lite 3-band SNOWPACK & rebuild France grids
         run: |
-          if [ -n "$GCP_CREDENTIALS_JSON" ]; then
-            echo "configured=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          PYTHONPATH=. python scripts/build_webapp_france_grids.py --force --force-snowpack
+
+      - name: Run non-regression, 36-massif grid invariant & hot-reload tests
+        run: |
+          set -euo pipefail
+          PYTHONPATH=. pytest tests/test_audit_regressions.py tests/test_grid_invariants.py tests/test_live_grid_sync.py -q
+
+      - name: Export compact 5-channel planar dynamic grid patch (~7.6 MB)
+        id: export_patch
+        run: |
+          set -euo pipefail
+          PYTHONPATH=. python scripts/export_live_grid_patch.py --out-dir dist/live_grids
+          PATCH_ID=$(jq -r '.patch_id' dist/live_grids/live_patch_manifest.json)
+          SP_DATE=$(jq -r '.snowpack_date' dist/live_grids/live_patch_manifest.json)
+          NIV_N=$(jq -r '.nivose_stations_active' dist/live_grids/live_patch_manifest.json)
+          NIV_D=$(jq -r '.nivose_date' dist/live_grids/live_patch_manifest.json)
+          echo "patch_id=${PATCH_ID}" >> "$GITHUB_OUTPUT"
+          echo "snowpack_date=${SP_DATE}" >> "$GITHUB_OUTPUT"
+          echo "nivose_count=${NIV_N}" >> "$GITHUB_OUTPUT"
+          echo "nivose_date=${NIV_D}" >> "$GITHUB_OUTPUT"
+          ls -lh dist/live_grids
+
+      - name: Publish atomic live grid patch to rolling GitHub Release (live-grids)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PATCH_ID: ${{ steps.export_patch.outputs.patch_id }}
+          SP_DATE: ${{ steps.export_patch.outputs.snowpack_date }}
+          NIV_N: ${{ steps.export_patch.outputs.nivose_count }}
+          NIV_D: ${{ steps.export_patch.outputs.nivose_date }}
+        run: |
+          set -euo pipefail
+          NOTES="Automated 3-band SAFRAN-lite SNOWPACK refresh (2100/2500/3000 m) | snowpack_date=${SP_DATE} | nivose=${NIV_N}/27 (${NIV_D}) | patch_id=${PATCH_ID}"
+          if gh release view live-grids >/dev/null 2>&1; then
+            # Upload binary payloads BEFORE manifest so cold-starting Cloud Run instances never see a half-updated release
+            gh release upload live-grids dist/live_grids/*_dyn.bin.gz --clobber
+            gh release upload live-grids dist/live_grids/live_patch_manifest.json --clobber
+            gh release edit live-grids --title "Live SNOWPACK Grids (${SP_DATE})" --notes "${NOTES}"
           else
-            echo "configured=false" >> "$GITHUB_OUTPUT"
+            gh release create live-grids dist/live_grids/*_dyn.bin.gz dist/live_grids/live_patch_manifest.json \
+              --title "Live SNOWPACK Grids (${SP_DATE})" \
+              --notes "${NOTES}" \
+              --latest=false
           fi
 
-      - name: Authenticate to Google Cloud
-        if: ${{ steps.gcp_auth_check.outputs.configured == 'true' }}
-        uses: google-github-actions/auth@v2
-        with:
-          credentials_json: ${{ secrets.GCP_CREDENTIALS_JSON }}
-
-      - name: Set up gcloud CLI
-        if: ${{ steps.gcp_auth_check.outputs.configured == 'true' }}
-        uses: google-github-actions/setup-gcloud@v2
-
-      - name: Deploy updated grids to Cloud Run
-        if: ${{ steps.gcp_auth_check.outputs.configured == 'true' }}
+      - name: Trigger zero-downtime Cloud Run hot-reload & verify live patch_id
         env:
-          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          EXPECTED_PATCH_ID: ${{ steps.export_patch.outputs.patch_id }}
+          EXPECTED_SP_DATE: ${{ steps.export_patch.outputs.snowpack_date }}
         run: |
-          cd webapp
-          CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy nivodiff-alpes \
-            --project="${GCP_PROJECT_ID}" --billing-project="${GCP_PROJECT_ID}" \
-            --source . --no-build --base-image=nodejs22 --run-upload \
-            --region=us-east1 --allow-unauthenticated --max=1 --no-cpu-boost \
-            --set-env-vars="GOOGLE_CLOUD_PROJECT=${GCP_PROJECT_ID},FIRESTORE_DATABASE_ID=nivodiff-db" \
-            --quiet
+          set -euo pipefail
+          # Wake Cloud Run cleanly if scaled to zero
+          curl -fsS --max-time 30 "https://nivodiff.cloud.run/api/meta" > /dev/null || true
+
+          RESP=""
+          for attempt in 1 2 3; do
+            echo "Attempt ${attempt}/3: POST /api/grids/refresh"
+            if RESP=$(curl -fsS --max-time 120 -X POST "https://nivodiff.cloud.run/api/grids/refresh"); then
+              LIVE_PATCH=$(echo "$RESP" | jq -r '.gridSync.appliedPatchId // ""')
+              if [ "$LIVE_PATCH" = "$EXPECTED_PATCH_ID" ]; then
+                break
+              fi
+              echo "Cloud Run returned patch_id='${LIVE_PATCH}', expected '${EXPECTED_PATCH_ID}'; waiting 12s for CDN propagation..."
+            else
+              echo "Attempt ${attempt} failed, retrying in 12s..."
+            fi
+            sleep 12
+          done
+
+          echo "$RESP" | jq '{updated, reason, snowpack_date, built_at_utc, nivose_date, nivose_stations_active, gridSync}'
+          LIVE_PATCH=$(echo "$RESP" | jq -r '.gridSync.appliedPatchId // ""')
+          LIVE_SP=$(echo "$RESP" | jq -r '.snowpack_date // ""')
+          if [ "$LIVE_PATCH" != "$EXPECTED_PATCH_ID" ]; then
+            echo "ERROR: Cloud Run appliedPatchId='${LIVE_PATCH}' != expected '${EXPECTED_PATCH_ID}'" >&2
+            exit 1
+          fi
+          echo "Verified live Cloud Run SNOWPACK refresh: snowpack_date=${LIVE_SP} | patch_id=${LIVE_PATCH}"

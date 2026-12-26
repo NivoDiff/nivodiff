@@ -711,6 +711,7 @@ def _run_live_sp_v5e_one(args: Tuple[str, int, str, str, str]) -> Tuple[str, int
 
 def ensure_live_snowpack_v5e_all36(
     target_day: date,
+    force_snowpack: bool = False,
 ) -> Tuple[
     Dict[str, Dict[Tuple[int, str], SnowProfile]],
     str,
@@ -799,9 +800,9 @@ def ensure_live_snowpack_v5e_all36(
 
     for mk in ALL_MASSIF_KEYS:
         m_elevs = massif_elevations_m(mk)
-        pmap = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
-        pro_d = _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
-        if len(pmap) >= 1 and pro_d is not None and pro_d >= target_day:
+        pmap = {} if force_snowpack else _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
+        pro_d = None if force_snowpack else _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
+        if (not force_snowpack) and len(pmap) >= 1 and pro_d is not None and pro_d >= target_day:
             all_profs[mk] = pmap
             pq25 = oi_dir / f"{mk}_2500m.parquet"
             if pq25.exists():
@@ -1625,6 +1626,11 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true", help="Rebuild all regional *_grid.bin even if cached.")
+    parser.add_argument(
+        "--force-snowpack",
+        action="store_true",
+        help="Force fresh SNOWPACK simulations for all 36 massifs even if today's profiles already exist.",
+    )
     parser.add_argument("--update-runout-only", action="store_true", help="Update only byte 11 (runoutAlpha) in-place across existing regional grids.")
     parser.add_argument("--ckpt", type=Path, default=None, help="Optional explicit path to calibrated .pt checkpoint.")
     args = parser.parse_args()
@@ -1651,29 +1657,53 @@ def main() -> None:
     if args.ckpt is not None:
         ckpt_path = args.ckpt
         v_tag = (
-            "_v5e"
-            if "v5e" in ckpt_path.name
-            else ("_v4" if "v4" in ckpt_path.name else ("_v3" if "v3" in ckpt_path.name else ""))
+            "_v5e_3band"
+            if "v5e_3band" in ckpt_path.name
+            else (
+                "_v5e"
+                if "v5e" in ckpt_path.name
+                else ("_v4" if "v4" in ckpt_path.name else ("_v3" if "v3" in ckpt_path.name else ""))
+            )
         )
         calib_path = ROOT / "data" / "processed" / f"empirical_calibration_france{v_tag}_report.json"
+        if not calib_path.exists():
+            calib_path = ROOT / "models" / f"empirical_calibration_france{v_tag}_report.json"
     else:
-        ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v5e_3band_calibrated.pt"
-        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v5e_3band_report.json"
-        if not ckpt_path.exists():
-            ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v5e_calibrated.pt"
-            calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v5e_report.json"
-        if not ckpt_path.exists():
-            ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v4_calibrated.pt"
-            calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v4_report.json"
-        if not ckpt_path.exists():
-            ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v3_calibrated.pt"
-            calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v3_report.json"
-        if not ckpt_path.exists():
-            ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_calibrated.pt"
-            calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_report.json"
-        if not ckpt_path.exists():
-            ckpt_path = ROOT / "data" / "processed" / "nivodiff_9y_calibrated.pt"
-            calib_path = ROOT / "data" / "processed" / "empirical_calibration_report.json"
+        candidates = [
+            (
+                ROOT / "data" / "processed" / "nivodiff_france_9y_v5e_3band_calibrated.pt",
+                ROOT / "data" / "processed" / "empirical_calibration_france_v5e_3band_report.json",
+            ),
+            (
+                ROOT / "models" / "nivodiff_france_9y_v5e_3band_calibrated.pt",
+                ROOT / "models" / "empirical_calibration_france_v5e_3band_report.json",
+            ),
+            (
+                ROOT / "data" / "processed" / "nivodiff_france_9y_v5e_calibrated.pt",
+                ROOT / "data" / "processed" / "empirical_calibration_france_v5e_report.json",
+            ),
+            (
+                ROOT / "data" / "processed" / "nivodiff_france_9y_v4_calibrated.pt",
+                ROOT / "data" / "processed" / "empirical_calibration_france_v4_report.json",
+            ),
+            (
+                ROOT / "data" / "processed" / "nivodiff_france_9y_v3_calibrated.pt",
+                ROOT / "data" / "processed" / "empirical_calibration_france_v3_report.json",
+            ),
+            (
+                ROOT / "data" / "processed" / "nivodiff_france_9y_calibrated.pt",
+                ROOT / "data" / "processed" / "empirical_calibration_france_report.json",
+            ),
+            (
+                ROOT / "data" / "processed" / "nivodiff_9y_calibrated.pt",
+                ROOT / "data" / "processed" / "empirical_calibration_report.json",
+            ),
+        ]
+        ckpt_path, calib_path = candidates[-1]
+        for c_ckpt, c_cal in candidates:
+            if c_ckpt.exists():
+                ckpt_path, calib_path = c_ckpt, c_cal
+                break
 
     print(f"Using calibrated checkpoint: {ckpt_path.name}", flush=True)
     bundle = load_hybrid_live_bundle(ckpt_path)
@@ -1723,7 +1753,7 @@ def main() -> None:
     if is_v5e:
         sp_dir = LIVE_SP_V5E_DIR
         all_profs, snowpack_date, niv_states, niv_latest_str, n_niv_active, oi_meteo_fallback = (
-            ensure_live_snowpack_v5e_all36(target_day)
+            ensure_live_snowpack_v5e_all36(target_day, force_snowpack=bool(args.force_snowpack))
         )
     else:
         sp_dir = LIVE_SP_DIR
@@ -1823,6 +1853,9 @@ def main() -> None:
         regions_meta.append(rm)
 
     print("3/3 Writing france_meta.json...", flush=True)
+    from datetime import datetime, timezone
+
+    built_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     valid_dates = sorted(
         ((m["date_validite"] or "")[:10] or m["date"])
         for m in m_meta.values()
@@ -1835,6 +1868,7 @@ def main() -> None:
         "model_version": calib.get("version", default_ver),
         "target_date": latest_date,
         "snowpack_date": snowpack_date,
+        "built_at_utc": built_at_utc,
         "bounds": [41.68, 46.42, -1.32, 9.30],
         "regions": regions_meta,
         "massifs": [

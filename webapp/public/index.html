@@ -1597,6 +1597,8 @@
         const res = await fetch("/api/bra/status", { cache: "no-store" });
         if (!res.ok) return;
         const data = await res.json();
+        if (data.snowpack_date) state.snowpackDate = data.snowpack_date;
+        if (data.nivose_stations_active) state.nivoseCount = data.nivose_stations_active;
         const changed = applyBraSync(data.braSync);
         if (changed) {
           if (Array.isArray(data.massifs)) {

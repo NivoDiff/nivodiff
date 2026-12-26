@@ -22,8 +22,17 @@ from nivodiff.data.massifs import ALL_FRANCE_MASSIFS
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TERRAIN_DIR = REPO_ROOT / "data" / "raw" / "terrain"
-FR_GEOJSON = TERRAIN_DIR / "FR_micro-regions.geojson"
-AD_GEOJSON = TERRAIN_DIR / "AD_micro-regions.geojson"
+BUNDLED_POLYGONS_DIR = Path(__file__).resolve().parent / "polygons"
+FR_GEOJSON = (
+    TERRAIN_DIR / "FR_micro-regions.geojson"
+    if (TERRAIN_DIR / "FR_micro-regions.geojson").exists()
+    else BUNDLED_POLYGONS_DIR / "FR_micro-regions.geojson"
+)
+AD_GEOJSON = (
+    TERRAIN_DIR / "AD_micro-regions.geojson"
+    if (TERRAIN_DIR / "AD_micro-regions.geojson").exists()
+    else BUNDLED_POLYGONS_DIR / "AD_micro-regions.geojson"
+)
 
 BERA_ID_TO_KEY: Dict[int, str] = {cfg.bera_code: cfg.key for cfg in ALL_FRANCE_MASSIFS.values()}
 

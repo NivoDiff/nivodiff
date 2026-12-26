@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const { Worker } = require("worker_threads");
 const { createBraManager, dangerForElevation, snowlineForAspect } = require("./bra_updater");
+const { createGridUpdater, applyPlanarChannelsInPlace } = require("./grid_updater");
 const { createStatsTracker } = require("./stats");
 const {
   createIgnDemCache,
@@ -741,6 +742,17 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
 app.get("/api/meta", async (req, res) => {
   stats.record("open", req);
   await bra.hydrateFromFirestore().catch(() => {});
+  // If a startup SNOWPACK grid refresh is already in flight, wait briefly (<=1.5 s) so the
+  // first cold-start visitor gets the freshest SNOWPACK immediately without blocking slow CDN hits.
+  if (gridUpdater.state.inFlight) {
+    await Promise.race([
+      gridUpdater.state.inFlight.catch(() => {}),
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, 1500);
+        if (t.unref) t.unref();
+      }),
+    ]);
+  }
   if (bra.state.lastSuccessMs === 0) {
     await Promise.race([
       bra.refreshNow({ force: false }).catch(() => {}),
@@ -756,6 +768,7 @@ app.get("/api/meta", async (req, res) => {
     target_date: braSync.latestValidDate || braSync.latestBulletinDate || META.target_date,
     massifs: bra.state.liveMassifs,
     braSync,
+    gridSync: gridUpdater.getSyncSummary(),
   });
 });
 
@@ -763,7 +776,11 @@ app.get("/api/bra/status", (_req, res) => {
   bra.maybeTriggerBackgroundRefresh();
   res.set("Cache-Control", "no-store");
   res.json({
+    snowpack_date: META.snowpack_date || "",
+    nivose_date: META.nivose_date || "",
+    nivose_stations_active: Number(META.nivose_stations_active || 0),
     braSync: bra.getSyncSummary(),
+    gridSync: gridUpdater.getSyncSummary(),
     ignDem: ignDem.stats(),
     massifs: bra.state.liveMassifs.map((m) => ({
       key: m.key,
@@ -799,6 +816,22 @@ app.post("/api/bra/refresh", async (req, res) => {
   res.json({
     braSync,
     massifs: bra.state.liveMassifs,
+  });
+});
+
+app.post("/api/grids/refresh", async (_req, res) => {
+  const result = await gridUpdater.checkAndApplyUpdate({ force: true });
+  res.set("Cache-Control", "no-store");
+  res.json({
+    updated: Boolean(result && result.updated),
+    reason: result ? result.reason : "unknown",
+    error: result && result.error ? result.error : null,
+    snowpack_date: META.snowpack_date || "",
+    built_at_utc: META.built_at_utc || "",
+    nivose_date: META.nivose_date || "",
+    nivose_stations_active: Number(META.nivose_stations_active || 0),
+    gridSync: gridUpdater.getSyncSummary(),
+    braSync: bra.getSyncSummary(),
   });
 });
 
@@ -1201,6 +1234,22 @@ let tileWorkerSentVer = null;
 let tileWorkerSentRef = null;
 let activeTileJob = null;
 let nextTileJobId = 1;
+let tileDispatchPaused = false;
+let tileIdleWaiters = [];
+
+function resolveTileIdleWaiters() {
+  if (activeTileJob || tileIdleWaiters.length === 0) return;
+  const list = tileIdleWaiters;
+  tileIdleWaiters = [];
+  for (const fn of list) fn();
+}
+
+function waitForTileWorkerIdle() {
+  if (!activeTileJob) return Promise.resolve();
+  return new Promise((resolve) => {
+    tileIdleWaiters.push(resolve);
+  });
+}
 
 function finishActiveTileJob(outBuf, err) {
   const job = activeTileJob;
@@ -1217,6 +1266,7 @@ function finishActiveTileJob(outBuf, err) {
     // Still cache the rendered tile even if the requester disconnected mid-render
     putCachedTile(job.cacheKey, outBuf, job.braVer);
   }
+  resolveTileIdleWaiters();
   dispatchNextTileJob();
 }
 
@@ -1268,13 +1318,14 @@ function getTileWorker() {
   w.on("exit", () => {
     if (tileWorker === w) tileWorker = null;
     if (activeTileJob) finishActiveTileJob(null, new Error("tile worker exited"));
+    else resolveTileIdleWaiters();
   });
   w.unref();
   return w;
 }
 
 function dispatchNextTileJob() {
-  if (activeTileJob) return;
+  if (activeTileJob || tileDispatchPaused) return;
   while (tileQueueHead < tileRenderQueue.length) {
     const job = tileRenderQueue[tileQueueHead++];
     if (tileQueueHead >= 64 && tileQueueHead * 2 >= tileRenderQueue.length) {
@@ -1333,6 +1384,86 @@ function terminateTileWorker() {
   tileWorker = null;
   return w.terminate().catch(() => {});
 }
+
+async function applyLiveGridPatch({ manifest, staged }) {
+  tileDispatchPaused = true;
+  try {
+    await waitForTileWorkerIdle();
+
+    for (let i = 0; i < REGIONS.length; i++) {
+      const reg = REGIONS[i];
+      const item = staged.get(reg.key);
+      if (!item) throw new Error(`Missing staged patch for region ${reg.key}`);
+      applyPlanarChannelsInPlace(reg.buf, reg.stride, item.spec.channels, item.planarBuf);
+    }
+
+    META.snowpack_date = manifest.snowpack_date;
+    if (manifest.built_at_utc) META.built_at_utc = manifest.built_at_utc;
+    if (manifest.nivose_date) META.nivose_date = manifest.nivose_date;
+    if (Number.isFinite(manifest.nivose_stations_active)) {
+      META.nivose_stations_active = Number(manifest.nivose_stations_active);
+    }
+    if (Array.isArray(manifest.snowpack_elevations_m) && manifest.snowpack_elevations_m.length) {
+      META.snowpack_elevations_m = manifest.snowpack_elevations_m.slice();
+    }
+    if (manifest.model_version) META.model_version = manifest.model_version;
+    if (manifest.forcing_pipeline) META.forcing_pipeline = manifest.forcing_pipeline;
+    if (manifest.calib && typeof manifest.calib === "object" && Object.keys(manifest.calib).length) {
+      META.calib = manifest.calib;
+    }
+    META.grid_patch_id = manifest.patch_id;
+
+    bra.updateBaselineMassifs(manifest.massifs, manifest.patch_id);
+    const nMassifs = bra.state.baseMassifs.length;
+
+    for (let i = 0; i < REGIONS.length; i++) {
+      const reg = REGIONS[i];
+      const pD3Curve = computeD3RefCurve(reg.buf, reg.ny, reg.nx, reg.stride);
+      reg.pD3Curve = pD3Curve;
+      reg.pD3MassifScale = computeD3MassifOddsScale(reg.buf, reg.ny, reg.nx, reg.stride, pD3Curve, nMassifs);
+      reg.pLiveRefTable = computeLiveBaseRefTable(
+        reg.buf,
+        reg.ny,
+        reg.nx,
+        reg.stride,
+        bra.state.baseMassifs,
+        reg.latMax,
+        reg.lonMin,
+        reg.rScale,
+        reg.cScale,
+        reg.rOff,
+        reg.cOff
+      );
+    }
+
+    compiledMassifsVer = null;
+    compiledMassifsRef = null;
+    tileWorkerSentVer = null;
+    tileWorkerSentRef = null;
+    clearTileCache();
+
+    if (tileWorker) {
+      tileWorker.postMessage({
+        type: "grid_update",
+        regions: REGIONS.map((reg) => ({
+          key: reg.key,
+          pD3Curve: reg.pD3Curve,
+          pD3MassifScale: reg.pD3MassifScale,
+          pLiveRefTable: reg.pLiveRefTable,
+        })),
+      });
+    }
+  } finally {
+    tileDispatchPaused = false;
+    dispatchNextTileJob();
+  }
+}
+
+const gridUpdater = createGridUpdater({
+  meta: META,
+  regions: REGIONS,
+  onApplyPatch: applyLiveGridPatch,
+});
 
 // On-demand Slippy Map PNG tile renderer (256x256 4-bit indexed PNG) across ALL French massifs (z=6..17)!
 app.get("/api/tile/:z/:x/:y.png", async (req, res) => {
@@ -1466,6 +1597,8 @@ if (require.main === module) {
     console.log(
       `NivoDiff France (${REGIONS.length} regions, ${META.massifs.length} massifs) running at http://localhost:${port}`
     );
+    gridUpdater.checkAndApplyUpdate({ force: false }).catch(() => {});
+    gridUpdater.startPolling();
     bra.hydrateFromFirestore()
       .then(() => bra.refreshNow({ force: false }))
       .catch(() => {});
@@ -1473,6 +1606,7 @@ if (require.main === module) {
   });
   const shutdown = () => {
     stats.stop();
+    gridUpdater.stopPolling();
     Promise.all([stats.flush().catch(() => {}), terminateTileWorker()]).finally(() => {
       server.close(() => process.exit(0));
     });
@@ -1484,6 +1618,8 @@ if (require.main === module) {
 module.exports = {
   app,
   bra,
+  gridUpdater,
+  applyLiveGridPatch,
   stats,
   ignDem,
   REGIONS,

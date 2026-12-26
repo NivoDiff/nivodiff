@@ -707,6 +707,7 @@ function createBraManager(baseMeta, opts = {}) {
     aromeInFlight: null,
     hydratePromise: null,
     hydrateSettled: false,
+    gridRevisionTag: baseMeta.grid_patch_id || "",
   };
 
   let cachedToken = null;
@@ -779,14 +780,16 @@ function createBraManager(baseMeta, opts = {}) {
   }
 
   function computeVersion() {
-    const sig = state.liveMassifs
-      .map(
-        (m) =>
-          `${m.key}:${m.valid_date || m.date}:${m.date_diffusion || ""}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
-          `${m.snowline_n || 0}-${m.snowline_s || 0}:${m.aspects.join("")}:` +
-          `${Math.round(m.snow72 || 0)}-${Math.round(m.wind_dir ?? 270)}-${Math.round((m.vw || 0) * 10)}`
-      )
-      .join("|");
+    const sig =
+      `${state.gridRevisionTag || ""}|` +
+      state.liveMassifs
+        .map(
+          (m) =>
+            `${m.key}:${m.valid_date || m.date}:${m.date_diffusion || ""}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
+            `${m.snowline_n || 0}-${m.snowline_s || 0}:${m.aspects.join("")}:` +
+            `${Math.round(m.snow72 || 0)}-${Math.round(m.wind_dir ?? 270)}-${Math.round((m.vw || 0) * 10)}`
+        )
+        .join("|");
     // Simple fast deterministic hex hash
     let h = 2166136261;
     for (let i = 0; i < sig.length; i++) {
@@ -794,6 +797,43 @@ function createBraManager(baseMeta, opts = {}) {
       h = Math.imul(h, 16777619);
     }
     return `${state.latestValidDate || state.latestBulletinDate || "base"}-${(h >>> 0).toString(36)}`;
+  }
+
+  /**
+   * Update the baseline massifs after a live SNOWPACK grid hot-reload while preserving
+   * live Météo-France BRA bulletins and AROME weather in `state.liveMassifs`.
+   */
+  function updateBaselineMassifs(newMassifs, gridRevisionTag = "") {
+    if (!Array.isArray(newMassifs) || newMassifs.length !== baseMassifs.length) {
+      throw new Error("updateBaselineMassifs: massif count mismatch");
+    }
+    for (let i = 0; i < baseMassifs.length; i++) {
+      const m = newMassifs[i];
+      const prevBase = baseMassifs[i];
+      if (!m || m.key !== prevBase.key) {
+        throw new Error(`updateBaselineMassifs: key mismatch at ${i}`);
+      }
+      const nextBase = {
+        ...m,
+        aspects: Array.isArray(m.aspects) ? m.aspects.slice() : ASPECTS_8.slice(),
+        loc1: m.loc1 || "",
+        loc2: m.loc2 || "",
+        accidentel: m.accidentel || "",
+        titre: m.titre || "",
+        snowline_n: m.snowline_n || 0,
+        snowline_s: m.snowline_s || 0,
+        lat_mid: prevBase.lat_mid,
+        lon_mid: prevBase.lon_mid,
+      };
+      nextBase.valid_date = getMassifValidDate(nextBase);
+      baseMassifs[i] = nextBase;
+      baseCritSets[i] = new Set(nextBase.aspects);
+    }
+    state.baseMassifs = baseMassifs;
+    state.baseCritSets = baseCritSets;
+    state.gridRevisionTag = String(gridRevisionTag || "");
+    state.version = computeVersion();
+    return state.version;
   }
 
   function applyUpdates(fetched, arome, sourceUsed, updateOpts = {}) {
@@ -1220,6 +1260,7 @@ function createBraManager(baseMeta, opts = {}) {
     saveSnapshotToFirestore,
     refreshNow,
     maybeTriggerBackgroundRefresh,
+    updateBaselineMassifs,
     getSyncSummary,
   };
 }
