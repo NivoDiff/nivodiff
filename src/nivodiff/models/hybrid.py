@@ -174,6 +174,9 @@ class HybridLiveBundle:
     uses_weac3: bool = False
     uses_nivose_ri: bool = False
     uses_richter_in_analytical: bool = False
+    uses_bera_text: bool = False
+    bera_text_cols: Tuple[str, ...] = ()
+    bera_tfidf_scorer: Optional[Any] = None
     b1_scaler: Optional[Any] = None
     b1_logreg: Optional[Any] = None
     b8_calibrator: Optional[Any] = None
@@ -230,6 +233,7 @@ class HybridLiveBundle:
         X_native_raw: Optional[np.ndarray] = None,
         X_kin_raw: Optional[np.ndarray] = None,
         X_nivose_raw: Optional[np.ndarray] = None,
+        X_bera_text_raw: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """Run differentiable physics + hybrid models + empirical probabilities on a slope grid."""
         batch = collate_profiles(profiles)
@@ -299,10 +303,18 @@ class HybridLiveBundle:
         if self.b9_gbdt is not None and X_hyb is not None and X_bera_raw is not None:
             xb_all = X_bera_raw.astype(np.float32)
             n_need = int(getattr(self.b9_gbdt, "n_features_in_", X_hyb.shape[1] + xb_all.shape[1])) - X_hyb.shape[1]
+            if self.uses_bera_text and X_bera_text_raw is not None:
+                if xb_all.shape[1] < 5:
+                    pad5 = np.column_stack([xb_all[:, 0], np.zeros(len(xb_all), dtype=np.float32)])
+                    xb_all = np.hstack([xb_all, pad5[:, : 5 - xb_all.shape[1]]])
+                xb_all = np.hstack([xb_all[:, :5], np.asarray(X_bera_text_raw, dtype=np.float32)])
             if xb_all.shape[1] < n_need:
-                # Backward-compatible pad for legacy 3-column callers: [rmax=danger, diff=0]
-                pad = np.column_stack([xb_all[:, 0], np.zeros(len(xb_all), dtype=np.float32)])
-                xb_all = np.hstack([xb_all, pad[:, : n_need - xb_all.shape[1]]])
+                # Backward-compatible pad for legacy 3- or 5-column callers
+                if xb_all.shape[1] < 5:
+                    pad5 = np.column_stack([xb_all[:, 0], np.zeros(len(xb_all), dtype=np.float32)])
+                    xb_all = np.hstack([xb_all, pad5[:, : min(5, n_need) - xb_all.shape[1]]])
+                if xb_all.shape[1] < n_need:
+                    xb_all = np.hstack([xb_all, np.zeros((len(xb_all), n_need - xb_all.shape[1]), dtype=np.float32)])
             elif xb_all.shape[1] > n_need:
                 xb_all = xb_all[:, :n_need]
             X_full = np.hstack([X_hyb, xb_all])

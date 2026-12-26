@@ -241,8 +241,15 @@ def load_hybrid_live_bundle(ckpt_path: Path):
     )
     model.load_state_dict(ckpt["model_state"])
     model.eval()
+    from nivodiff.data.bera_text import BeraTfidfScorer
+
     b8_cal = PlattCalibrator.from_dict(ckpt["b8_calibrator"]) if ckpt.get("b8_calibrator") else None
     b9_cal = PlattCalibrator.from_dict(ckpt["b9_calibrator"]) if ckpt.get("b9_calibrator") else None
+    bera_tfidf = (
+        BeraTfidfScorer.from_dict(ckpt["bera_tfidf_scorer"])
+        if isinstance(ckpt.get("bera_tfidf_scorer"), dict)
+        else None
+    )
     w8_st = ckpt.get("b8_weight_skitour")
     w9_st = ckpt.get("b9_weight_skitour")
     pr_c2c = ckpt.get("prior_logit_c2c")
@@ -264,6 +271,9 @@ def load_hybrid_live_bundle(ckpt_path: Path):
         uses_weac3=bool(ckpt.get("uses_weac3", False)),
         uses_nivose_ri=bool(ckpt.get("uses_nivose_ri", False)),
         uses_richter_in_analytical=bool(ckpt.get("uses_richter_in_analytical", False)),
+        uses_bera_text=bool(ckpt.get("uses_bera_text", False)),
+        bera_text_cols=tuple(ckpt.get("bera_text_cols") or ()),
+        bera_tfidf_scorer=bera_tfidf,
         b1_scaler=ckpt.get("b1_scaler"),
         b1_logreg=ckpt.get("b1_logreg"),
         b8_calibrator=b8_cal,

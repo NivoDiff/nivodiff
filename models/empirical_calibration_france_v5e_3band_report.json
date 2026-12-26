@@ -1,5 +1,5 @@
 {
-  "version": "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Niv\u00f4ses, 2100/2500/3000 m)",
+  "version": "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Niv\u00f4ses, 2100/2500/3000 m + BERA text)",
   "forcing": "Open-Meteo ERA5-Seamless / AROME + 27 M\u00e9t\u00e9o-France Niv\u00f4ses (0% NASA POWER)",
   "elevations_m": [
     2100,
@@ -16,8 +16,17 @@
     "niv_dt24_c",
     "niv_t06_site_c"
   ],
+  "bera_text_features": [
+    "bera_trigger_net",
+    "bera_sat_new_snow",
+    "bera_sat_wet",
+    "bera_natural_active",
+    "bera_crit_frac",
+    "bera_elev_above_text_alt",
+    "bera_tfidf_score"
+  ],
   "n_features_0pct": 59,
-  "n_features_bra": 64,
+  "n_features_bra": 71,
   "n_eval_c2c": 6931,
   "n_pos_c2c": 776,
   "n_eval_skitour": 14638,
@@ -31,74 +40,74 @@
   "c2c_metrics": {
     "exp1b_0pct_auc": 0.6718,
     "exp1b_0pct_fom80": 0.4275,
-    "exp1b_bra_auc": 0.6761,
-    "exp1b_bra_fom80": 0.4276,
+    "exp1b_bra_auc": 0.6783,
+    "exp1b_bra_fom80": 0.4331,
     "exp2a_0pct_auc": 0.6875,
     "exp2a_0pct_fom80": 0.4616,
-    "exp2a_bra_auc": 0.6895,
-    "exp2a_bra_fom80": 0.4455,
+    "exp2a_bra_auc": 0.6905,
+    "exp2a_bra_fom80": 0.4505,
     "exp2b_0pct_auc": 0.6715,
     "exp2b_0pct_fom80": 0.4392,
-    "exp2b_bra_auc": 0.6682,
-    "exp2b_bra_fom80": 0.4338
+    "exp2b_bra_auc": 0.6743,
+    "exp2b_bra_fom80": 0.4447
   },
   "skitour_metrics": {
     "exp1b_0pct_auc": 0.6865,
-    "exp1b_bra_auc": 0.6881,
-    "exp1b_bra_fom80": 0.4802,
+    "exp1b_bra_auc": 0.6929,
+    "exp1b_bra_fom80": 0.4546,
     "exp2a_0pct_auc": 0.6986,
-    "exp2a_bra_auc": 0.6978,
-    "exp2a_bra_fom80": 0.4597,
+    "exp2a_bra_auc": 0.7019,
+    "exp2a_bra_fom80": 0.4753,
     "exp2b_0pct_auc": 0.6828,
-    "exp2b_bra_auc": 0.6837,
-    "exp2b_bra_fom80": 0.4492
+    "exp2b_bra_auc": 0.6894,
+    "exp2b_bra_fom80": 0.4442
   },
   "calibration_nested_2a_bra": {
-    "brier": 0.09516,
-    "brier_skill_score": 0.0429,
-    "ece": 0.00512,
-    "mean_pred": 0.1119,
+    "brier": 0.09498,
+    "brier_skill_score": 0.0447,
+    "ece": 0.00474,
+    "mean_pred": 0.1121,
     "mean_obs": 0.112,
     "bins": [
       {
         "bin": 1,
         "n": 1386,
-        "pred_mean": 0.0428,
-        "obs_rate": 0.0375,
-        "pred_min": 0.0226,
-        "pred_max": 0.053
+        "pred_mean": 0.0397,
+        "obs_rate": 0.0404,
+        "pred_min": 0.0204,
+        "pred_max": 0.05
       },
       {
         "bin": 2,
         "n": 1386,
-        "pred_mean": 0.0629,
-        "obs_rate": 0.062,
-        "pred_min": 0.053,
-        "pred_max": 0.0734
+        "pred_mean": 0.0618,
+        "obs_rate": 0.0606,
+        "pred_min": 0.05,
+        "pred_max": 0.0748
       },
       {
         "bin": 3,
         "n": 1386,
-        "pred_mean": 0.0895,
+        "pred_mean": 0.0917,
         "obs_rate": 0.1025,
-        "pred_min": 0.0734,
-        "pred_max": 0.109
+        "pred_min": 0.0748,
+        "pred_max": 0.1123
       },
       {
         "bin": 4,
         "n": 1386,
-        "pred_mean": 0.1366,
-        "obs_rate": 0.1356,
-        "pred_min": 0.1091,
-        "pred_max": 0.169
+        "pred_mean": 0.1401,
+        "obs_rate": 0.1349,
+        "pred_min": 0.1123,
+        "pred_max": 0.1718
       },
       {
         "bin": 5,
         "n": 1387,
-        "pred_mean": 0.2276,
-        "obs_rate": 0.2221,
-        "pred_min": 0.169,
-        "pred_max": 0.376
+        "pred_mean": 0.2272,
+        "obs_rate": 0.2213,
+        "pred_min": 0.1718,
+        "pred_max": 0.3814
       }
     ]
   },

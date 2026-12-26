@@ -788,6 +788,23 @@
 
       const tbEl = document.getElementById("terrain-badges");
       const chips = [];
+      const SAT_INFO = {
+        1: { label: "Neige fraîche", color: "#93c5fd", tip: "Situation avalancheuse typique du BERA : neige fraîche (plaques friables ou départs récents)." },
+        2: { label: "Plaques à vent", color: "#fbbf24", tip: "Situation avalancheuse typique du BERA : neige ventée (accumulations et plaques formées sous le vent)." },
+        3: { label: "Couche fragile persistante", color: "#f87171", tip: "Situation avalancheuse typique du BERA : sous-couche fragile persistante (grains anguleux / gobelets enfouis, propagation large ou à distance)." },
+        4: { label: "Neige humide", color: "#c084fc", tip: "Situation avalancheuse typique du BERA : neige humide (humidification en journée ou pluie en altitude)." },
+        5: { label: "Avalanches de fond", color: "#fb923c", tip: "Situation avalancheuse typique du BERA : avalanches de glissement / de fond sur pentes lisses ou herbeuses." },
+      };
+      if (state.scen === "live") {
+        const seenSat = new Set();
+        for (const sc of [info.bera_sat1, info.bera_sat2]) {
+          if (sc && SAT_INFO[sc] && !seenSat.has(sc)) {
+            seenSat.add(sc);
+            const si = SAT_INFO[sc];
+            chips.push(`<span class="badge has-tip" style="color:${si.color};font-size:10.5px;" data-tip="${si.tip}">${si.label}</span>`);
+          }
+        }
+      }
       if (info.forestPct >= 25) {
         chips.push(`<span class="badge has-tip" style="color:#4ade80;font-size:10.5px;" data-tip="Couverture forestière (${info.forestPct} %) : les arbres freinent la propagation des plaques sèches et réduisent le risque (×${info.frForest}).">Forêt ${info.forestPct}% (×${info.frForest})</span>`);
       }

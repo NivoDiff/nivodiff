@@ -25,6 +25,10 @@ import tifffile
 import torch
 
 from nivodiff.data.bera import fetch_bera_day, parse_bera_xml
+from nivodiff.data.bera_text import (
+    build_live_bera_text7_for_pixels,
+    parse_bera_text_signals,
+)
 from nivodiff.data.massif_polygons import rasterize_massif_grid
 from nivodiff.data.massifs import ALL_FRANCE_MASSIFS, ASPECTS_8
 from nivodiff.data.native_stability import (
@@ -177,6 +181,10 @@ def _bra_entry_from_record(rec: Any, fallback_date: str = "") -> Dict[str, Any]:
         "snowline_n": int(rec.limite_neige_nord or 0),
         "snowline_s": int(rec.limite_neige_sud or 0),
         "accidentel": rec.texte_accidentel or "",
+        "naturel": rec.texte_naturel or "",
+        "stabilite": rec.texte_stabilite or "",
+        "sat1": rec.sat_1,
+        "sat2": rec.sat_2,
     }
 
 
@@ -1017,6 +1025,28 @@ def build_region_grid(
 
     d3_nat_shift = np.array([0.3567, 0.3567, 0.3567, 0.3567, 0.1625], dtype=np.float32)
     d3_nat_default = np.array([0.05, 0.70, 0.05, -0.35, 3.65], dtype=np.float32)
+    _d3_acc = (
+        "Nombreuses plaques à vent et neige fraîche récentes, "
+        "un seul skieur peut facilement déclencher au-dessus de 1800 m."
+    )
+    _d3_nat = "Départs spontanés possibles dans la neige fraîche."
+    _d3_stab = (
+        "Déclenchements provoqués : nombreuses plaques friables en formation dans la neige récente "
+        "au-dessus de 1800 m."
+    )
+    d3_bera_signals = parse_bera_text_signals(
+        texte_accidentel=_d3_acc,
+        texte_naturel=_d3_nat,
+        texte_stabilite=_d3_stab,
+        sat_1=2,
+        sat_2=1,
+        crit_frac=0.625,
+    )
+    d3_bera_tfidf = (
+        float(bundle.bera_tfidf_scorer.score_bulletin(_d3_acc, _d3_stab))
+        if getattr(bundle, "bera_tfidf_scorer", None) is not None
+        else 0.0
+    )
 
     def _pick_station(mapping: Dict[Tuple[int, str], Any], se: int, a4: str) -> Any:
         if not mapping:
@@ -1165,6 +1195,15 @@ def build_region_grid(
                         np.array([lee_k[j]], dtype=np.float64),
                         is_d3=is_d3,
                     )[0]
+            X_btxt_c = None
+            if bool(getattr(bundle, "uses_bera_text", False)):
+                X_btxt_c = np.zeros((ml, 7), dtype=np.float32)
+                for j, i in enumerate(sub_idx):
+                    mk = ALL_MASSIF_KEYS[int(midx_c[i])]
+                    mm = m_meta[mk]
+                    sig_j = d3_bera_signals if is_d3 else mm["bera_signals"]
+                    tf_j = d3_bera_tfidf if is_d3 else float(mm["bera_tfidf"])
+                    X_btxt_c[j] = build_live_bera_text7_for_pixels(sig_j, tf_j, np.array([z_c[i]], dtype=np.float32))[0]
             out = bundle.predict_grid(
                 profiles=profs_k,
                 slopes=slopes_eff_c[sub_idx],
@@ -1177,6 +1216,7 @@ def build_region_grid(
                 X_native_raw=X_nat,
                 X_kin_raw=X_kin,
                 X_nivose_raw=X_niv_c,
+                X_bera_text_raw=X_btxt_c,
             )
             p9[sub_idx] = out["p_b9_emp"]
             trig = out["pred_b4"].trigger
@@ -1264,6 +1304,7 @@ def build_region_grid(
         uses_kin = bool(getattr(bundle, "uses_surface_kinematics", False))
         uses_weac3 = bool(getattr(bundle, "uses_weac3", False))
         uses_nivose_ri = bool(getattr(bundle, "uses_nivose_ri", False))
+        uses_bera_text = bool(getattr(bundle, "uses_bera_text", False))
         use_richter = bool(getattr(bundle, "uses_richter_in_analytical", False))
         scaler_dim = len(bundle.scaler_mean) if bundle.scaler_mean is not None else 15
         n_features_gbdt = int(getattr(bundle.b9_gbdt, "n_features_in_", 0))
@@ -1338,6 +1379,11 @@ def build_region_grid(
             X_bera_m[:, 2] = d_lvl_m * in_c_m
             X_bera_m[:, 3] = rmax_m
             X_bera_m[:, 4] = rmax_m - d_lvl_m
+            if uses_bera_text:
+                sig_m = d3_bera_signals if is_d3 else mm["bera_signals"]
+                tf_m = d3_bera_tfidf if is_d3 else float(mm["bera_tfidf"])
+                X_btxt_m = build_live_bera_text7_for_pixels(sig_m, tf_m, zm)
+                X_bera_m = np.hstack([X_bera_m, X_btxt_m]).astype(np.float32)
 
             X_niv_m = (
                 eval_nivose_ri_pixels((niv_states or {}).get(mk), zm, slm, leem, is_d3=is_d3)
@@ -1791,6 +1837,24 @@ def main() -> None:
         aspects = b.get("aspects") or list(ASPECTS_8)
         raw_alt = b.get("alt")
         alt_val = int(raw_alt) if (raw_alt is not None and int(raw_alt) > 0) else None
+        acc_txt = b.get("accidentel", "")
+        nat_txt = b.get("naturel", "")
+        stab_txt = b.get("stabilite", "")
+        sat1_val = b.get("sat1")
+        sat2_val = b.get("sat2")
+        bera_sig = parse_bera_text_signals(
+            texte_accidentel=acc_txt,
+            texte_naturel=nat_txt,
+            texte_stabilite=stab_txt,
+            sat_1=sat1_val,
+            sat_2=sat2_val,
+            crit_frac=len(aspects) / 8.0,
+        )
+        bera_tf = (
+            float(bundle.bera_tfidf_scorer.score_bulletin(acc_txt, stab_txt))
+            if getattr(bundle, "bera_tfidf_scorer", None) is not None
+            else 0.0
+        )
         m_meta[mk] = {
             "key": mk,
             "name": cfg.name,
@@ -1814,7 +1878,11 @@ def main() -> None:
             "crit": set(aspects),
             "snowline_n": int(b.get("snowline_n", 0)),
             "snowline_s": int(b.get("snowline_s", 0)),
-            "accidentel": b.get("accidentel", ""),
+            "accidentel": acc_txt,
+            "sat1": sat1_val,
+            "sat2": sat2_val,
+            "bera_signals": bera_sig,
+            "bera_tfidf": bera_tf,
             "meteo": met,
         }
 
@@ -1855,6 +1923,7 @@ def main() -> None:
         "stride": 12,
         "model_version": calib.get("version", default_ver),
         "runout_model": "voellmy_salm_60m",
+        "bera_text_features": bool(getattr(bundle, "uses_bera_text", False)),
         "target_date": latest_date,
         "snowpack_date": snowpack_date,
         "built_at_utc": built_at_utc,
@@ -1887,6 +1956,8 @@ def main() -> None:
                 "snowline_n": m["snowline_n"],
                 "snowline_s": m["snowline_s"],
                 "accidentel": m["accidentel"],
+                "sat1": m["sat1"],
+                "sat2": m["sat2"],
             }
             for m in m_meta.values()
         ],
