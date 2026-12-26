@@ -915,7 +915,7 @@ function createBraManager(baseMeta, opts = {}) {
     const now = Date.now();
     if (cachedToken && now < tokenExpiresAt - 60_000) return cachedToken;
     const ac = new AbortController();
-    const t = setTimeout(() => ac.abort(), 1500);
+    const t = setTimeout(() => ac.abort(), 3000);
     if (t.unref) t.unref();
     try {
       const res = await fetch(FS_METADATA_URL, {
@@ -1109,7 +1109,49 @@ function createBraManager(baseMeta, opts = {}) {
     return appliedBra;
   }
 
+  async function fetchSnapshotFromPersistence(timeoutMs = 5000) {
+    if (typeof opts.persistLoadFn === "function") {
+      try {
+        const snap = await opts.persistLoadFn();
+        return { ok: true, snap: snap || null };
+      } catch (err) {
+        return { ok: false, snap: null, error: err && err.message ? err.message : String(err) };
+      }
+    }
+    if (!firestoreEnabled) return { ok: true, snap: null };
+    try {
+      const token = await getFirestoreToken();
+      if (!token) return { ok: false, snap: null, error: "metadata token unavailable" };
+      const ac = new AbortController();
+      const t = setTimeout(() => ac.abort(), timeoutMs);
+      if (t.unref) t.unref();
+      try {
+        const res = await fetch(firestoreDocUrl(), {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: ac.signal,
+        });
+        if (res.status === 404) return { ok: true, snap: null };
+        if (!res.ok) return { ok: false, snap: null, error: `HTTP ${res.status}` };
+        const doc = await res.json();
+        const raw = doc && doc.fields && doc.fields.payloadJson && doc.fields.payloadJson.stringValue;
+        return { ok: true, snap: raw ? JSON.parse(raw) : null };
+      } finally {
+        clearTimeout(t);
+      }
+    } catch (err) {
+      return { ok: false, snap: null, error: err && err.message ? err.message : String(err) };
+    }
+  }
+
   async function saveSnapshotToFirestore() {
+    // Read-before-write guard: never clobber persisted rolling BERA history before hydrating it first!
+    if (!state.hydratedFromCache && (firestoreEnabled || typeof opts.persistLoadFn === "function")) {
+      await hydrateFromFirestore().catch(() => {});
+      if (!state.hydratedFromCache) {
+        console.warn("[BRA Cache] Skipping Firestore write: prior history not hydrated yet");
+        return false;
+      }
+    }
     const snap = buildCacheSnapshot();
     if (typeof opts.persistSaveFn === "function") {
       try {
@@ -1125,7 +1167,7 @@ function createBraManager(baseMeta, opts = {}) {
       const token = await getFirestoreToken();
       if (!token) return false;
       const ac = new AbortController();
-      const t = setTimeout(() => ac.abort(), 3500);
+      const t = setTimeout(() => ac.abort(), 5000);
       if (t.unref) t.unref();
       try {
         const res = await fetch(firestoreDocUrl(), {
@@ -1156,41 +1198,20 @@ function createBraManager(baseMeta, opts = {}) {
 
   async function hydrateFromFirestore() {
     if (state.hydratePromise) return state.hydratePromise;
+    let shouldResetPromise = false;
     state.hydratePromise = (async () => {
       try {
-        let snap = null;
-        if (typeof opts.persistLoadFn === "function") {
-          try {
-            snap = await opts.persistLoadFn();
-          } catch {
-            snap = null;
-          }
-        } else if (firestoreEnabled) {
-          try {
-            const token = await getFirestoreToken();
-            if (token) {
-              const ac = new AbortController();
-              const t = setTimeout(() => ac.abort(), 1500);
-              if (t.unref) t.unref();
-              try {
-                const res = await fetch(firestoreDocUrl(), {
-                  headers: { Authorization: `Bearer ${token}` },
-                  signal: ac.signal,
-                });
-                if (res.ok) {
-                  const doc = await res.json();
-                  const raw = doc && doc.fields && doc.fields.payloadJson && doc.fields.payloadJson.stringValue;
-                  if (raw) snap = JSON.parse(raw);
-                }
-              } finally {
-                clearTimeout(t);
-              }
-            }
-          } catch {
-            snap = null;
-          }
+        const fetched = await fetchSnapshotFromPersistence(5000);
+        if (!fetched.ok) {
+          shouldResetPromise = true;
+          console.warn(`[BRA Cache] Hydrate failed (${fetched.error || "unknown"}); will retry`);
+          return false;
         }
-        if (!snap || !Array.isArray(snap.massifs) || snap.massifs.length === 0) return false;
+        const snap = fetched.snap;
+        if (!snap || !Array.isArray(snap.massifs) || snap.massifs.length === 0) {
+          state.hydratedFromCache = true;
+          return false;
+        }
 
         if (snap.dangerHistory && typeof snap.dangerHistory === "object") {
           mergeDangerHistory(state.dangerHistory, snap.dangerHistory, 14);
@@ -1223,27 +1244,28 @@ function createBraManager(baseMeta, opts = {}) {
           state.lastMeteoMs = Math.max(state.lastMeteoMs, snapMeteoMs);
           state.meteoUpdated = true;
         }
-        if (applied > 0) {
-          const now = new Date();
-          const cycle = getExpectedBraCycle(now);
-          const cov = computeCoverageStats(state.liveMassifs, cycle.expectedValidDate);
-          state.hydratedFromCache = true;
-          state.persistedAtIso = snap.savedAtIso || null;
-          if (cov.allUpToDate) {
-            state.lastSuccessMs = savedMs || Date.now();
-            state.lastCheckedMs = savedMs || Date.now();
-            state.lastCycleChecked = cycle.expectedValidDate;
-            state.status = "ok";
-          }
-          console.log(
-            `[BRA Cache] Hydrated ${applied} massifs from Firestore ` +
-              `(upToDate=${cov.upToDateCount}/${cov.activeMassifCount} for ${cycle.expectedValidDate}, version=${state.version})`
-          );
-          return true;
+        state.hydratedFromCache = true;
+        state.persistedAtIso = snap.savedAtIso || null;
+        const now = new Date();
+        const cycle = getExpectedBraCycle(now);
+        const cov = computeCoverageStats(state.liveMassifs, cycle.expectedValidDate);
+        if (applied > 0 && cov.allUpToDate) {
+          state.lastSuccessMs = savedMs || Date.now();
+          state.lastCheckedMs = savedMs || Date.now();
+          state.lastCycleChecked = cycle.expectedValidDate;
+          state.status = "ok";
         }
-        return false;
+        console.log(
+          `[BRA Cache] Hydrated ${applied} massifs from Firestore ` +
+            `(historyDays=${countHistoryDays(state.dangerHistory)}, ` +
+            `upToDate=${cov.upToDateCount}/${cov.activeMassifCount} for ${cycle.expectedValidDate}, version=${state.version})`
+        );
+        return applied > 0 || countHistoryDays(state.dangerHistory) > 0;
       } finally {
         state.hydrateSettled = true;
+        if (shouldResetPromise) {
+          state.hydratePromise = null;
+        }
       }
     })();
     return state.hydratePromise;

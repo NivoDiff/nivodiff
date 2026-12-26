@@ -264,6 +264,7 @@ const baseMeta = {
   const m1 = createBraManager(baseMeta, {
     firestoreEnabled: true,
     projectId: "test",
+    persistLoadFn: async () => null,
     persistSaveFn: async (s) => { savedSnap = s; },
     backfillFetchFn: async () => ({ belledonne: { "2026-12-25": 3, "2026-12-26": 3 } }),
   });
@@ -271,6 +272,38 @@ const baseMeta = {
   assert.strictEqual(bf.backfilled, true);
   assert.strictEqual(bf.daysStored, 3);
   assert.strictEqual(savedSnap.dangerHistory.belledonne["2026-12-25"], 3);
+
+  // Cold-start transient load failure must NOT clobber persisted history on refreshNow(), and must retry cleanly
+  let loadCalls = 0;
+  let clobbered = false;
+  const m3 = createBraManager(baseMeta, {
+    firestoreEnabled: true,
+    projectId: "test",
+    persistLoadFn: async () => {
+      loadCalls++;
+      if (loadCalls <= 2) throw new Error("transient cold-start timeout");
+      return savedSnap;
+    },
+    persistSaveFn: async (s) => {
+      if (Object.keys(s.dangerHistory.belledonne).length < 3) clobbered = true;
+      savedSnap = s;
+    },
+    fetchBraFn: async () => ({
+      belledonne: {
+        r1: 2, r2: 2, rmax: 2, date: "2026-12-26", date_validite: "2026-12-27T18:00:00", aspects: ["N"],
+      },
+    }),
+    fetchAromeFn: async () => ({}),
+  });
+  await m3.hydrateFromFirestore();
+  assert.strictEqual(m3.state.hydratedFromCache, false);
+  await m3.refreshNow({ force: true });
+  assert.strictEqual(clobbered, false, "Cold-start write must never clobber unhydrated history");
+  assert.strictEqual(Object.keys(savedSnap.dangerHistory.belledonne).length, 3);
+  // Next hydration attempt succeeds and recovers all 3 days
+  await m3.hydrateFromFirestore();
+  assert.strictEqual(m3.state.hydratedFromCache, true);
+  assert.strictEqual(m3.getHistorySnapshot().daysStored, 3);
 
   const m2 = createBraManager(baseMeta, {
     firestoreEnabled: true,
