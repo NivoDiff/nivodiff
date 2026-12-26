@@ -64,21 +64,40 @@ from scripts.train_v3_france import (
 )
 from scripts.train_v4_france import WEIGHT_SKITOUR, _logit_scalar, _run_two_head_cv
 
+import argparse
+
 V5C_ARCHIVE_DIR = PROC_DIR / "snowpack_safran_lite_v5c_era5_oi_v2_9y"
+V5_4B_ARCHIVE_DIR = PROC_DIR / "snowpack_safran_lite_4bands_9y"
 CKPT_V5E_PATH = PROC_DIR / "nivodiff_france_9y_v5e_calibrated.pt"
 REPORT_V5E_PATH = PROC_DIR / "empirical_calibration_france_v5e_report.json"
+CKPT_V5E_3B_PATH = PROC_DIR / "nivodiff_france_9y_v5e_3band_calibrated.pt"
+REPORT_V5E_3B_PATH = PROC_DIR / "empirical_calibration_france_v5e_3band_report.json"
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--bands",
+        choices=("3band", "2band"),
+        default="3band" if (V5_4B_ARCHIVE_DIR / "index.parquet").exists() else "2band",
+        help="3band = (2100, 2500, 3000 m adaptive) | 2band = legacy (2100, 2500 m)",
+    )
+    args = ap.parse_args()
+    use_3band = args.bands == "3band"
+    arch_dir = V5_4B_ARCHIVE_DIR if use_3band else V5C_ARCHIVE_DIR
+    ckpt_out = CKPT_V5E_3B_PATH if use_3band else CKPT_V5E_PATH
+    report_out = REPORT_V5E_3B_PATH if use_3band else REPORT_V5E_PATH
+    allowed_elevs = (2100, 2500, 3000) if use_3band else (2100, 2500)
+
     t0 = time.perf_counter()
     print(
-        f"=== Training & Calibrating NivoDiff v5e (SAFRAN-lite + 27 Nivôses, w_st={WEIGHT_SKITOUR:.2f}) ===",
+        f"=== Training & Calibrating NivoDiff v5e ({args.bands} {allowed_elevs}, SAFRAN-lite + 27 Nivôses, w_st={WEIGHT_SKITOUR:.2f}) ===",
         flush=True,
     )
-    if not (V5C_ARCHIVE_DIR / "index.parquet").exists():
+    if not (arch_dir / "index.parquet").exists():
         raise FileNotFoundError(
-            f"Missing 36-massif SAFRAN-lite archive at {V5C_ARCHIVE_DIR}. "
-            "Run `scripts/run_v5c_safran_lite.py --mode full36 --variant era5_oi_v2` first."
+            f"Missing 36-massif SAFRAN-lite archive at {arch_dir}. "
+            "Run `scripts/build_4band_archive_9y.py` or `scripts/run_v5c_safran_lite.py` first."
         )
 
     print("[1/5] Loading C2C & Skitour Task B outing tables...", flush=True)
@@ -92,10 +111,11 @@ def main() -> None:
     df_st_base = df_st_base.loc[keep_st].reset_index(drop=True)
     y_st_all = pos_st.loc[keep_st].astype(int).to_numpy()
 
-    print("[2/5] Aligning outings to 648-run SAFRAN-lite SNOWPACK archive & extracting 59/64 features...", flush=True)
-    meteo_v5 = pd.read_parquet(V5C_ARCHIVE_DIR / "era5_nivose_daily_meteo_9y.parquet")
-    arch_v5 = SnowpackArchive(V5C_ARCHIVE_DIR, npz_name="profiles_2016_2025.npz")
-    sp_v5_lookup = _build_sp_lookup(V5C_ARCHIVE_DIR)
+    print(f"[2/5] Aligning outings to SAFRAN-lite SNOWPACK archive ({allowed_elevs}) & extracting 59/64 features...", flush=True)
+    meteo_v5 = pd.read_parquet(arch_dir / "era5_nivose_daily_meteo_9y.parquet")
+    meteo_v5 = meteo_v5[meteo_v5["sim_elev"].isin(allowed_elevs)].copy()
+    arch_v5 = SnowpackArchive(arch_dir, npz_name="profiles_2016_2025.npz")
+    sp_v5_lookup = _build_sp_lookup(arch_dir)
 
     df_c2c, profs_c2c, Xsnow_c2c, mask_c = _align_df_to_v5_archive(df_c2c_base, meteo_v5, arch_v5)
     df_st, profs_st, Xsnow_st, mask_s = _align_df_to_v5_archive(df_st_base, meteo_v5, arch_v5)
@@ -207,10 +227,15 @@ def main() -> None:
     b1_sc = StandardScaler().fit(Xb5_c2c)
     b1_lr = _make_logreg(alpha=1.0).fit(b1_sc.transform(Xb5_c2c), y_c2c)
 
-    print("[5/5] Saving v5e calibrated checkpoint & empirical report...", flush=True)
+    print("[5/5] Saving calibrated checkpoint & empirical report...", flush=True)
     report = {
-        "version": "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses)",
+        "version": (
+            "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses, 2100/2500/3000 m)"
+            if use_3band
+            else "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses)"
+        ),
         "forcing": "Open-Meteo ERA5-Seamless / AROME + 27 Météo-France Nivôses (0% NASA POWER)",
+        "elevations_m": list(allowed_elevs),
         "nivose_ri_features": list(NIVOSE_RI_COLS),
         "n_features_0pct": int(X0_c2c.shape[1]),
         "n_features_bra": int(Xb_c2c.shape[1]),
@@ -252,11 +277,12 @@ def main() -> None:
         "calibration_nested_2a_bra": diag_cal_b9,
         "calibration_nested_2a_0pct": diag_cal_b8,
     }
-    REPORT_V5E_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    report_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     torch.save(
         {
-            "version": "v5e",
+            "version": "v5e_3band" if use_3band else "v5e",
+            "elevations_m": list(allowed_elevs),
             "calib_report": report,
             "model_state": phys_model.state_dict(),
             "terrain_dim": int(feats_c2c["X_tw"].shape[1]),
@@ -298,10 +324,10 @@ def main() -> None:
             "n_train_skitour": int(len(y_st)),
             "n_massifs": int(df_c2c["massif"].nunique()),
         },
-        CKPT_V5E_PATH,
+        ckpt_out,
     )
-    print(f"\n  Saved v5e checkpoint -> {CKPT_V5E_PATH} ({CKPT_V5E_PATH.stat().st_size/1e3:.1f} KB)", flush=True)
-    print(f"  Saved v5e report     -> {REPORT_V5E_PATH} (total {time.perf_counter()-t0:.1f}s)", flush=True)
+    print(f"\n  Saved checkpoint -> {ckpt_out} ({ckpt_out.stat().st_size/1e3:.1f} KB)", flush=True)
+    print(f"  Saved report     -> {report_out} (total {time.perf_counter()-t0:.1f}s)", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 {
   "stride": 12,
-  "model_version": "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses)",
+  "model_version": "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses, 2100/2500/3000 m)",
   "target_date": "2026-12-26",
   "snowpack_date": "2026-12-26",
   "bounds": [
@@ -287,7 +287,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 344.0,
+      "wind_dir": 343.0,
       "vw": 6.9,
       "snow72": 0.0,
       "snowline_n": 1300,
@@ -467,8 +467,8 @@
         "SW",
         "W"
       ],
-      "wind_dir": 297.0,
-      "vw": 5.5,
+      "wind_dir": 288.0,
+      "vw": 5.1,
       "snow72": 0.0,
       "snowline_n": 1300,
       "snowline_s": 1500,
@@ -575,7 +575,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 22.0,
+      "wind_dir": 23.0,
       "vw": 5.1,
       "snow72": 0.0,
       "snowline_n": 1000,
@@ -611,7 +611,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 32.0,
+      "wind_dir": 31.0,
       "vw": 11.5,
       "snow72": 0.0,
       "snowline_n": 1100,
@@ -683,7 +683,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 86.0,
+      "wind_dir": 109.0,
       "vw": 2.7,
       "snow72": 0.0,
       "snowline_n": 1200,
@@ -719,7 +719,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 347.0,
+      "wind_dir": 348.0,
       "vw": 9.4,
       "snow72": 0.0,
       "snowline_n": 1200,
@@ -755,7 +755,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 355.0,
+      "wind_dir": 353.0,
       "vw": 8.4,
       "snow72": 0.0,
       "snowline_n": 1400,
@@ -791,7 +791,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 344.0,
+      "wind_dir": 343.0,
       "vw": 5.2,
       "snow72": 0.0,
       "snowline_n": 1400,
@@ -827,7 +827,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 360.0,
+      "wind_dir": 359.0,
       "vw": 12.8,
       "snow72": 0.0,
       "snowline_n": 1500,
@@ -863,7 +863,7 @@
         "SW",
         "W"
       ],
-      "wind_dir": 346.0,
+      "wind_dir": 342.0,
       "vw": 5.2,
       "snow72": 0.0,
       "snowline_n": 1400,
@@ -923,8 +923,8 @@
       "alt": 2300,
       "loc1": "<2300",
       "loc2": ">2300",
-      "date": "2026-12-25",
-      "date_validite": "2026-12-26T18:00:00",
+      "date": "2026-12-26",
+      "date_validite": "2026-12-27T18:00:00",
       "aspects": [
         "E",
         "N",
@@ -933,7 +933,7 @@
         "SE",
         "SW"
       ],
-      "wind_dir": 18.0,
+      "wind_dir": 16.0,
       "vw": 4.7,
       "snow72": 0.0,
       "snowline_n": 1300,
@@ -957,14 +957,14 @@
       "alt": null,
       "loc1": "",
       "loc2": "",
-      "date": "2026-12-25",
-      "date_validite": "2026-12-26T18:00:00",
+      "date": "2026-12-26",
+      "date_validite": "2026-12-27T18:00:00",
       "aspects": [
         "E",
         "N",
         "NE"
       ],
-      "wind_dir": 284.0,
+      "wind_dir": 282.0,
       "vw": 5.4,
       "snow72": 0.0,
       "snowline_n": 1300,
@@ -994,9 +994,9 @@
         "N",
         "NE"
       ],
-      "wind_dir": 61.0,
-      "vw": 4.4,
-      "snow72": 0.2,
+      "wind_dir": 78.0,
+      "vw": 4.1,
+      "snow72": 0.0,
       "snowline_n": 900,
       "snowline_s": 1000,
       "accidentel": "encore quelques structures de plaques localisées."
@@ -1025,7 +1025,7 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 47.0,
+      "wind_dir": 48.0,
       "vw": 6.2,
       "snow72": 0.0,
       "snowline_n": 900,
@@ -1056,7 +1056,7 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 40.0,
+      "wind_dir": 42.0,
       "vw": 3.9,
       "snow72": 0.0,
       "snowline_n": 900,
@@ -1087,7 +1087,7 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 81.0,
+      "wind_dir": 83.0,
       "vw": 3.8,
       "snow72": 0.0,
       "snowline_n": 900,
@@ -1118,7 +1118,7 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 53.0,
+      "wind_dir": 55.0,
       "vw": 2.6,
       "snow72": 0.0,
       "snowline_n": 900,
@@ -1149,8 +1149,8 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 283.0,
-      "vw": 4.4,
+      "wind_dir": 284.0,
+      "vw": 3.0,
       "snow72": 0.0,
       "snowline_n": 1000,
       "snowline_s": 1400,
@@ -1180,8 +1180,8 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 258.0,
-      "vw": 3.2,
+      "wind_dir": 254.0,
+      "vw": 3.0,
       "snow72": 0.0,
       "snowline_n": 1000,
       "snowline_s": 1400,
@@ -1247,8 +1247,8 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 175.0,
-      "vw": 2.2,
+      "wind_dir": 163.0,
+      "vw": 1.7,
       "snow72": 0.0,
       "snowline_n": 1000,
       "snowline_s": 1400,
@@ -1278,7 +1278,7 @@
         "NE",
         "NW"
       ],
-      "wind_dir": 356.0,
+      "wind_dir": 357.0,
       "vw": 6.0,
       "snow72": 0.0,
       "snowline_n": 1400,
@@ -1325,37 +1325,42 @@
   "calib": {
     "n": 6931,
     "n_train_total": 21569,
-    "ece_cal": 0.00556,
-    "brier_cal": 0.0952,
+    "ece_cal": 0.00512,
+    "brier_cal": 0.09516,
     "bins": [
       [
-        4.4,
         4.3,
+        3.8,
         1386
       ],
       [
-        6.4,
+        6.3,
         6.2,
         1386
       ],
       [
-        9.0,
-        9.4,
+        8.9,
+        10.2,
         1386
       ],
       [
+        13.7,
         13.6,
-        14.6,
         1386
       ],
       [
-        22.5,
-        21.5,
+        22.8,
+        22.2,
         1387
       ]
     ]
   },
   "forcing_pipeline": "SAFRAN-lite (ERA5-Seamless / AROME + 27 Nivôses)",
   "nivose_date": "2026-12-26T05:00Z",
-  "nivose_stations_active": 27
+  "nivose_stations_active": 27,
+  "snowpack_elevations_m": [
+    2100,
+    2500,
+    3000
+  ]
 }

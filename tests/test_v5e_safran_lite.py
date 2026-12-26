@@ -244,8 +244,8 @@ def test_v5e_hybrid_bundle_59_64_roundtrip(tmp_path) -> None:
     assert np.all(np.isfinite(out_fb["p_b9_emp"]))
 
 
-def test_four_band_adaptive_elevations_and_vertical_weights() -> None:
-    """Verify 4-band adaptive elevation assignment (1700/2100/2500/[3000]) and piecewise-linear weights."""
+def test_three_band_adaptive_elevations_and_vertical_weights() -> None:
+    """Verify 3-band dry-slab adaptive elevations (2100/2500/[3000]), optional low band, and vertical weights."""
     from nivodiff.data.massifs import ALL_FRANCE_MASSIFS
     from nivodiff.data.snowpack_runner import (
         massif_elevations_m,
@@ -253,37 +253,39 @@ def test_four_band_adaptive_elevations_and_vertical_weights() -> None:
         vertical_band_weights,
     )
 
-    # Prealps / Basque / Corsica stay 3-band; high alpine/Pyrenean massifs get 3000 m
-    assert massif_elevations_m("chartreuse") == (1700, 2100, 2500)
-    assert massif_elevations_m("vercors") == (1700, 2100, 2500)
-    assert massif_elevations_m("pays_basque") == (1700, 2100, 2500)
-    assert massif_elevations_m("mont_blanc") == (1700, 2100, 2500, 3000)
-    assert massif_elevations_m("oisans") == (1700, 2100, 2500, 3000)
-    assert massif_elevations_m("haute_bigorre") == (1700, 2100, 2500, 3000)
+    # Default dry-slab 3-band mode: Prealps / Basque / Corsica stay 2-band; 26 high massifs get 3000 m
+    assert massif_elevations_m("chartreuse") == (2100, 2500)
+    assert massif_elevations_m("vercors") == (2100, 2500)
+    assert massif_elevations_m("pays_basque") == (2100, 2500)
+    assert massif_elevations_m("mont_blanc") == (2100, 2500, 3000)
+    assert massif_elevations_m("oisans") == (2100, 2500, 3000)
+    assert massif_elevations_m("haute_bigorre") == (2100, 2500, 3000)
     n_high = sum(1 for mk in ALL_FRANCE_MASSIFS if 3000 in massif_elevations_m(mk))
     assert n_high == 26
-    assert massif_elevations_m("mont_blanc", four_band=False) == (2100, 2500)
+    assert massif_elevations_m("mont_blanc", include_high_band=False) == (2100, 2500)
+    # Optional low band reserved for future wet-snow modeling
+    assert massif_elevations_m("chartreuse", include_low_band=True) == (1700, 2100, 2500)
+    assert massif_elevations_m("mont_blanc", include_low_band=True) == (1700, 2100, 2500, 3000)
 
     # Nearest elevation snapping
-    assert nearest_massif_elevation_m("mont_blanc", 1550) == 1700
-    assert nearest_massif_elevation_m("mont_blanc", 1899) == 1700
-    assert nearest_massif_elevation_m("mont_blanc", 2150) == 2100
+    assert nearest_massif_elevation_m("mont_blanc", 1800) == 2100
+    assert nearest_massif_elevation_m("mont_blanc", 2299) == 2100
     assert nearest_massif_elevation_m("mont_blanc", 2600) == 2500
     assert nearest_massif_elevation_m("mont_blanc", 2800) == 3000
     assert nearest_massif_elevation_m("chartreuse", 2800) == 2500
 
-    # Piecewise-linear vertical weights across 4 bands
-    z = np.array([1200.0, 1700.0, 1900.0, 2100.0, 2300.0, 2500.0, 2750.0, 3000.0, 3800.0])
-    w = vertical_band_weights(z, [1700, 2100, 2500, 3000])
-    assert w.shape == (len(z), 4)
+    # Piecewise-linear vertical weights across 3 bands (2100, 2500, 3000)
+    z = np.array([1500.0, 2100.0, 2300.0, 2500.0, 2750.0, 3000.0, 3800.0])
+    w = vertical_band_weights(z, [2100, 2500, 3000])
+    assert w.shape == (len(z), 3)
     assert np.allclose(w.sum(axis=1), 1.0, atol=1e-6)
-    assert np.allclose(w[0], [1.0, 0.0, 0.0, 0.0])
-    assert np.allclose(w[1], [1.0, 0.0, 0.0, 0.0])
-    assert np.allclose(w[2], [0.5, 0.5, 0.0, 0.0])
-    assert np.allclose(w[4], [0.0, 0.5, 0.5, 0.0])
-    assert np.allclose(w[6], [0.0, 0.0, 0.5, 0.5])
-    assert np.allclose(w[7], [0.0, 0.0, 0.0, 1.0])
-    assert np.allclose(w[8], [0.0, 0.0, 0.0, 1.0])
+    assert np.allclose(w[0], [1.0, 0.0, 0.0])
+    assert np.allclose(w[1], [1.0, 0.0, 0.0])
+    assert np.allclose(w[2], [0.5, 0.5, 0.0])
+    assert np.allclose(w[3], [0.0, 1.0, 0.0])
+    assert np.allclose(w[4], [0.0, 0.5, 0.5])
+    assert np.allclose(w[5], [0.0, 0.0, 1.0])
+    assert np.allclose(w[6], [0.0, 0.0, 1.0])
 
     # Single-band & 2-band compatibility
     w1 = vertical_band_weights(z, [2500])

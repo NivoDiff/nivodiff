@@ -132,7 +132,7 @@ def main() -> None:
     meteo_pq = OUT_DIR / "era5_nivose_daily_meteo_9y.parquet"
 
     massifs = sorted(ALL_FRANCE_MASSIFS.keys())
-    all_pairs = [(mk, el) for mk in massifs for el in massif_elevations_m(mk, four_band=True)]
+    all_pairs = [(mk, el) for mk in massifs for el in massif_elevations_m(mk, include_low_band=True)]
     new_pairs = [
         (mk, el)
         for mk, el in all_pairs
@@ -297,7 +297,7 @@ def main() -> None:
 
     arch = SnowpackArchive(OUT_DIR, npz_name=ARCHIVE_NPZ_NAME)
     stats = summarize_archive(arch)
-    stats["elevations_by_massif"] = {mk: list(massif_elevations_m(mk, four_band=True)) for mk in massifs}
+    stats["elevations_by_massif"] = {mk: list(massif_elevations_m(mk, include_low_band=True)) for mk in massifs}
     stats["num_runs_total"] = len(all_res)
     (OUT_DIR / "summary.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     print(

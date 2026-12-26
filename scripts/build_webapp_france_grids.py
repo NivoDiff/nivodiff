@@ -798,7 +798,7 @@ def ensure_live_snowpack_v5e_all36(
         }
 
     for mk in ALL_MASSIF_KEYS:
-        m_elevs = massif_elevations_m(mk, four_band=True)
+        m_elevs = massif_elevations_m(mk)
         pmap = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
         pro_d = _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
         if len(pmap) >= 1 and pro_d is not None and pro_d >= target_day:
@@ -821,7 +821,7 @@ def ensure_live_snowpack_v5e_all36(
     if stale_jobs:
         t_sp = time.perf_counter()
         print(
-            f"  [v5e] Running SAFRAN-lite 4-band live SNOWPACK for {len(stale_massifs)}/36 massifs "
+            f"  [v5e] Running SAFRAN-lite 3-band live SNOWPACK for {len(stale_massifs)}/36 massifs "
             f"({len(stale_jobs)} runs -> {end_d})...",
             flush=True,
         )
@@ -835,7 +835,7 @@ def ensure_live_snowpack_v5e_all36(
                         flush=True,
                     )
         for mk in stale_massifs:
-            m_elevs = massif_elevations_m(mk, four_band=True)
+            m_elevs = massif_elevations_m(mk)
             all_profs[mk] = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
 
     non_empty = [k for k, p in all_profs.items() if p]
@@ -853,7 +853,7 @@ def ensure_live_snowpack_v5e_all36(
     fresh_dates = [
         d
         for mk in ALL_MASSIF_KEYS
-        if (d := _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=massif_elevations_m(mk, four_band=True))) is not None
+        if (d := _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=massif_elevations_m(mk))) is not None
     ]
     sp_date_str = max(fresh_dates).isoformat() if fresh_dates else end_d
     n_at_target = sum(1 for d in fresh_dates if d >= target_day)
@@ -1657,8 +1657,11 @@ def main() -> None:
         )
         calib_path = ROOT / "data" / "processed" / f"empirical_calibration_france{v_tag}_report.json"
     else:
-        ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v5e_calibrated.pt"
-        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v5e_report.json"
+        ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v5e_3band_calibrated.pt"
+        calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v5e_3band_report.json"
+        if not ckpt_path.exists():
+            ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v5e_calibrated.pt"
+            calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v5e_report.json"
         if not ckpt_path.exists():
             ckpt_path = ROOT / "data" / "processed" / "nivodiff_france_9y_v4_calibrated.pt"
             calib_path = ROOT / "data" / "processed" / "empirical_calibration_france_v4_report.json"

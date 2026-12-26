@@ -248,7 +248,7 @@ def compute_dem_grid_derivatives(
 def _load_latest_live_profiles(
     live_snowpack_dir: Path,
     massif_key: str,
-    elevations: Tuple[int, ...] = (1700, 2100, 2500, 3000),
+    elevations: Tuple[int, ...] = (2100, 2500, 3000),
 ) -> Dict[Tuple[int, str], SnowProfile]:
     """Load latest SNOWPACK 3.7.0 .pro virtual slope profiles from live_snowpack directory."""
     profs: Dict[Tuple[int, str], SnowProfile] = {}

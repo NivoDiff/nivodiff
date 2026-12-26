@@ -187,7 +187,7 @@ def parse_latest_pro_stability(pro_path: Path) -> np.ndarray:
 def load_latest_live_stability(
     live_snowpack_dir: Path,
     massif_key: str,
-    elevations: Tuple[int, ...] = (1700, 2100, 2500, 3000),
+    elevations: Tuple[int, ...] = (2100, 2500, 3000),
 ) -> Dict[Tuple[int, str], np.ndarray]:
     """Load latest native stability vectors matching ``_load_latest_live_profiles`` keys."""
     out: Dict[Tuple[int, str], np.ndarray] = {}
@@ -380,7 +380,7 @@ def parse_latest_pro_kinematics(pro_path: Path) -> np.ndarray:
 def load_latest_live_kinematics(
     live_snowpack_dir: Path,
     massif_key: str,
-    elevations: Tuple[int, ...] = (1700, 2100, 2500, 3000),
+    elevations: Tuple[int, ...] = (2100, 2500, 3000),
 ) -> Dict[Tuple[int, str], np.ndarray]:
     """Load latest ``[visc_top40, Pk]`` vectors matching ``load_latest_live_stability`` keys."""
     out: Dict[Tuple[int, str], np.ndarray] = {}

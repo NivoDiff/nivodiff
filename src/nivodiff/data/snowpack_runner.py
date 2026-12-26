@@ -64,24 +64,32 @@ STUDY_WINTERS_9Y: Tuple[Tuple[str, str, str], ...] = (
 )
 
 DEFAULT_ELEVATIONS_M: Tuple[int, ...] = (2100, 2500)
+PRODUCTION_ELEVATIONS_M: Tuple[int, ...] = (2100, 2500, 3000)
 EXTENDED_ELEVATIONS_M: Tuple[int, ...] = (1700, 2100, 2500, 3000)
 HIGH_BAND_MIN_MASSIF_MAX_M: float = 2850.0
 
 
-def massif_elevations_m(massif_key: str, four_band: bool = True) -> Tuple[int, ...]:
+def massif_elevations_m(
+    massif_key: str,
+    *,
+    include_high_band: bool = True,
+    include_low_band: bool = False,
+) -> Tuple[int, ...]:
     """Return SNOWPACK simulation elevations for a French BRA massif.
 
-    In 4-band mode:
-      - Low band (1700 m), mid bands (2100 m, 2500 m) run on all 36 massifs.
-      - High alpine band (3000 m) runs adaptively on massifs with ele_max >= 2850 m
-        (26/36 massifs), avoiding unphysical stations above Prealps / Basque summits.
+    Default production dry-slab ladder (3-band adaptive):
+      - Base bands (2100 m, 2500 m) run on all 36 massifs.
+      - High alpine band (3000 m) runs adaptively on the 26 massifs with ele_max >= 2850 m,
+        avoiding unphysical stations above Prealps / Basque / Corsican summits.
+      - Optional low band (1700 m, ``include_low_band=True``) is reserved for future
+        wet-snow / spring modeling (dry-slab ablation showed 44% wet profiles at 1700 m).
     """
-    if not four_band:
-        return DEFAULT_ELEVATIONS_M
-    cfg = get_massif(massif_key)
-    if float(cfg.ele_max) >= HIGH_BAND_MIN_MASSIF_MAX_M:
-        return (1700, 2100, 2500, 3000)
-    return (1700, 2100, 2500)
+    bands: List[int] = [1700, 2100, 2500] if include_low_band else [2100, 2500]
+    if include_high_band:
+        cfg = get_massif(massif_key)
+        if float(cfg.ele_max) >= HIGH_BAND_MIN_MASSIF_MAX_M:
+            bands.append(3000)
+    return tuple(bands)
 
 
 def nearest_massif_elevation_m(
