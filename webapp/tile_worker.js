@@ -23,6 +23,7 @@ const REGIONS = (workerData.regions || []).map((r) => ({
   pD3Curve: r.pD3Curve,
   pD3MassifScale: r.pD3MassifScale,
   pLiveRefTable: r.pLiveRefTable,
+  pFcstRefTable: r.pFcstRefTable || null,
   hr: r.hrSab ? parseHrGrid(Buffer.from(r.hrSab), r.hrNy, r.hrNx) : null,
   hrRScale: r.hrRScale,
   hrCScale: r.hrCScale,
@@ -48,6 +49,7 @@ parentPort.on("message", (msg) => {
       REGIONS[i].pD3Curve = upd.pD3Curve;
       REGIONS[i].pD3MassifScale = upd.pD3MassifScale;
       REGIONS[i].pLiveRefTable = upd.pLiveRefTable;
+      REGIONS[i].pFcstRefTable = upd.pFcstRefTable || null;
     }
     return;
   }

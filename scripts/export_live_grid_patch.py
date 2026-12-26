@@ -130,6 +130,8 @@ def export_live_grid_patch(
         "built_at_utc": built_at_utc,
         "snowpack_date": snowpack_date,
         "target_date": str(meta.get("target_date") or ""),
+        "forecast_mode": str(meta.get("forecast_mode") or ""),
+        "forecast_date": str(meta.get("forecast_date") or ""),
         "model_version": str(meta.get("model_version") or ""),
         "forcing_pipeline": str(meta.get("forcing_pipeline") or ""),
         "nivose_date": str(meta.get("nivose_date") or ""),

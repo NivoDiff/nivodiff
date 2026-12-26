@@ -163,8 +163,15 @@ def extract_native_stability_matrix(
     return mat
 
 
-def parse_latest_pro_stability(pro_path: Path) -> np.ndarray:
-    """Return the latest block's ``(5,)`` float32 native stability risk vector from a `.pro` file."""
+def _pro_0500_ymd(line: str) -> str:
+    ts = line.split(",", 1)[1].strip()
+    if len(ts) >= 10 and ts[2] == "." and ts[5] == ".":
+        return f"{ts[6:10]}-{ts[3:5]}-{ts[0:2]}"
+    return ts[:10]
+
+
+def parse_latest_pro_stability(pro_path: Path, max_date: Optional[str] = None) -> np.ndarray:
+    """Return the latest block's ``(5,)`` float32 native stability risk vector (optionally ``<= max_date``)."""
     in_data = False
     has_block = False
     sdef = sn38 = sk38 = ssi_min = rc_min = float("nan")
@@ -175,6 +182,8 @@ def parse_latest_pro_stability(pro_path: Path) -> np.ndarray:
                     in_data = True
                 continue
             if line.startswith("0500,"):
+                if max_date is not None and _pro_0500_ymd(line) > max_date:
+                    break
                 has_block = True
                 sdef = sn38 = sk38 = ssi_min = rc_min = float("nan")
             elif has_block:
@@ -188,6 +197,7 @@ def load_latest_live_stability(
     live_snowpack_dir: Path,
     massif_key: str,
     elevations: Tuple[int, ...] = (2100, 2500, 3000),
+    max_date: Optional[str] = None,
 ) -> Dict[Tuple[int, str], np.ndarray]:
     """Load latest native stability vectors matching ``_load_latest_live_profiles`` keys."""
     out: Dict[Tuple[int, str], np.ndarray] = {}
@@ -202,7 +212,7 @@ def load_latest_live_stability(
                 pro_files = sorted(out_dir.glob(f"*_{idx_s}.pro"))
             if not pro_files:
                 continue
-            out[(elev, asp4)] = parse_latest_pro_stability(pro_files[0])
+            out[(elev, asp4)] = parse_latest_pro_stability(pro_files[0], max_date=max_date)
     return out
 
 
@@ -351,8 +361,8 @@ def extract_surface_kinematics_matrix(
     return mat
 
 
-def parse_latest_pro_kinematics(pro_path: Path) -> np.ndarray:
-    """Return ``(2,)`` float32 ``[visc_top40, Pk]`` from the final timestamp block of a ``.pro`` file."""
+def parse_latest_pro_kinematics(pro_path: Path, max_date: Optional[str] = None) -> np.ndarray:
+    """Return ``(2,)`` float32 ``[visc_top40, Pk]`` from the final timestamp block (optionally ``<= max_date``)."""
     in_data = False
     has_block = False
     h_raw = rho_raw = visc_raw = None
@@ -363,6 +373,8 @@ def parse_latest_pro_kinematics(pro_path: Path) -> np.ndarray:
                     in_data = True
                 continue
             if line.startswith("0500,"):
+                if max_date is not None and _pro_0500_ymd(line) > max_date:
+                    break
                 has_block = True
                 h_raw = rho_raw = visc_raw = None
             elif has_block:
@@ -381,6 +393,7 @@ def load_latest_live_kinematics(
     live_snowpack_dir: Path,
     massif_key: str,
     elevations: Tuple[int, ...] = (2100, 2500, 3000),
+    max_date: Optional[str] = None,
 ) -> Dict[Tuple[int, str], np.ndarray]:
     """Load latest ``[visc_top40, Pk]`` vectors matching ``load_latest_live_stability`` keys."""
     out: Dict[Tuple[int, str], np.ndarray] = {}
@@ -395,5 +408,5 @@ def load_latest_live_kinematics(
                 pro_files = sorted(out_dir.glob(f"*_{idx_s}.pro"))
             if not pro_files:
                 continue
-            out[(elev, asp4)] = parse_latest_pro_kinematics(pro_files[0])
+            out[(elev, asp4)] = parse_latest_pro_kinematics(pro_files[0], max_date=max_date)
     return out

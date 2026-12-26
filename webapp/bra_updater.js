@@ -232,6 +232,8 @@ function parseBeraXml(xmlText) {
   const loc2 = parseXmlAttr(risqueTag, "LOC2");
   const commentaire = parseXmlAttr(risqueTag, "COMMENTAIRE");
   const rJ2 = toDangerOrNull(parseXmlAttr(risqueTag, "RISQUEMAXIJ2"));
+  const dateRJ2Raw = parseXmlAttr(risqueTag, "DATE_RISQUE_J2");
+  const dateRJ2 = dateRJ2Raw ? dateRJ2Raw.slice(0, 10) : "";
 
   const r1Peak = r1Init !== null && ev1 !== null ? Math.max(r1Init, ev1) : (r1Init ?? ev1);
   const r2Peak = r2Init !== null && ev2 !== null ? Math.max(r2Init, ev2) : (r2Init ?? ev2);
@@ -284,6 +286,7 @@ function parseBeraXml(xmlText) {
     loc2,
     commentaire,
     r_j2: rJ2,
+    date_r_j2: dateRJ2,
     aspects: aspects.length > 0 ? aspects : ASPECTS_8.slice(),
     accidentel,
     naturel,
@@ -541,12 +544,17 @@ async function fetchLatestFromDataGouv(massifKeys, startYmd, maxLookbackDays = 6
 }
 
 /**
- * Fetch 72h Météo-France AROME/ARPEGE wind & snowfall summary for all massifs (chunked by 18).
+ * Fetch 72h Météo-France AROME/ARPEGE wind & snowfall summary for all massifs (chunked by 18),
+ * covering both the past 72h live window and the forward J+1/J+2 forecast window (zero extra HTTP calls).
  */
-async function fetchLiveAromeSummary(massifKeys) {
+async function fetchLiveAromeSummary(massifKeys, forecastDateYmd = "") {
   const out = {};
   const nowMs = Date.now();
   const cutoffMs = nowMs - 72 * 3600 * 1000;
+  const parsedFcstEnd = forecastDateYmd ? Date.parse(`${forecastDateYmd.slice(0, 10)}T06:00:00Z`) : NaN;
+  const fcstEndMs = Number.isFinite(parsedFcstEnd) ? parsedFcstEnd : nowMs + 36 * 3600 * 1000;
+  const fcstCut72Ms = fcstEndMs - 72 * 3600 * 1000;
+  const fcstCut24Ms = fcstEndMs - 24 * 3600 * 1000;
   const chunkSize = 18;
 
   for (let s = 0; s < massifKeys.length; s += chunkSize) {
@@ -558,7 +566,7 @@ async function fetchLiveAromeSummary(massifKeys) {
     const url =
       `${OPEN_METEO_MF_URL}?latitude=${lats}&longitude=${lons}&elevation=${elevs}` +
       `&hourly=temperature_2m,precipitation,snowfall,wind_speed_10m,wind_direction_10m` +
-      `&past_days=3&forecast_days=1&wind_speed_unit=ms&timezone=UTC`;
+      `&past_days=3&forecast_days=3&wind_speed_unit=ms&timezone=UTC`;
 
     try {
       const resp = await fetchWithTimeout(url, {}, 10000);
@@ -574,29 +582,63 @@ async function fetchLiveAromeSummary(massifKeys) {
         let vwMax = 0;
         let wx = 0;
         let wy = 0;
+        let fSnow24 = 0;
+        let fSnow72 = 0;
+        let fVwMax = 0;
+        let fWx = 0;
+        let fWy = 0;
+        let fTaSum = 0;
+        let fTaCount = 0;
+        let fCount = 0;
         for (let i = 0; i < h.time.length; i++) {
           const tMs = Date.parse(h.time[i] + "Z");
-          if (!Number.isFinite(tMs) || tMs < cutoffMs || tMs > nowMs + 6 * 3600 * 1000) continue;
+          if (!Number.isFinite(tMs)) continue;
           const sf = Number(h.snowfall?.[i] || 0);
           const pr = Number(h.precipitation?.[i] || 0);
           const ta = Number(h.temperature_2m?.[i] ?? 0);
           // Open-Meteo snowfall is in cm (1 cm fresh snow ≈ 1 mm SWE); fall back to cold precip (mm) if snowfall missing
-          const snowCm = sf > 0 ? sf : ta <= 1.0 ? pr : 0;
-          snow72 += Math.max(0, snowCm);
+          const snowCm = Math.max(0, sf > 0 ? sf : ta <= 1.0 ? pr : 0);
           const vw = Math.max(0, Number(h.wind_speed_10m?.[i] || 0));
-          if (vw > vwMax) vwMax = vw;
           const wd = Number(h.wind_direction_10m?.[i] || 0);
           const w3 = vw * vw * vw;
           const rad = (wd * Math.PI) / 180;
-          wx += w3 * Math.sin(rad);
-          wy += w3 * Math.cos(rad);
+
+          if (tMs >= cutoffMs && tMs <= nowMs + 6 * 3600 * 1000) {
+            snow72 += snowCm;
+            if (vw > vwMax) vwMax = vw;
+            wx += w3 * Math.sin(rad);
+            wy += w3 * Math.cos(rad);
+          }
+          if (tMs >= fcstCut72Ms && tMs <= fcstEndMs) {
+            fCount++;
+            fSnow72 += snowCm;
+            if (vw > fVwMax) fVwMax = vw;
+            fWx += w3 * Math.sin(rad);
+            fWy += w3 * Math.cos(rad);
+            if (tMs >= fcstCut24Ms) {
+              fSnow24 += snowCm;
+              if (Number.isFinite(ta)) {
+                fTaSum += ta;
+                fTaCount++;
+              }
+            }
+          }
         }
         const domDir = wx === 0 && wy === 0 ? null : ((Math.atan2(wx, wy) * 180) / Math.PI + 360) % 360;
-        out[mk] = {
+        const fDomDir = fWx === 0 && fWy === 0 ? null : ((Math.atan2(fWx, fWy) * 180) / Math.PI + 360) % 360;
+        const entry = {
           snow72: Number(snow72.toFixed(1)),
           vw: Number(vwMax.toFixed(1)),
           wind_dir: domDir !== null ? Math.round(domDir) : null,
         };
+        if (fCount >= 12) {
+          entry.fcst_snow24 = Number(fSnow24.toFixed(1));
+          entry.fcst_snow72 = Number(fSnow72.toFixed(1));
+          entry.fcst_vw = Number(fVwMax.toFixed(1));
+          entry.fcst_wind_dir = fDomDir !== null ? Math.round(fDomDir) : entry.wind_dir;
+          if (fTaCount > 0) entry.fcst_ta24 = Number((fTaSum / fTaCount).toFixed(1));
+        }
+        out[mk] = entry;
       });
     } catch {
       // Continue with remaining chunks
@@ -624,6 +666,16 @@ function computeRepresentativeValidDate(massifs) {
     .sort();
   if (validDates.length === 0) return "";
   return validDates[Math.floor(validDates.length / 2)];
+}
+
+function computeRepresentativeForecastDate(massifs, fallbackValidDate = "") {
+  const j2Dates = massifs
+    .map((m) => (m && m.date_r_j2 ? String(m.date_r_j2).slice(0, 10) : ""))
+    .filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s))
+    .sort();
+  if (j2Dates.length > 0) return j2Dates[Math.floor(j2Dates.length / 2)];
+  const vd = fallbackValidDate || computeRepresentativeValidDate(massifs);
+  return vd ? addDaysYmd(vd, 1) : "";
 }
 
 /**
@@ -894,6 +946,7 @@ function createBraManager(baseMeta, opts = {}) {
     lastCycleChecked: "",
     latestBulletinDate: computeRepresentativeBulletinDate(baseMassifs),
     latestValidDate: initValidDate,
+    latestForecastDate: baseMeta.forecast_date || computeRepresentativeForecastDate(baseMassifs, initValidDate),
     source: "baseline",
     status: "initial",
     meteoUpdated: false,
@@ -961,6 +1014,8 @@ function createBraManager(baseMeta, opts = {}) {
         loc2: m.loc2 || "",
         commentaire: m.commentaire || "",
         r_j2: m.r_j2 ?? null,
+        date_r_j2: m.date_r_j2 || "",
+        fcst_danger: m.fcst_danger ?? m.r_j2 ?? m.rmax,
         date: m.date || "",
         date_bulletin: m.date_bulletin || "",
         date_validite: m.date_validite || "",
@@ -975,6 +1030,11 @@ function createBraManager(baseMeta, opts = {}) {
         snow72: m.snow72,
         vw: m.vw,
         wind_dir: m.wind_dir,
+        fcst_snow24: m.fcst_snow24,
+        fcst_snow72: m.fcst_snow72,
+        fcst_vw: m.fcst_vw,
+        fcst_wind_dir: m.fcst_wind_dir,
+        fcst_ta24: m.fcst_ta24,
       })),
     };
   }
@@ -985,9 +1045,10 @@ function createBraManager(baseMeta, opts = {}) {
       state.liveMassifs
         .map(
           (m) =>
-            `${m.key}:${m.valid_date || m.date}:${m.date_diffusion || ""}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
+            `${m.key}:${m.valid_date || m.date}:${m.date_diffusion || ""}:${m.r1}-${m.r2}-${m.rmax ?? ""}-${m.r_j2 ?? ""}-${m.alt}-${m.loc1 || ""}-${m.loc2 || ""}:` +
             `${m.snowline_n || 0}-${m.snowline_s || 0}:${m.aspects.join("")}:` +
-            `${Math.round(m.snow72 || 0)}-${Math.round(m.wind_dir ?? 270)}-${Math.round((m.vw || 0) * 10)}`
+            `${Math.round(m.snow72 || 0)}-${Math.round(m.wind_dir ?? 270)}-${Math.round((m.vw || 0) * 10)}:` +
+            `${Math.round(m.fcst_snow72 || 0)}-${Math.round(m.fcst_wind_dir ?? 270)}`
         )
         .join("|");
     // Simple fast deterministic hex hash
@@ -1054,6 +1115,8 @@ function createBraManager(baseMeta, opts = {}) {
       const b = isNewerOrAmended ? bRaw : null;
       if (b) appliedBra++;
       const met = hasArome ? arome[bm.key] : null;
+      const nextRJ2 = b ? (b.r_j2 ?? null) : (prev.r_j2 ?? null);
+      const nextRmax = b ? b.rmax : prev.rmax;
       const merged = {
         ...prev,
         ...(b
@@ -1069,7 +1132,9 @@ function createBraManager(baseMeta, opts = {}) {
               loc1: b.loc1,
               loc2: b.loc2,
               commentaire: b.commentaire || "",
-              r_j2: b.r_j2,
+              r_j2: nextRJ2,
+              date_r_j2: b.date_r_j2 || prev.date_r_j2 || "",
+              fcst_danger: nextRJ2 ?? nextRmax,
               date: b.date || prev.date,
               date_bulletin: b.date_bulletin || prev.date_bulletin || "",
               date_validite: b.date_validite || prev.date_validite || "",
@@ -1088,16 +1153,25 @@ function createBraManager(baseMeta, opts = {}) {
               snow72: met.snow72,
               vw: met.vw,
               wind_dir: met.wind_dir !== null && met.wind_dir !== undefined ? met.wind_dir : prev.wind_dir,
+              ...(Number.isFinite(met.fcst_snow24) ? { fcst_snow24: met.fcst_snow24 } : {}),
+              ...(Number.isFinite(met.fcst_snow72) ? { fcst_snow72: met.fcst_snow72 } : {}),
+              ...(Number.isFinite(met.fcst_vw) ? { fcst_vw: met.fcst_vw } : {}),
+              ...(met.fcst_wind_dir !== null && met.fcst_wind_dir !== undefined
+                ? { fcst_wind_dir: met.fcst_wind_dir }
+                : {}),
+              ...(Number.isFinite(met.fcst_ta24) ? { fcst_ta24: met.fcst_ta24 } : {}),
             }
           : {}),
       };
       merged.valid_date = getMassifValidDate(merged);
+      if (merged.fcst_danger == null) merged.fcst_danger = merged.r_j2 ?? merged.rmax;
       return merged;
     });
     state.liveCritSets = state.liveMassifs.map((m) => new Set(m.aspects));
     recordMassifHistory(state.dangerHistory, state.liveMassifs, 14);
     state.latestBulletinDate = computeRepresentativeBulletinDate(state.liveMassifs);
     state.latestValidDate = computeRepresentativeValidDate(state.liveMassifs);
+    state.latestForecastDate = computeRepresentativeForecastDate(state.liveMassifs, state.latestValidDate);
     if (sourceUsed) state.source = sourceUsed;
     if (hasArome) {
       state.meteoUpdated = true;
@@ -1222,7 +1296,18 @@ function createBraManager(baseMeta, opts = {}) {
           if (m && m.key) {
             byKey[m.key] = m;
             if (Number.isFinite(m.snow72) && Number.isFinite(m.vw)) {
-              metByKey[m.key] = { snow72: m.snow72, vw: m.vw, wind_dir: m.wind_dir ?? null };
+              metByKey[m.key] = {
+                snow72: m.snow72,
+                vw: m.vw,
+                wind_dir: m.wind_dir ?? null,
+                ...(Number.isFinite(m.fcst_snow24) ? { fcst_snow24: m.fcst_snow24 } : {}),
+                ...(Number.isFinite(m.fcst_snow72) ? { fcst_snow72: m.fcst_snow72 } : {}),
+                ...(Number.isFinite(m.fcst_vw) ? { fcst_vw: m.fcst_vw } : {}),
+                ...(m.fcst_wind_dir !== null && m.fcst_wind_dir !== undefined
+                  ? { fcst_wind_dir: m.fcst_wind_dir }
+                  : {}),
+                ...(Number.isFinite(m.fcst_ta24) ? { fcst_ta24: m.fcst_ta24 } : {}),
+              };
             }
           }
         }
@@ -1299,7 +1384,7 @@ function createBraManager(baseMeta, opts = {}) {
     const fetchArome = typeof opts.fetchAromeFn === "function" ? opts.fetchAromeFn : fetchLiveAromeSummary;
     state.aromeInFlight = (async () => {
       try {
-        const arome = await fetchArome(allMassifKeys);
+        const arome = await fetchArome(allMassifKeys, state.latestForecastDate || "");
         if (arome && Object.keys(arome).length > 0) {
           applyUpdates(null, arome, state.source);
           saveSnapshotToFirestore().catch(() => {});
@@ -1452,6 +1537,7 @@ function createBraManager(baseMeta, opts = {}) {
       version: state.version,
       latestValidDate: state.latestValidDate,
       expectedValidDate: cycle.expectedValidDate,
+      latestForecastDate: state.latestForecastDate,
       latestBulletinDate: state.latestBulletinDate,
       expectedBulletinDate: cycle.expectedBulletinDate,
       parisTime: `${cycle.parisDate} ${cycle.parisTime}`,

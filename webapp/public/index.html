@@ -296,10 +296,10 @@
       <!-- Scenario & Basemap Controls -->
       <div class="card" style="display:flex;flex-direction:column;gap:10px;">
         <div>
-          <div class="muted has-tip" style="margin-bottom:4px;" data-tip="Choisis entre le BRA officiel Météo-France (mis à jour automatiquement vers 16h) et une simulation de chute de neige ventée (Risque 3).">Conditions météo / BRA<span class="tip-q">?</span></div>
+          <div class="muted has-tip" style="margin-bottom:4px;" data-tip="Choisis entre le BRA officiel Météo-France (mis à jour automatiquement vers 16h) et la prévision physique J+1 (manteau SNOWPACK + météo AROME/ARPEGE + tendance Météo-France).">Conditions météo / BRA<span class="tip-q">?</span></div>
           <div class="seg seg-2">
             <button id="scen-live" class="active" data-tip="Vrai BRA Météo-France + vent et neige des dernières 72 h (AROME), mis à jour automatiquement chaque jour vers 16h." onclick="setScenario('live')">BRA du jour</button>
-            <button id="scen-d3" data-tip="Scénario fictif pour anticiper : +42 cm de neige fraîche ventée (Risque 3 partout au-dessus de la limite d'enneigement)." onclick="setScenario('d3')">Simu Risque 3</button>
+            <button id="scen-fcst" data-tip="Prévision physique J+1 : évolution du manteau neigeux SNOWPACK sous prévisions météo AROME/ARPEGE et tendance officielle Météo-France J+2." onclick="setScenario('fcst')">Prévi J+1</button>
           </div>
         </div>
 
@@ -449,7 +449,7 @@
 
     const state = {
       layer: "nivodiff",
-      scen: qs.get("scen") === "d3" ? "d3" : "live",
+      scen: (qs.get("scen") === "fcst" || qs.get("scen") === "d3") ? "fcst" : "live",
       group: VALID_GROUPS.includes(qGroupRaw) ? qGroupRaw : "large_unspaced",
       tracked: qs.get("tracked") === "1",
       dem: qDem,
@@ -464,6 +464,8 @@
       traceName: "",
       braVersion: "init",
       snowpackDate: "",
+      forecastDate: "",
+      forecastMode: "",
       hasSharedPt,
       lastPt: hasSharedPt ? { lat: qLat, lon: qLon } : { lat: 45.145, lon: 5.955 },
     };
@@ -561,7 +563,7 @@
       const visible = all.filter((m) => Number.isFinite(m.lat) && Number.isFinite(m.lon) && b.contains([m.lat, m.lon]));
       if (visible.length > 0 && visible.every((m) => (m.rmax || m.r1 || 1) <= 1)) {
         const names = visible.length <= 2 ? visible.map((m) => m.name).join(" / ") : "Cette zone";
-        hint.innerHTML = `<strong>${names} · BRA 1/5</strong> : avec un facteur de réduction de groupe actif, les pentes restent acceptables (transparentes). <a onclick="setGroup('large_unspaced')">Tester sans FR (×1)</a> · <a onclick="setScenario('d3')">Simuler Risque 3</a>`;
+        hint.innerHTML = `<strong>${names} · BRA 1/5</strong> : avec un facteur de réduction de groupe actif, les pentes restent acceptables (transparentes). <a onclick="setGroup('large_unspaced')">Tester sans FR (×1)</a> · <a onclick="setScenario('fcst')">Voir la prévision J+1</a>`;
         hint.style.display = "block";
       } else {
         hint.style.display = "none";
@@ -718,9 +720,21 @@
       const ptDateLabel = formatShortFrDate(ptValidYmd || info.bera_date) || ptValidYmd || info.bera_date || "";
       const expValidYmd = info.bra_expected_valid_date || state.expectedValidDate || "";
       const isMassifLagging = state.scen === "live" && Boolean(ptValidYmd && expValidYmd && ptValidYmd < expValidYmd);
+      const isRealFcstPt = state.scen === "fcst" && (info.forecast_mode === "snowpack_arome_jplus" || state.forecastMode === "snowpack_arome_jplus");
+      const fcstYmd = info.forecast_date || state.forecastDate || "";
+      const fcstDateLabel = formatShortFrDate(fcstYmd) || "J+1";
+      const windDegToCompass = (deg) => {
+        const dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
+        const d = ((Number(deg || 0) % 360) + 360) % 360;
+        return dirs[Math.round(d / 45) % 8];
+      };
       document.getElementById("sel-tag").textContent = isRoute
         ? `Point critique de votre trace (${wpCount} jalons)`
-        : `${info.massif} · BRA ${info.danger}/5${braSplitTxt} (${state.scen === "d3" ? "Simu R3" : ptDateLabel})`;
+        : state.scen === "fcst"
+          ? (isRealFcstPt
+              ? `${info.massif} · Tendance ${info.danger}/5 (Prévi ${fcstDateLabel})`
+              : `${info.massif} · BRA ${info.danger}/5 (Simu R3)`)
+          : `${info.massif} · BRA ${info.danger}/5${braSplitTxt} (${ptDateLabel})`;
       document.getElementById("sel-title").textContent = `${info.massif} · ${info.z} m · ${info.slope}° ${info.aspect8}`;
 
       let vTxt, vCol;
@@ -743,8 +757,8 @@
       const pctDelta = Math.round((info.mLocal - 1) * 100);
       const pctStr = pctDelta > 0 ? `+${pctDelta} %` : pctDelta < 0 ? `−${Math.abs(pctDelta)} %` : `0 %`;
       let multTxt = Math.abs(pctDelta) <= 4
-        ? `dans la moyenne BRA ${info.danger}`
-        : `${pctStr} vs moy. BRA ${info.danger}`;
+        ? `dans la moyenne ${state.scen === "fcst" ? "tendance" : "BRA"} ${info.danger}`
+        : `${pctStr} vs moy. ${state.scen === "fcst" ? "tendance" : "BRA"} ${info.danger}`;
       if (info.isSnowFree) {
         multTxt = `Limite neige ~${info.snowline_m} m`;
       }
@@ -763,7 +777,7 @@
       } else if (info.slope < 30) {
         advice = `Pente modérée (${info.slope}°) sans zone de départ raide proche détectée au-dessus : secteur favorable pour progresser ou regrouper le groupe.`;
       } else if (info.rrNivo > 1.5 && info.rrMunter <= 1.0) {
-        advice = `⚠️ Piège local détecté par NivoDiff : le Munter classique paraît vert (${info.rrMunter.toFixed(2)}), mais cette pente ${info.aspect8} (${info.slope}°, abri au vent ${info.sx >= 0 ? "+" : ""}${info.sx}°) monte localement au risque ${info.dLocal.toFixed(1)} (${pctStr} vs BRA ${info.danger}).`;
+        advice = `⚠️ Piège local détecté par NivoDiff : le Munter classique paraît vert (${info.rrMunter.toFixed(2)}), mais cette pente ${info.aspect8} (${info.slope}°, abri au vent ${info.sx >= 0 ? "+" : ""}${info.sx}°) monte localement au risque ${info.dLocal.toFixed(1)} (${pctStr} vs ${state.scen === "fcst" ? "tendance" : "BRA"} ${info.danger}).`;
       } else if (info.rrNivo <= 1.0) {
         advice = `Secteur favorable : pente ${info.slope}° en ${info.aspect8}, risque local ${info.dLocal.toFixed(1)} (${info.subLevel}) et risque résiduel NivoDiff de ${info.rrNivo.toFixed(2)} (≤ 1.0). Garde les distances de sécurité.`;
       } else if (info.rrNivo <= 1.5) {
@@ -791,6 +805,19 @@
           : "";
         braSumEl.style.display = "block";
         braSumEl.textContent = `BRA ${info.massif} (${ptDateLabel}${lagNote}) : ${info.bera_accidentel}`;
+      } else if (isRealFcstPt) {
+        const sn24 = Number(info.fcst_snow24 || 0);
+        const sn72 = Number(info.fcst_snow72 || 0);
+        const vwKmh = Math.round(Number(info.fcst_vw || 0) * 3.6);
+        const wComp = windDegToCompass(info.fcst_wind_dir);
+        const taVal = Number(info.fcst_ta24 ?? 0);
+        const taStr = `${taVal > 0 ? "+" : ""}${taVal.toFixed(1)} °C`;
+        const snStr = sn72 >= 1
+          ? `neige prévue +${Math.round(sn24)} cm (24 h) / +${Math.round(sn72)} cm (72 h)`
+          : "temps sec prévu (0 cm sur 72 h)";
+        const j2Src = info.r_j2 != null ? `tendance Météo-France ${info.r_j2}/5` : `indice estimé ${info.danger}/5`;
+        braSumEl.style.display = "block";
+        braSumEl.textContent = `Prévi ${fcstDateLabel} (${info.massif}) : ${j2Src} · ${snStr}, vent max ${vwKmh} km/h (${wComp}), T24h ${taStr} (2500 m).`;
       } else {
         braSumEl.style.display = "none";
         braSumEl.textContent = "";
@@ -1360,7 +1387,10 @@
     }
 
     function syncButtons() {
-      ["live", "d3"].forEach((k) => document.getElementById(`scen-${k}`).classList.toggle("active", state.scen === k));
+      ["live", "fcst"].forEach((k) => {
+        const el = document.getElementById(`scen-${k}`);
+        if (el) el.classList.toggle("active", state.scen === k);
+      });
       ["risk", "slopes"].forEach((k) => document.getElementById(`overlay-${k}`).classList.toggle("active", state.overlay === k));
       Object.keys(BASEMAPS).forEach((k) => document.getElementById(`base-${k}`).classList.toggle("active", state.basemap === k));
       VALID_GROUPS.forEach((k) => document.getElementById(`grp-${k}`).classList.toggle("active", state.group === k));
@@ -1397,7 +1427,7 @@
       else inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
     }
 
-    window.setScenario = (s) => { state.scen = s; syncButtons(); refreshRiskLayer(); reevaluateCurrent(); };
+    window.setScenario = (s) => { state.scen = (s === "fcst" || s === "d3") ? "fcst" : "live"; syncButtons(); refreshRiskLayer(); reevaluateCurrent(); };
     window.setGroup = (g) => { state.group = g; syncButtons(); refreshRiskLayer(); reevaluateCurrent(); };
     window.setOverlay = (ov) => {
       if (ov !== "risk" && ov !== "slopes") return;
@@ -1891,6 +1921,18 @@
       if (shortDate || isPartial) {
         scenBtn.textContent = btnLabel;
       }
+      if (braSync.latestForecastDate) {
+        state.forecastDate = braSync.latestForecastDate;
+      }
+      const fcstBtn = document.getElementById("scen-fcst");
+      if (fcstBtn) {
+        if (state.forecastMode === "legacy_d3") {
+          fcstBtn.textContent = "Simu Risque 3";
+        } else {
+          const fcstShort = state.forecastDate ? formatShortFrDate(state.forecastDate) : "";
+          fcstBtn.textContent = fcstShort ? `Prévi ${fcstShort}` : "Prévi J+1";
+        }
+      }
       const hdr = document.getElementById("header-date");
       let meteoTag = "";
       let meteoFull = "";
@@ -1935,6 +1977,8 @@
     // (avoids fetching a wasted first batch of tiles with v=init before /api/meta responds).
     metaFetchPromise.then((r) => r.json()).then((meta) => {
       if (meta.snowpack_date) state.snowpackDate = meta.snowpack_date;
+      if (meta.forecast_mode) state.forecastMode = meta.forecast_mode;
+      if (meta.forecast_date) state.forecastDate = meta.forecast_date;
       if (meta.nivose_stations_active) state.nivoseCount = meta.nivose_stations_active;
       applyBraSync(meta.braSync, meta.target_date);
       populateMassifSelect(meta.massifs);

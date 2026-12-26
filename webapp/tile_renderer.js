@@ -534,6 +534,48 @@ function compileMassifSplit(m) {
   return { mode, alt, r1, r2, rDef, latMid, lonMid, bandMode };
 }
 
+function computeFcstSnowDrop(fcstSnow24, fcstTa24) {
+  const sn24 = Number(fcstSnow24 || 0);
+  const ta24 = Number(fcstTa24 ?? 0);
+  if (sn24 >= 5.0 && ta24 <= 0.5) {
+    return Math.min(250, Math.round(sn24 * 10));
+  }
+  return 0;
+}
+
+function computeFcstStormWeight(fcstSnow72, fcstVw) {
+  const sn72 = Number(fcstSnow72 || 0);
+  const vw = Number(fcstVw || 0);
+  if (sn72 < 5.0 || vw < 4.0) return 0;
+  const snF = Math.min(1, (sn72 - 5.0) / 20.0);
+  const vwF = Math.min(1, (vw - 4.0) / 8.0);
+  return snF * vwF;
+}
+
+function computeFcstCritWeight(aspDeg, liveCritMask, fcstWindDir, fcstStormW) {
+  const liveW = aspectCritWeightMask(aspDeg, liveCritMask);
+  if (fcstStormW <= 0) return liveW;
+  const lee = -Math.cos((aspDeg - fcstWindDir) * (Math.PI / 180));
+  const leeW = lee <= -0.35 ? 0 : lee >= 0.05 ? 1 : (lee + 0.35) / 0.40;
+  const stormLee = fcstStormW * leeW;
+  return stormLee > liveW ? stormLee : liveW;
+}
+
+function fcstRefProbFast(reg, mIdx, zElev) {
+  const tbl = reg && reg.pFcstRefTable;
+  if (tbl && mIdx >= 0) {
+    const baseOff = mIdx * LIVE_Z_BINS;
+    if (baseOff + LIVE_Z_BINS <= tbl.length && tbl[baseOff] > 0) {
+      const f = (zElev - (LIVE_Z_MIN + LIVE_Z_STEP * 0.5)) / LIVE_Z_STEP;
+      if (f <= 0) return tbl[baseOff];
+      if (f >= LIVE_Z_BINS - 1) return tbl[baseOff + LIVE_Z_BINS - 1];
+      const i0 = f | 0;
+      return tbl[baseOff + i0] + (tbl[baseOff + i0 + 1] - tbl[baseOff + i0]) * (f - i0);
+    }
+  }
+  return 0.114;
+}
+
 function compileMassifsList(baseMassifs, baseCritSets, liveMassifs, liveCritSets) {
   const out = new Array(liveMassifs.length);
   for (let i = 0; i < liveMassifs.length; i++) {
@@ -554,6 +596,23 @@ function compileMassifsList(baseMassifs, baseCritSets, liveMassifs, liveCritSets
     const windFactor = meteoActive ? Math.max(0, Math.min(1, (vwLive - 4.0) / 10.0)) : 0;
     const snowFactor = meteoActive ? Math.max(0, Math.min(1, snowLive / 30.0)) : 0;
     const windDir = (lm && lm.wind_dir != null) ? lm.wind_dir : (bm && bm.wind_dir != null ? bm.wind_dir : 270);
+    const fcstDangerRaw = Number(lm?.r_j2 ?? lm?.fcst_danger ?? lm?.rmax ?? bm?.r_j2 ?? bm?.fcst_danger ?? bm?.rmax ?? 2);
+    const fcstDanger = Math.max(1, Math.min(5, Math.round(Number.isFinite(fcstDangerRaw) ? fcstDangerRaw : 2)));
+    const liveRmaxRaw = Number(lm?.rmax ?? lm?.r1 ?? bm?.rmax ?? 2);
+    const liveRmax = Math.max(1, Math.min(5, Math.round(Number.isFinite(liveRmaxRaw) ? liveRmaxRaw : 2)));
+    const fcstDangerDelta = fcstDanger - liveRmax;
+    const fcstSnow24 = Number(lm?.fcst_snow24 ?? bm?.fcst_snow24 ?? 0);
+    const fcstSnow72 = Number(lm?.fcst_snow72 ?? bm?.fcst_snow72 ?? 0);
+    const fcstVw = Number(lm?.fcst_vw ?? bm?.fcst_vw ?? 0);
+    const fcstWindDir =
+      lm && lm.fcst_wind_dir != null
+        ? Number(lm.fcst_wind_dir)
+        : bm && bm.fcst_wind_dir != null
+          ? Number(bm.fcst_wind_dir)
+          : windDir;
+    const fcstTa24 = Number(lm?.fcst_ta24 ?? bm?.fcst_ta24 ?? 0);
+    const fcstSnowDrop = computeFcstSnowDrop(fcstSnow24, fcstTa24);
+    const fcstStormW = computeFcstStormWeight(fcstSnow72, fcstVw);
     out[i] = {
       baseCritMask: critSetToMask(baseCritSets[i]),
       liveCritMask: critSetToMask(liveCritSets[i]),
@@ -567,6 +626,13 @@ function compileMassifsList(baseMassifs, baseCritSets, liveMassifs, liveCritSets
       snowMax: hasSnow ? Math.max(sn, ss) : 0,
       snowMinD3: hasSnow ? Math.max(900, Math.min(sn, ss) - 250) : 0,
       snowMaxD3: hasSnow ? Math.max(900, Math.max(sn, ss) - 250) : 0,
+      snowMinFcst: hasSnow ? Math.max(900, Math.min(sn, ss) - fcstSnowDrop) : 0,
+      snowMaxFcst: hasSnow ? Math.max(900, Math.max(sn, ss) - fcstSnowDrop) : 0,
+      fcstDanger,
+      fcstDangerDelta,
+      fcstWindDir,
+      fcstSnowDrop,
+      fcstStormW,
       meteoActive,
       meteoCoeff: 0.22 * windFactor * snowFactor,
       windDir,
@@ -664,6 +730,8 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
     const regHasRunout = showRunout && stride >= 12;
     const isVoellmyRunout = Boolean(reg.isVoellmyRunout);
     const hasForest = stride >= 12;
+    const isRealFcst = Boolean(isD3 && reg.pFcstRefTable);
+    const isLegacyD3 = Boolean(isD3 && !isRealFcst);
 
     for (let px = 0; px < TILE_SIZE; px++) {
       const dLon = TILE_LONS[px] - lonMin;
@@ -731,7 +799,7 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
         const z11 = buf[o11] | (buf[o11 + 1] << 8);
         const zElev = z00 * w00 + z10 * w10 + z01 * w01 + z11 * w11;
 
-        if (cm.hasSnow && zElev < (isD3 ? cm.snowMinD3 : cm.snowMin)) continue;
+        if (cm.hasSnow && zElev < (isRealFcst ? cm.snowMinFcst : isLegacyD3 ? cm.snowMinD3 : cm.snowMin)) continue;
 
         const runoutAlpha = regHasRunout
           ? buf[o00 + 11] * w00 + buf[o10 + 11] * w10 + buf[o01 + 11] * w01 + buf[o11 + 11] * w11
@@ -763,7 +831,13 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
         }
 
         if (cm.hasSnow) {
-          if (isD3) {
+          if (isRealFcst) {
+            if (zElev < cm.snowMaxFcst) {
+              const sRaw = cm.snowMid + cm.snowHalfDiff * Math.cos(asp * DEG2RAD);
+              const sEff = sRaw > 0 ? Math.max(900, sRaw - cm.fcstSnowDrop) : 0;
+              if (sEff > 0 && zElev < sEff) continue;
+            }
+          } else if (isLegacyD3) {
             if (zElev < cm.snowMaxD3) {
               const sRaw = cm.snowMid + cm.snowHalfDiff * Math.cos(asp * DEG2RAD);
               const sEff = sRaw > 0 ? Math.max(900, sRaw - 250) : 0;
@@ -775,7 +849,14 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
           }
         }
 
-        const dBera = isD3 ? 3 : evalSplitDanger(cm.liveSplit, zElev, lat, TILE_LONS[px]);
+        const dLiveHere = evalSplitDanger(cm.liveSplit, zElev, lat, TILE_LONS[px]);
+        let dBera;
+        if (isRealFcst) {
+          const dShifted = dLiveHere + cm.fcstDangerDelta;
+          dBera = dShifted < 1 ? 1 : dShifted > 5 ? 5 : dShifted;
+        } else {
+          dBera = isLegacyD3 ? 3 : dLiveHere;
+        }
 
         let palIdx = 0;
         if (sl < 30.0) {
@@ -787,7 +868,9 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
           }
         } else {
           let critW;
-          if (isD3) {
+          if (isRealFcst) {
+            critW = computeFcstCritWeight(asp, cm.liveCritMask, cm.fcstWindDir, cm.fcstStormW);
+          } else if (isLegacyD3) {
             const lee = -Math.cos((asp - cm.windDir) * DEG2RAD);
             const leeW = lee <= -0.35 ? 0 : lee >= 0.05 ? 1 : (lee + 0.35) / 0.40;
             const northW = aspectCritWeightMask(asp, D3_NORTH_MASK);
@@ -828,7 +911,13 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
             }
 
             let mLocal;
-            if (isD3) {
+            if (isRealFcst) {
+              const pRef = fcstRefProbFast(reg, mIdx, zElev);
+              const pc = p9 < 1e-4 ? 1e-4 : p9 > 0.999 ? 0.999 : p9;
+              mLocal = (pc / (1 - pc)) / (pRef / (1 - pRef));
+              if (mLocal < 0.45) mLocal = 0.45;
+              else if (mLocal > 2.5) mLocal = 2.5;
+            } else if (isLegacyD3) {
               const pRef = d3RefProb(reg, zElev, mIdx);
               const pc = p9 < 1e-4 ? 1e-4 : p9 > 0.999 ? 0.999 : p9;
               mLocal = (pc / (1 - pc)) / (pRef / (1 - pRef));
@@ -894,6 +983,10 @@ module.exports = {
   aspectCritWeightMask,
   d3CurveAt,
   d3RefProb,
+  fcstRefProbFast,
+  computeFcstSnowDrop,
+  computeFcstStormWeight,
+  computeFcstCritWeight,
   compileMassifsList,
   renderTilePng,
 };

@@ -46,10 +46,12 @@ from nivodiff.data.native_stability import (
 from nivodiff.data.safran_lite import (
     MassifNivoseMorningState,
     SafranLiteOI,
+    build_forecast_morning_state,
     eval_nivose_ri_pixels,
     fetch_live_nivose_season,
     fetch_live_open_meteo_season,
 )
+from nivodiff.data.snowpack_dynamics import parse_pro_daily_summaries
 from nivodiff.data.snowpack_io import SnowProfile, collate_profiles
 from nivodiff.data.snowpack_runner import (
     OPEN_METEO_HOURLY_VARS,
@@ -175,6 +177,7 @@ def _bra_entry_from_record(rec: Any, fallback_date: str = "") -> Dict[str, Any]:
         "r1": r1,
         "r2": r2,
         "rmax": rmax,
+        "r_j2": getattr(rec, "risque_j2", None),
         "r1_init": r1_init,
         "evol1": ev1,
         "r2_init": r2_init,
@@ -728,6 +731,7 @@ def _run_live_sp_v5e_one(args: Tuple[str, int, str, str, str]) -> Tuple[str, int
 def ensure_live_snowpack_v5e_all36(
     target_day: date,
     force_snowpack: bool = False,
+    forecast_day: Optional[date] = None,
 ) -> Tuple[
     Dict[str, Dict[Tuple[int, str], SnowProfile]],
     str,
@@ -735,28 +739,43 @@ def ensure_live_snowpack_v5e_all36(
     str,
     int,
     Dict[str, Dict[str, float]],
+    Dict[str, Dict[Tuple[int, str], SnowProfile]],
+    Dict[str, MassifNivoseMorningState],
+    Dict[str, Dict[str, float]],
+    str,
 ]:
-    """Ensure all 36 French massifs have fresh v5e SAFRAN-lite live SNOWPACK profiles & morning Nivôse states.
+    """Ensure all 36 French massifs have fresh v5e SAFRAN-lite live + J+ forecast SNOWPACK profiles.
 
     100% free of NASA POWER: assimilates all 27 live Météo-France Nivôse stations (`BASE/HOR`) into
-    Open-Meteo `era5_seamless` (Oct 1..J-5) + `meteofrance` AROME/ARPEGE (J-6..today) via `SafranLiteOI`.
+    Open-Meteo `era5_seamless` (Oct 1..J-5) + `meteofrance` AROME/ARPEGE (J-6..forecast_day) via
+    `SafranLiteOI`, running a single continuous SNOWPACK simulation per `(massif, elev)` through
+    `forecast_day 12:00 UTC` so both live (`target_day`) and forecast (`forecast_day`) states come
+    from the exact same physical snowpack evolution.
     """
     t0 = time.perf_counter()
     y0 = target_day.year if target_day.month >= 10 else target_day.year - 1
     season_start = date(y0, 10, 1)
     start_d = season_start.isoformat()
-    end_d = target_day.isoformat()
+    live_end_d = target_day.isoformat()
+    fcst_day = forecast_day if (forecast_day is not None and forecast_day > target_day) else (target_day + timedelta(days=2))
+    fcst_end_d = fcst_day.isoformat()
+    fcst_horizon_days = max(3, (fcst_day - target_day).days + 1)
 
-    print(f"  [v5e] Fetching live Météo-France Nivôse obs ({y0}-09-29..{end_d}) + Open-Meteo ERA5/AROME...", flush=True)
+    print(
+        f"  [v5e] Fetching live Météo-France Nivôse obs ({y0}-09-29..{live_end_d}) + "
+        f"Open-Meteo ERA5/AROME forecast (->{fcst_end_d})...",
+        flush=True,
+    )
     niv_dfs, niv_latest_str = fetch_live_nivose_season(
         start_date=f"{y0}-09-29",
-        end_date=end_d,
+        end_date=live_end_d,
         cache_dir=LIVE_V5E_METEO_DIR / "nivose",
     )
     m_dfs, s_dfs, stitch_cutoff = fetch_live_open_meteo_season(
         target_day=target_day,
         season_start=season_start,
         cache_dir=LIVE_V5E_METEO_DIR / "open_meteo",
+        forecast_days=fcst_horizon_days,
     )
     n_niv_active = sum(1 for df in niv_dfs.values() if len(df) > 0)
     print(
@@ -767,7 +786,7 @@ def ensure_live_snowpack_v5e_all36(
 
     grid_ts = pd.date_range(
         f"{y0}-09-30T00:00:00Z",
-        f"{end_d}T12:00:00Z",
+        f"{fcst_end_d}T12:00:00Z",
         freq="h",
         tz="UTC",
     )
@@ -780,18 +799,30 @@ def ensure_live_snowpack_v5e_all36(
     )
     niv_states = oi.compute_live_morning_states(target_day, ALL_MASSIF_KEYS)
 
-    # Also build recent 72h meteo fallback from OI forcing in case AROME summary endpoint missed a massif
+    # 72h weather summaries at live_end_d 12:00 UTC and at fcst_end_d 06:00 UTC
     oi_meteo_fallback: Dict[str, Dict[str, float]] = {}
+    fcst_meteo_all: Dict[str, Dict[str, float]] = {}
+    oi_hourly_cache: Dict[str, Dict[int, pd.DataFrame]] = {}
 
     all_profs: Dict[str, Dict[Tuple[int, str], SnowProfile]] = {}
+    fcst_profs: Dict[str, Dict[Tuple[int, str], SnowProfile]] = {}
     stale_jobs: List[Tuple[str, int, str, str, str]] = []
     stale_massifs: List[str] = []
     oi_dir = LIVE_V5E_METEO_DIR / "oi_hourly"
     oi_dir.mkdir(parents=True, exist_ok=True)
     LIVE_SP_V5E_DIR.mkdir(parents=True, exist_ok=True)
 
-    def _summary_72h(df_h: pd.DataFrame) -> Dict[str, float]:
-        w72 = df_h.tail(72)
+    live_cutoff_ts = pd.Timestamp(f"{live_end_d}T12:00:00Z")
+    fcst_cutoff_ts = pd.Timestamp(f"{fcst_end_d}T06:00:00Z")
+
+    def _summary_72h(df_h: pd.DataFrame, cutoff_ts: Optional[pd.Timestamp] = None) -> Dict[str, float]:
+        sub = df_h
+        if cutoff_ts is not None and "timestamp" in df_h.columns:
+            ts_col = pd.to_datetime(df_h["timestamp"], utc=True)
+            s_cut = df_h.loc[ts_col <= cutoff_ts]
+            if len(s_cut) >= 24:
+                sub = s_cut
+        w72 = sub.tail(72)
         ta = w72["temperature_c"].to_numpy(dtype=np.float64)
         pr = w72["precip_mm"].to_numpy(dtype=np.float64)
         vw = w72["wind_ms"].to_numpy(dtype=np.float64)
@@ -816,30 +847,38 @@ def ensure_live_snowpack_v5e_all36(
 
     for mk in ALL_MASSIF_KEYS:
         m_elevs = massif_elevations_m(mk)
-        pmap = {} if force_snowpack else _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
         pro_d = None if force_snowpack else _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
-        if (not force_snowpack) and len(pmap) >= 1 and pro_d is not None and pro_d >= target_day:
-            all_profs[mk] = pmap
-            pq25 = oi_dir / f"{mk}_2500m.parquet"
-            if pq25.exists():
-                oi_meteo_fallback[mk] = _summary_72h(pd.read_parquet(pq25))
-            else:
-                oi_meteo_fallback[mk] = _summary_72h(oi.build_massif_hourly(mk, 2500))
+        pmap_live = {} if force_snowpack else _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs, max_date=live_end_d)
+        pmap_fcst = {} if force_snowpack else _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs, max_date=fcst_end_d)
+        if (not force_snowpack) and len(pmap_live) >= 1 and len(pmap_fcst) >= 1 and pro_d is not None and pro_d >= fcst_day:
+            all_profs[mk] = pmap_live
+            fcst_profs[mk] = pmap_fcst
+            oi_hourly_cache[mk] = {}
+            for elev in m_elevs:
+                pq = oi_dir / f"{mk}_{elev}m.parquet"
+                df_h = pd.read_parquet(pq) if pq.exists() else oi.build_massif_hourly(mk, elev)
+                oi_hourly_cache[mk][elev] = df_h
+                if elev == 2500:
+                    oi_meteo_fallback[mk] = _summary_72h(df_h, live_cutoff_ts)
+                    fcst_meteo_all[mk] = _summary_72h(df_h, fcst_cutoff_ts)
         else:
             stale_massifs.append(mk)
+            oi_hourly_cache[mk] = {}
             for elev in m_elevs:
                 df_h = oi.build_massif_hourly(mk, elev)
+                oi_hourly_cache[mk][elev] = df_h
                 pq = oi_dir / f"{mk}_{elev}m.parquet"
                 df_h.to_parquet(pq, index=False)
                 if elev == 2500:
-                    oi_meteo_fallback[mk] = _summary_72h(df_h)
-                stale_jobs.append((mk, elev, start_d, end_d, str(pq)))
+                    oi_meteo_fallback[mk] = _summary_72h(df_h, live_cutoff_ts)
+                    fcst_meteo_all[mk] = _summary_72h(df_h, fcst_cutoff_ts)
+                stale_jobs.append((mk, elev, start_d, fcst_end_d, str(pq)))
 
     if stale_jobs:
         t_sp = time.perf_counter()
         print(
-            f"  [v5e] Running SAFRAN-lite 3-band live SNOWPACK for {len(stale_massifs)}/36 massifs "
-            f"({len(stale_jobs)} runs -> {end_d})...",
+            f"  [v5e] Running SAFRAN-lite 3-band live+forecast SNOWPACK for {len(stale_massifs)}/36 massifs "
+            f"({len(stale_jobs)} runs -> {fcst_end_d})...",
             flush=True,
         )
         with ProcessPoolExecutor(max_workers=4) as pool:
@@ -853,33 +892,64 @@ def ensure_live_snowpack_v5e_all36(
                     )
         for mk in stale_massifs:
             m_elevs = massif_elevations_m(mk)
-            all_profs[mk] = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs)
+            all_profs[mk] = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs, max_date=live_end_d)
+            fcst_profs[mk] = _load_latest_live_profiles(LIVE_SP_V5E_DIR, mk, elevations=m_elevs, max_date=fcst_end_d)
 
-    non_empty = [k for k, p in all_profs.items() if p]
+    for label, pdict in (("live", all_profs), ("forecast", fcst_profs)):
+        non_empty = [k for k, p in pdict.items() if p]
+        for mk in ALL_MASSIF_KEYS:
+            if not pdict.get(mk) and non_empty:
+                c0 = ALL_FRANCE_MASSIFS[mk]
+                nearest = min(
+                    non_empty,
+                    key=lambda k2: (ALL_FRANCE_MASSIFS[k2].lat_center - c0.lat_center) ** 2
+                    + (ALL_FRANCE_MASSIFS[k2].lon_center - c0.lon_center) ** 2,
+                )
+                pdict[mk] = pdict[nearest]
+                print(f"  [v5e] Fallback {label} profile for snow-free {mk} -> {nearest}", flush=True)
+
+    # Build real elevation-dependent forecast Nivôse-equivalent morning states from OI + simulated SNOWPACK HS
+    fcst_niv_states: Dict[str, MassifNivoseMorningState] = {}
+    keep_hs_dates = {(fcst_day - timedelta(days=k)).isoformat() for k in range(5)}
     for mk in ALL_MASSIF_KEYS:
-        if not all_profs.get(mk) and non_empty:
-            c0 = ALL_FRANCE_MASSIFS[mk]
-            nearest = min(
-                non_empty,
-                key=lambda k2: (ALL_FRANCE_MASSIFS[k2].lat_center - c0.lat_center) ** 2
-                + (ALL_FRANCE_MASSIFS[k2].lon_center - c0.lon_center) ** 2,
-            )
-            all_profs[mk] = all_profs[nearest]
-            print(f"  [v5e] Fallback live profile for snow-free {mk} -> {nearest}", flush=True)
+        m_elevs = massif_elevations_m(mk)
+        hs_by_elev: Dict[int, Dict[str, float]] = {}
+        for elev in m_elevs:
+            matches = sorted(LIVE_SP_V5E_DIR.glob(f"{mk}_{elev}m_*_live"))
+            if not matches:
+                continue
+            pro_files = sorted((matches[-1] / "output").glob(f"*{elev}1_*.pro"))
+            if pro_files:
+                daily = parse_pro_daily_summaries(pro_files[0], keep_dates=keep_hs_dates)
+                hs_by_elev[elev] = {ds: float(tup[3]) for ds, tup in daily.items()}
+        fcst_niv_states[mk] = build_forecast_morning_state(
+            mk, fcst_day, oi_hourly_cache.get(mk) or {}, sp_daily_hs_by_elev=hs_by_elev
+        )
 
     fresh_dates = [
         d
         for mk in ALL_MASSIF_KEYS
         if (d := _latest_pro_date(LIVE_SP_V5E_DIR, mk, elevations=massif_elevations_m(mk))) is not None
     ]
-    sp_date_str = max(fresh_dates).isoformat() if fresh_dates else end_d
-    n_at_target = sum(1 for d in fresh_dates if d >= target_day)
+    sp_date_str = live_end_d
+    n_at_fcst = sum(1 for d in fresh_dates if d >= fcst_day)
     print(
-        f"  [v5e] Live SAFRAN-lite SNOWPACK synchronized: {n_at_target}/{len(ALL_MASSIF_KEYS)} massifs "
-        f"at {sp_date_str} (total {time.perf_counter()-t0:.1f}s)",
+        f"  [v5e] Live+Forecast SAFRAN-lite SNOWPACK synchronized: {n_at_fcst}/{len(ALL_MASSIF_KEYS)} massifs "
+        f"at live={sp_date_str} / fcst={fcst_end_d} (total {time.perf_counter()-t0:.1f}s)",
         flush=True,
     )
-    return all_profs, sp_date_str, niv_states, niv_latest_str, n_niv_active, oi_meteo_fallback
+    return (
+        all_profs,
+        sp_date_str,
+        niv_states,
+        niv_latest_str,
+        n_niv_active,
+        oi_meteo_fallback,
+        fcst_profs,
+        fcst_niv_states,
+        fcst_meteo_all,
+        fcst_end_d,
+    )
 
 
 def build_region_grid(
@@ -893,6 +963,11 @@ def build_region_grid(
     all_kin: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
     niv_states: Optional[Dict[str, MassifNivoseMorningState]] = None,
     all_dyn: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
+    fcst_profs: Optional[Dict[str, Dict[Tuple[int, str], SnowProfile]]] = None,
+    fcst_stab: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
+    fcst_kin: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
+    fcst_dyn: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
+    fcst_niv_states: Optional[Dict[str, MassifNivoseMorningState]] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     lat_min, lat_max, lon_min, lon_max = cfg["bounds"]
@@ -1023,11 +1098,12 @@ def build_region_grid(
     slopes_eff_c = np.clip(0.5 * 38.0 + 0.5 * sl_c, 32.0, 42.0).astype(np.float32)
     n_c = cy * cx
     valid_c = np.flatnonzero(midx_c < len(ALL_MASSIF_KEYS))
+    has_real_fcst = bool(fcst_profs) and (getattr(bundle, "b8_gbdt", None) is not None)
 
     print(
         f"  Grid {ny}x{nx} ({0.5*(step_y+step_x):.0f}m), inside BRA={100*inside_frac:.1f}%, "
         f"forest>=50%={100*(forest_hi>=0.5).mean():.1f}%, voellmy_bra3={100*(runout_score_hi>=45).mean():.1f}%, "
-        f"evaluating {len(valid_c)}/{n_c} coarse points...",
+        f"byte7={'fcst-jplus(B8)' if has_real_fcst else 'legacy-d3'}...",
         flush=True,
     )
 
@@ -1124,6 +1200,14 @@ def build_region_grid(
         return np.full(len(zm), rmax_v, dtype=np.float32)
 
     def _eval_coarse(is_d3: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        use_fcst = bool(is_d3 and has_real_fcst)
+        is_legacy_d3 = bool(is_d3 and not use_fcst)
+        profs_src = fcst_profs if use_fcst and fcst_profs is not None else all_profs
+        stab_src = fcst_stab if use_fcst and fcst_stab is not None else all_stab
+        kin_src = fcst_kin if use_fcst and fcst_kin is not None else all_kin
+        dyn_src = fcst_dyn if use_fcst and fcst_dyn is not None else all_dyn
+        niv_src = fcst_niv_states if use_fcst and fcst_niv_states is not None else niv_states
+
         p9 = np.full(n_c, 0.088, dtype=np.float32)
         ssk = np.full(n_c, 1.5, dtype=np.float32)
         ac = np.full(n_c, 0.45, dtype=np.float32)
@@ -1144,20 +1228,19 @@ def build_region_grid(
             for j, i in enumerate(sub_idx):
                 mk = ALL_MASSIF_KEYS[int(midx_c[i])]
                 mm = m_meta[mk]
-                mi = mm["meteo"]
+                mi = (mm.get("fcst_meteo") or mm["meteo"]) if use_fcst else mm["meteo"]
                 zi = float(z_c[i])
-                pmap = all_profs[mk]
+                pmap = profs_src[mk]
                 avail_e = sorted({int(e) for (e, _) in pmap.keys()}) or [2100, 2500]
                 se = nearest_massif_elevation_m(mk, zi, available=avail_e)
                 wdir = float(mi["wind72_dir_from_deg"])
                 asp8 = azimuth_to_aspect_8(float(asp_c[i]))
                 a4 = ASPECT_TO_4[asp8]
                 lee_i = compute_lee_alignment(float(asp_c[i]), wdir)
-                pmap = all_profs[mk]
                 base_p = _pick_station(pmap, se, a4)
-                base_nat = _pick_station(all_stab.get(mk, {}), se, a4)
-                base_kin = _pick_station((all_kin or {}).get(mk, {}), se, a4)
-                if is_d3:
+                base_nat = _pick_station(stab_src.get(mk, {}), se, a4)
+                base_kin = _pick_station((kin_src or {}).get(mk, {}), se, a4)
+                if is_legacy_d3:
                     prof_d3 = add_storm_slab(base_p, lee_i, float(sx_c[i]))
                     profs_k.append(prof_d3)
                     sn24_i, sn72_i, vwmax_i, drift_i, ta_i = 18.0, 42.0, 14.0, 32.0, -5.0
@@ -1184,7 +1267,9 @@ def build_region_grid(
                     drift_i = max(float(mi["wind_drift_idx"]), 0.0)
                     ta_i = float(mi["ta24_mean"])
                     d_lvl = float(
-                        _eval_massif_danger_vec(
+                        mm.get("fcst_danger") or mm["rmax"]
+                        if use_fcst
+                        else _eval_massif_danger_vec(
                             mm,
                             np.array([zi], dtype=np.float32),
                             np.array([lat_grid_c[i]], dtype=np.float32),
@@ -1193,7 +1278,7 @@ def build_region_grid(
                             lon_mid_override=float(mm["lon"]),
                         )[0]
                     )
-                    rmax_lvl = mm["rmax"]
+                    rmax_lvl = float(mm.get("fcst_danger") or mm["rmax"]) if use_fcst else mm["rmax"]
                     in_c = 1 if asp8 in mm["crit"] else 0
                     if base_nat is not None:
                         X_nat[j] = base_nat
@@ -1213,42 +1298,42 @@ def build_region_grid(
                 X_niv_c = np.zeros((ml, 8), dtype=np.float32)
                 for j, i in enumerate(sub_idx):
                     mk = ALL_MASSIF_KEYS[int(midx_c[i])]
-                    st_m = (niv_states or {}).get(mk)
+                    st_m = (niv_src or {}).get(mk)
                     X_niv_c[j] = eval_nivose_ri_pixels(
                         st_m,
                         np.array([z_c[i]], dtype=np.float64),
                         np.array([sl_c[i]], dtype=np.float64),
                         np.array([lee_k[j]], dtype=np.float64),
-                        is_d3=is_d3,
+                        is_d3=is_legacy_d3,
                     )[0]
             X_btxt_c = None
-            if bool(getattr(bundle, "uses_bera_text", False)):
+            if (not use_fcst) and bool(getattr(bundle, "uses_bera_text", False)):
                 X_btxt_c = np.zeros((ml, 7), dtype=np.float32)
                 for j, i in enumerate(sub_idx):
                     mk = ALL_MASSIF_KEYS[int(midx_c[i])]
                     mm = m_meta[mk]
-                    sig_j = d3_bera_signals if is_d3 else mm["bera_signals"]
-                    tf_j = d3_bera_tfidf if is_d3 else float(mm["bera_tfidf"])
+                    sig_j = d3_bera_signals if is_legacy_d3 else mm["bera_signals"]
+                    tf_j = d3_bera_tfidf if is_legacy_d3 else float(mm["bera_tfidf"])
                     X_btxt_c[j] = build_live_bera_text7_for_pixels(sig_j, tf_j, np.array([z_c[i]], dtype=np.float32))[0]
             X_btrd_c = None
-            if bool(getattr(bundle, "uses_bera_trends", False)):
+            if (not use_fcst) and bool(getattr(bundle, "uses_bera_trends", False)):
                 X_btrd_c = np.zeros((ml, 4), dtype=np.float32)
                 for j, i in enumerate(sub_idx):
                     mk = ALL_MASSIF_KEYS[int(midx_c[i])]
-                    X_btrd_c[j] = d3_bera_trends if is_d3 else m_meta[mk]["bera_trends"]
+                    X_btrd_c[j] = d3_bera_trends if is_legacy_d3 else m_meta[mk]["bera_trends"]
             X_dyn_c = None
             if bool(getattr(bundle, "uses_snowpack_dynamics", False)) and len(dyn_cols_bundle) > 0:
                 X_dyn_c = np.zeros((ml, len(dyn_cols_bundle)), dtype=np.float32)
                 for j, i in enumerate(sub_idx):
-                    if is_d3:
+                    if is_legacy_d3:
                         X_dyn_c[j] = d3_dyn_vec
                     else:
                         mk = ALL_MASSIF_KEYS[int(midx_c[i])]
-                        pmap = all_profs[mk]
+                        pmap = profs_src[mk]
                         avail_e = sorted({int(e) for (e, _) in pmap.keys()}) or [2100, 2500]
                         se = nearest_massif_elevation_m(mk, float(z_c[i]), available=avail_e)
                         a4 = ASPECT_TO_4[azimuth_to_aspect_8(float(asp_c[i]))]
-                        bd = _pick_station((all_dyn or {}).get(mk, {}), se, a4)
+                        bd = _pick_station((dyn_src or {}).get(mk, {}), se, a4)
                         if bd is not None:
                             X_dyn_c[j] = select_dynamics_cols(bd, dyn_cols_bundle)
             out = bundle.predict_grid(
@@ -1259,7 +1344,7 @@ def build_region_grid(
                 lee=lee_k,
                 sx=sx_c[sub_idx],
                 snow72_raw=sn72_k,
-                X_bera_raw=X_bera,
+                X_bera_raw=None if use_fcst else X_bera,
                 X_native_raw=X_nat,
                 X_kin_raw=X_kin,
                 X_nivose_raw=X_niv_c,
@@ -1267,7 +1352,7 @@ def build_region_grid(
                 X_sp_dynamics_raw=X_dyn_c,
                 X_bera_trends_raw=X_btrd_c,
             )
-            p9[sub_idx] = out["p_b9_emp"]
+            p9[sub_idx] = out["p_b8_emp"] if use_fcst else out["p_b9_emp"]
             trig = out["pred_b4"].trigger
             dom = trig.dominant_layer_idx.detach().cpu().numpy()
             ridx = np.arange(ml)
@@ -1315,9 +1400,19 @@ def build_region_grid(
 
         Terrain/meteo/BERA features are exact at every pixel. Physics diagnostics depending on
         the 1D SNOWPACK profile and (lee, Sx, slope_eff) are precomputed on a 7x7x5 trilinear
-        LUT per virtual station (2100/2500 m x N/E/S/W) and continuously blended across adjacent
+        LUT per virtual station (2100/2500/3000 m x N/E/S/W) and continuously blended across adjacent
         elevations and cardinal aspects (eliminating 1.2 km bilinear facets and 1-deg/1-m snaps).
+        When is_d3=True and real forecast profiles are provided, Byte 7 is evaluated with the
+        calibrated 0%-BERA B8 head on real forecasted SNOWPACK + AROME/ARPEGE + virtual Nivôse states.
         """
+        use_fcst = bool(is_d3 and has_real_fcst)
+        is_legacy_d3 = bool(is_d3 and not use_fcst)
+        profs_src = fcst_profs if use_fcst and fcst_profs is not None else all_profs
+        stab_src = fcst_stab if use_fcst and fcst_stab is not None else all_stab
+        kin_src = fcst_kin if use_fcst and fcst_kin is not None else all_kin
+        dyn_src = fcst_dyn if use_fcst and fcst_dyn is not None else all_dyn
+        niv_src = fcst_niv_states if use_fcst and fcst_niv_states is not None else niv_states
+
         n_hi = ny * nx
         p9_out = np.full(n_hi, 0.088, dtype=np.float32)
         ssk_out = np.full(n_hi, 1.5, dtype=np.float32)
@@ -1360,6 +1455,7 @@ def build_region_grid(
         use_richter = bool(getattr(bundle, "uses_richter_in_analytical", False))
         scaler_dim = len(bundle.scaler_mean) if bundle.scaler_mean is not None else 15
         n_features_gbdt = int(getattr(bundle.b9_gbdt, "n_features_in_", 0))
+        n_features_b8 = int(getattr(bundle.b8_gbdt, "n_features_in_", 0)) if use_fcst else 0
 
         t_ev = time.perf_counter()
         n_inside = int(inside_mask.sum())
@@ -1373,9 +1469,9 @@ def build_region_grid(
             if len(m_idx) == 0:
                 continue
             mm = m_meta[mk]
-            met = mm["meteo"]
+            met = (mm.get("fcst_meteo") or mm["meteo"]) if use_fcst else mm["meteo"]
             wdir = float(met["wind72_dir_from_deg"])
-            if is_d3:
+            if is_legacy_d3:
                 sn24_i, sn72_i, vwmax_i, drift_i, ta_i = 18.0, 42.0, 14.0, 32.0, -5.0
             else:
                 sn24_i = float(met["snow24_mm"])
@@ -1398,16 +1494,6 @@ def build_region_grid(
             sleffm = np.clip(0.5 * 38.0 + 0.5 * slm, 32.0, 42.0).astype(np.float32)
             asp8_idx = (np.floor(((aspm + 22.5) % 360.0) / 45.0).astype(np.int32)) % 8
 
-            if is_d3:
-                d_lvl_m = np.full(M, 3.0, dtype=np.float32)
-                rmax_m = np.full(M, 3.0, dtype=np.float32)
-                in_c_m = ((leem > -0.15) | (asp8_idx == 0) | (asp8_idx == 1) | (asp8_idx == 7)).astype(np.float32)
-            else:
-                d_lvl_m = _eval_massif_danger_vec(mm, zm, lat_m, lon_m)
-                rmax_m = np.full(M, float(mm["rmax"]), dtype=np.float32)
-                crit_ids = [asp8_list.index(a) for a in mm["crit"] if a in asp8_list]
-                in_c_m = np.isin(asp8_idx, crit_ids).astype(np.float32)
-
             X_tw_m = np.empty((M, 15), dtype=np.float32)
             X_tw_m[:, 0] = slm
             X_tw_m[:, 1] = curv_flat[m_idx]
@@ -1425,24 +1511,36 @@ def build_region_grid(
             X_tw_m[:, 13] = sxm
             X_tw_m[:, 14] = drift_i * np.maximum(leem, 0.0)
 
-            X_bera_m = np.empty((M, 5), dtype=np.float32)
-            X_bera_m[:, 0] = d_lvl_m
-            X_bera_m[:, 1] = in_c_m
-            X_bera_m[:, 2] = d_lvl_m * in_c_m
-            X_bera_m[:, 3] = rmax_m
-            X_bera_m[:, 4] = rmax_m - d_lvl_m
-            if uses_bera_text:
-                sig_m = d3_bera_signals if is_d3 else mm["bera_signals"]
-                tf_m = d3_bera_tfidf if is_d3 else float(mm["bera_tfidf"])
-                X_btxt_m = build_live_bera_text7_for_pixels(sig_m, tf_m, zm)
-                X_bera_m = np.hstack([X_bera_m, X_btxt_m]).astype(np.float32)
-            if uses_bera_trends:
-                tr_vec = d3_bera_trends if is_d3 else mm["bera_trends"]
-                X_btrd_m = np.broadcast_to(tr_vec, (M, 4)).astype(np.float32)
-                X_bera_m = np.hstack([X_bera_m, X_btrd_m]).astype(np.float32)
+            X_bera_m: Optional[np.ndarray] = None
+            if not use_fcst:
+                if is_legacy_d3:
+                    d_lvl_m = np.full(M, 3.0, dtype=np.float32)
+                    rmax_m = np.full(M, 3.0, dtype=np.float32)
+                    in_c_m = ((leem > -0.15) | (asp8_idx == 0) | (asp8_idx == 1) | (asp8_idx == 7)).astype(np.float32)
+                else:
+                    d_lvl_m = _eval_massif_danger_vec(mm, zm, lat_m, lon_m)
+                    rmax_m = np.full(M, float(mm["rmax"]), dtype=np.float32)
+                    crit_ids = [asp8_list.index(a) for a in mm["crit"] if a in asp8_list]
+                    in_c_m = np.isin(asp8_idx, crit_ids).astype(np.float32)
+
+                X_bera_m = np.empty((M, 5), dtype=np.float32)
+                X_bera_m[:, 0] = d_lvl_m
+                X_bera_m[:, 1] = in_c_m
+                X_bera_m[:, 2] = d_lvl_m * in_c_m
+                X_bera_m[:, 3] = rmax_m
+                X_bera_m[:, 4] = rmax_m - d_lvl_m
+                if uses_bera_text:
+                    sig_m = d3_bera_signals if is_legacy_d3 else mm["bera_signals"]
+                    tf_m = d3_bera_tfidf if is_legacy_d3 else float(mm["bera_tfidf"])
+                    X_btxt_m = build_live_bera_text7_for_pixels(sig_m, tf_m, zm)
+                    X_bera_m = np.hstack([X_bera_m, X_btxt_m]).astype(np.float32)
+                if uses_bera_trends:
+                    tr_vec = d3_bera_trends if is_legacy_d3 else mm["bera_trends"]
+                    X_btrd_m = np.broadcast_to(tr_vec, (M, 4)).astype(np.float32)
+                    X_bera_m = np.hstack([X_bera_m, X_btrd_m]).astype(np.float32)
 
             X_niv_m = (
-                eval_nivose_ri_pixels((niv_states or {}).get(mk), zm, slm, leem, is_d3=is_d3)
+                eval_nivose_ri_pixels((niv_src or {}).get(mk), zm, slm, leem, is_d3=is_legacy_d3)
                 if uses_nivose_ri
                 else None
             )
@@ -1456,10 +1554,10 @@ def build_region_grid(
             wa1 = (q_asp - np.floor(q_asp)).astype(np.float32)
             a1 = (a0 + 1) % 4
 
-            pmap = all_profs[mk]
-            smap = all_stab.get(mk, {})
-            kmap = (all_kin or {}).get(mk, {})
-            dmap = (all_dyn or {}).get(mk, {})
+            pmap = profs_src[mk]
+            smap = stab_src.get(mk, {})
+            kmap = (kin_src or {}).get(mk, {})
+            dmap = (dyn_src or {}).get(mk, {})
             drifts_a = np.full(n_lut, drift_i, dtype=np.float32)
             sn72s_a = np.full(n_lut, sn72_i, dtype=np.float32)
 
@@ -1480,7 +1578,7 @@ def build_region_grid(
                     base_kin = _pick_station(kmap, se, a4)
                     base_dyn = _pick_station(dmap, se, a4) if uses_sp_dyn else None
                     if uses_sp_dyn:
-                        if is_d3:
+                        if is_legacy_d3:
                             dyn_vec = d3_dyn_vec
                         elif base_dyn is not None:
                             dyn_vec = select_dynamics_cols(base_dyn, dyn_cols_bundle)
@@ -1489,7 +1587,7 @@ def build_region_grid(
 
                     # Build 7x7x5 physics LUT for this virtual station
                     lut_parts: List[np.ndarray] = []
-                    if is_d3:
+                    if is_legacy_d3:
                         profs_49: List[SnowProfile] = []
                         xs_49 = []
                         pk_49 = []
@@ -1522,30 +1620,31 @@ def build_region_grid(
                             xw_5 = compute_weac_mixed_mode_features([base_p] * nK, sl_lut).astype(np.float32)
                             xw_lut = np.tile(xw_5, (nL * nS, 1))
                             lut_parts.append(xw_lut)
-                        batch_lut = collate_profiles(profs_lut)
-                        with torch.no_grad():
-                            pb4 = bundle.b4_model(
-                                batch_lut,
-                                torch.tensor(sls_a, dtype=torch.float32),
-                                terrain_features=torch.zeros((n_lut, scaler_dim), dtype=torch.float32),
-                                wind_drift_raw=torch.tensor(drifts_a, dtype=torch.float32),
-                                lee_alignment=torch.tensor(lees_a, dtype=torch.float32),
-                                winstral_sx_deg=torch.tensor(sxs_a, dtype=torch.float32),
-                                snow72_raw=torch.tensor(sn72s_a, dtype=torch.float32),
-                            )
-                            trig = pb4.trigger
-                            dom = trig.dominant_layer_idx.detach().cpu().numpy()
-                            ridx = np.arange(n_lut)
-                            ssk_lut = trig.skier_stability_mean.detach().cpu().numpy()[ridx, dom].astype(np.float32)
-                            ac_lut = trig.critical_crack_length.detach().cpu().numpy()[ridx, dom].astype(np.float32)
-                        lut_parts.extend([ssk_lut[:, None], ac_lut[:, None]])
+                        if not is_d3:
+                            batch_lut = collate_profiles(profs_lut)
+                            with torch.no_grad():
+                                pb4 = bundle.b4_model(
+                                    batch_lut,
+                                    torch.tensor(sls_a, dtype=torch.float32),
+                                    terrain_features=torch.zeros((n_lut, scaler_dim), dtype=torch.float32),
+                                    wind_drift_raw=torch.tensor(drifts_a, dtype=torch.float32),
+                                    lee_alignment=torch.tensor(lees_a, dtype=torch.float32),
+                                    winstral_sx_deg=torch.tensor(sxs_a, dtype=torch.float32),
+                                    snow72_raw=torch.tensor(sn72s_a, dtype=torch.float32),
+                                )
+                                trig = pb4.trigger
+                                dom = trig.dominant_layer_idx.detach().cpu().numpy()
+                                ridx = np.arange(n_lut)
+                                ssk_lut = trig.skier_stability_mean.detach().cpu().numpy()[ridx, dom].astype(np.float32)
+                                ac_lut = trig.critical_crack_length.detach().cpu().numpy()[ridx, dom].astype(np.float32)
+                            lut_parts.extend([ssk_lut[:, None], ac_lut[:, None]])
 
                     lut = np.hstack(lut_parts).reshape(nL, nS, nK, -1)
-                    n_snow = xs_lut.shape[1] if is_d3 else len(xs_0)
+                    n_snow = xs_lut.shape[1] if is_legacy_d3 else len(xs_0)
                     n_phys = xp_lut.shape[1]
 
                     if uses_nat:
-                        if is_d3:
+                        if is_legacy_d3:
                             if base_nat is not None:
                                 nat_arr = np.asarray(base_nat, dtype=np.float32)
                                 nat_vec = np.where(np.isfinite(nat_arr), nat_arr + d3_nat_shift, d3_nat_default).astype(np.float32)
@@ -1554,7 +1653,7 @@ def build_region_grid(
                         else:
                             nat_vec = np.asarray(base_nat, dtype=np.float32) if base_nat is not None else np.full(5, np.nan, dtype=np.float32)
                     if uses_kin:
-                        if is_d3:
+                        if is_legacy_d3:
                             visc_d3 = (
                                 float(np.clip(max(float(base_kin[0]) + 0.55, 1.05), 0.1, 1.8))
                                 if (base_kin is not None and np.isfinite(base_kin[0]))
@@ -1571,7 +1670,7 @@ def build_region_grid(
                         nc = len(sc)
                         iv = _trilerp_sample(lut, li0_m[sc], lt_m[sc], si0_m[sc], st_m[sc], ki0_m[sc], kt_m[sc])
                         parts: List[np.ndarray] = []
-                        if is_d3:
+                        if is_legacy_d3:
                             parts.append(iv[:, :n_snow])
                             parts.append(X_tw_m[sc])
                             parts.append(iv[:, n_snow : n_snow + n_phys])
@@ -1588,13 +1687,14 @@ def build_region_grid(
                             xw_c = iv[:, off : off + 3] if uses_weac3 else None
                             if uses_weac3:
                                 off += 3
-                            ssk_c = iv[:, off]
-                            ac_c = iv[:, off + 1]
+                            if not is_d3:
+                                ssk_c = iv[:, off]
+                                ac_c = iv[:, off + 1]
 
                         if uses_nat:
                             parts.append(np.broadcast_to(nat_vec, (nc, 5)))
                         if uses_kin:
-                            if is_d3:
+                            if is_legacy_d3:
                                 parts.append(np.column_stack([np.full(nc, visc_d3, dtype=np.float32), pk_c]))
                             else:
                                 parts.append(np.broadcast_to(kin_vec, (nc, 2)))
@@ -1605,13 +1705,22 @@ def build_region_grid(
                         if uses_sp_dyn:
                             parts.append(np.broadcast_to(dyn_vec, (nc, n_dyn)))
 
-                        n_hyb = sum(p.shape[1] for p in parts)
-                        n_need = (n_features_gbdt - n_hyb) if n_features_gbdt > 0 else 5
-                        parts.append(X_bera_m[sc, :n_need])
-                        X_full_c = np.hstack(parts).astype(np.float32)
+                        if use_fcst:
+                            X_hyb_c = np.hstack(parts).astype(np.float32)
+                            if n_features_b8 > 0 and X_hyb_c.shape[1] != n_features_b8:
+                                raise RuntimeError(
+                                    f"B8 forecast feature mismatch: got {X_hyb_c.shape[1]}, expected {n_features_b8}"
+                                )
+                            p_raw = bundle.predict_b8_proba(X_hyb_c)
+                            p_cal = bundle.b8_calibrator.predict(p_raw) if bundle.b8_calibrator is not None else p_raw
+                        else:
+                            n_hyb = sum(p.shape[1] for p in parts)
+                            n_need = (n_features_gbdt - n_hyb) if n_features_gbdt > 0 else 5
+                            parts.append(X_bera_m[sc, :n_need])
+                            X_full_c = np.hstack(parts).astype(np.float32)
+                            p_raw = bundle.predict_b9_proba(X_full_c)
+                            p_cal = bundle.b9_calibrator.predict(p_raw) if bundle.b9_calibrator is not None else p_raw
 
-                        p_raw = bundle.predict_b9_proba(X_full_c)
-                        p_cal = bundle.b9_calibrator.predict(p_raw) if bundle.b9_calibrator is not None else p_raw
                         wc = w_st[sc]
                         g_idx = m_idx[sc]
                         p9_out[g_idx] += (wc * p_cal).astype(np.float32)
@@ -1620,7 +1729,7 @@ def build_region_grid(
                             ac_out[g_idx] += (wc * ac_c).astype(np.float32)
                         n_gbdt_rows += nc
 
-        mode_lbl = "d3" if is_d3 else "live"
+        mode_lbl = "fcst-jplus" if use_fcst else ("d3" if is_d3 else "live")
         print(
             f"    [full-res {mode_lbl}] {n_inside:,} pixels evaluated ({n_gbdt_rows:,} station-weighted GBDT rows) "
             f"in {time.perf_counter() - t_ev:.1f}s",
@@ -1847,63 +1956,87 @@ def main() -> None:
     )
     bra_all = fetch_latest_bra_all36(target_day)
     arome_all = fetch_live_arome_all36(use_snapshot_fallback=not is_v5e)
+
+    # Forecast target date aligns with Météo-France official J+2 trend (valid_date + 1 day, clamped to J+1..J+2)
+    valid_dates_bra = sorted(
+        ((b.get("date_validite") or "")[:10] or b.get("date", ""))
+        for b in bra_all.values()
+        if ((b.get("date_validite") or "")[:10] or b.get("date", ""))
+    )
+    med_valid_str = valid_dates_bra[len(valid_dates_bra) // 2] if valid_dates_bra else target_day.isoformat()
+    try:
+        med_valid_d = date.fromisoformat(med_valid_str[:10])
+    except ValueError:
+        med_valid_d = target_day
+    fcst_day_target = med_valid_d + timedelta(days=1)
+    if fcst_day_target <= target_day:
+        fcst_day_target = target_day + timedelta(days=1)
+    elif fcst_day_target > target_day + timedelta(days=2):
+        fcst_day_target = target_day + timedelta(days=2)
+
     niv_states: Optional[Dict[str, MassifNivoseMorningState]] = None
     niv_latest_str = ""
     n_niv_active = 0
     oi_meteo_fallback: Dict[str, Dict[str, float]] = {}
+    fcst_profs: Optional[Dict[str, Dict[Tuple[int, str], SnowProfile]]] = None
+    fcst_niv_states: Optional[Dict[str, MassifNivoseMorningState]] = None
+    fcst_meteo_all: Dict[str, Dict[str, float]] = {}
+    fcst_date_str = ""
     if is_v5e:
         sp_dir = LIVE_SP_V5E_DIR
-        all_profs, snowpack_date, niv_states, niv_latest_str, n_niv_active, oi_meteo_fallback = (
-            ensure_live_snowpack_v5e_all36(target_day, force_snowpack=bool(args.force_snowpack))
+        (
+            all_profs,
+            snowpack_date,
+            niv_states,
+            niv_latest_str,
+            n_niv_active,
+            oi_meteo_fallback,
+            fcst_profs,
+            fcst_niv_states,
+            fcst_meteo_all,
+            fcst_date_str,
+        ) = ensure_live_snowpack_v5e_all36(
+            target_day,
+            force_snowpack=bool(args.force_snowpack),
+            forecast_day=fcst_day_target,
         )
     else:
         sp_dir = LIVE_SP_DIR
         all_profs, snowpack_date = ensure_live_snowpack_all36(target_day)
 
-    all_stab: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
-        mk: load_latest_live_stability(sp_dir, mk) for mk in ALL_MASSIF_KEYS
-    }
-    non_empty_s = [k for k, v in all_stab.items() if v]
-    for mk in ALL_MASSIF_KEYS:
-        if not all_stab.get(mk) and non_empty_s:
-            c0 = ALL_FRANCE_MASSIFS[mk]
-            nearest = min(
-                non_empty_s,
-                key=lambda k: (ALL_FRANCE_MASSIFS[k].lat_center - c0.lat_center) ** 2
-                + (ALL_FRANCE_MASSIFS[k].lon_center - c0.lon_center) ** 2,
-            )
-            all_stab[mk] = all_stab[nearest]
-    print(f"  Loaded native SNOWPACK stability for {len(non_empty_s)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
+    def _load_sp_dict_with_fallback(
+        loader_fn: Any,
+        max_date_s: Optional[str],
+        label: str,
+    ) -> Dict[str, Dict[Tuple[int, str], np.ndarray]]:
+        res: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
+            mk: loader_fn(sp_dir, mk, max_date=max_date_s) for mk in ALL_MASSIF_KEYS
+        }
+        non_empty = [k for k, v in res.items() if v]
+        for mk in ALL_MASSIF_KEYS:
+            if not res.get(mk) and non_empty:
+                c0 = ALL_FRANCE_MASSIFS[mk]
+                nearest = min(
+                    non_empty,
+                    key=lambda k: (ALL_FRANCE_MASSIFS[k].lat_center - c0.lat_center) ** 2
+                    + (ALL_FRANCE_MASSIFS[k].lon_center - c0.lon_center) ** 2,
+                )
+                res[mk] = res[nearest]
+        print(f"  Loaded {label} for {len(non_empty)}/{len(ALL_MASSIF_KEYS)} massifs (max_date={max_date_s or 'latest'})", flush=True)
+        return res
 
-    all_kin: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
-        mk: load_latest_live_kinematics(sp_dir, mk) for mk in ALL_MASSIF_KEYS
-    }
-    non_empty_k = [k for k, v in all_kin.items() if v]
-    for mk in ALL_MASSIF_KEYS:
-        if not all_kin.get(mk) and non_empty_k:
-            c0 = ALL_FRANCE_MASSIFS[mk]
-            nearest = min(
-                non_empty_k,
-                key=lambda k: (ALL_FRANCE_MASSIFS[k].lat_center - c0.lat_center) ** 2
-                + (ALL_FRANCE_MASSIFS[k].lon_center - c0.lon_center) ** 2,
-            )
-            all_kin[mk] = all_kin[nearest]
-    print(f"  Loaded live SNOWPACK kinematics for {len(non_empty_k)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
+    live_max_d = snowpack_date if is_v5e else None
+    all_stab = _load_sp_dict_with_fallback(load_latest_live_stability, live_max_d, "live native SNOWPACK stability")
+    all_kin = _load_sp_dict_with_fallback(load_latest_live_kinematics, live_max_d, "live SNOWPACK kinematics")
+    all_dyn = _load_sp_dict_with_fallback(load_latest_live_dynamics, live_max_d, "live SNOWPACK temporal dynamics")
 
-    all_dyn: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
-        mk: load_latest_live_dynamics(sp_dir, mk) for mk in ALL_MASSIF_KEYS
-    }
-    non_empty_d = [k for k, v in all_dyn.items() if v]
-    for mk in ALL_MASSIF_KEYS:
-        if not all_dyn.get(mk) and non_empty_d:
-            c0 = ALL_FRANCE_MASSIFS[mk]
-            nearest = min(
-                non_empty_d,
-                key=lambda k: (ALL_FRANCE_MASSIFS[k].lat_center - c0.lat_center) ** 2
-                + (ALL_FRANCE_MASSIFS[k].lon_center - c0.lon_center) ** 2,
-            )
-            all_dyn[mk] = all_dyn[nearest]
-    print(f"  Loaded live SNOWPACK temporal dynamics for {len(non_empty_d)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
+    fcst_stab: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None
+    fcst_kin: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None
+    fcst_dyn: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None
+    if is_v5e and fcst_profs and fcst_date_str:
+        fcst_stab = _load_sp_dict_with_fallback(load_latest_live_stability, fcst_date_str, "forecast native SNOWPACK stability")
+        fcst_kin = _load_sp_dict_with_fallback(load_latest_live_kinematics, fcst_date_str, "forecast SNOWPACK kinematics")
+        fcst_dyn = _load_sp_dict_with_fallback(load_latest_live_dynamics, fcst_date_str, "forecast SNOWPACK temporal dynamics")
 
     bera_hist_all = fetch_live_bera_history_from_api()
     print(f"  Fetched Firestore BERA rolling history for {len(bera_hist_all)}/36 massifs", flush=True)
@@ -1919,6 +2052,7 @@ def main() -> None:
                 "wind_drift_idx": 0.0, "wind72_dir_from_deg": 270.0, "ta24_mean": -2.0,
             },
         )
+        fcst_met = fcst_meteo_all.get(mk) or met
         aspects = b.get("aspects") or list(ASPECTS_8)
         raw_alt = b.get("alt")
         alt_val = int(raw_alt) if (raw_alt is not None and int(raw_alt) > 0) else None
@@ -1942,6 +2076,9 @@ def main() -> None:
         )
         valid_ymd_m = (b.get("date_validite") or "")[:10] or b.get("date", "") or target_day.isoformat()
         rmax_m_val = int(b.get("rmax", 2))
+        r_j2_raw = b.get("r_j2")
+        r_j2_val = int(r_j2_raw) if (r_j2_raw is not None and 1 <= int(r_j2_raw) <= 5) else None
+        fcst_danger_val = r_j2_val if r_j2_val is not None else rmax_m_val
         bera_trd = np.asarray(
             compute_bera_trend_from_history_map(bera_hist_all.get(mk), valid_ymd_m, rmax_m_val),
             dtype=np.float32,
@@ -1956,6 +2093,8 @@ def main() -> None:
             "r1": int(b.get("r1", 2)),
             "r2": int(b.get("r2", 2)),
             "rmax": rmax_m_val,
+            "r_j2": r_j2_val,
+            "fcst_danger": fcst_danger_val,
             "r1_init": b.get("r1_init"),
             "evol1": b.get("evol1"),
             "r2_init": b.get("r2_init"),
@@ -1976,8 +2115,10 @@ def main() -> None:
             "bera_tfidf": bera_tf,
             "bera_trends": bera_trd,
             "meteo": met,
+            "fcst_meteo": fcst_met,
         }
 
+    has_real_fcst_all = bool(fcst_profs) and (getattr(bundle, "b8_gbdt", None) is not None)
     print("2/3 Building 3 regional binary terrain+NivoDiff grids (Alps, Pyrenees, Corsica)...", flush=True)
     regions_meta = []
     for rname, rcfg in FRANCE_REGIONS.items():
@@ -1992,6 +2133,11 @@ def main() -> None:
             all_kin=all_kin,
             niv_states=niv_states,
             all_dyn=all_dyn,
+            fcst_profs=fcst_profs,
+            fcst_stab=fcst_stab,
+            fcst_kin=fcst_kin,
+            fcst_dyn=fcst_dyn,
+            fcst_niv_states=fcst_niv_states,
         )
         rm["fy"] = int(rcfg["fy"])
         rm["fx"] = int(rcfg["fx"])
@@ -2016,6 +2162,8 @@ def main() -> None:
         "stride": 12,
         "model_version": calib.get("version", default_ver),
         "runout_model": "voellmy_salm_60m",
+        "forecast_mode": "snowpack_arome_jplus" if has_real_fcst_all else "legacy_d3",
+        "forecast_date": fcst_date_str if has_real_fcst_all else "",
         "bera_text_features": bool(getattr(bundle, "uses_bera_text", False)),
         "bera_trends_features": bool(getattr(bundle, "uses_bera_trends", False)),
         "snowpack_dynamics_features": list(getattr(bundle, "snowpack_dynamics_cols", ()) or ()),
@@ -2035,6 +2183,8 @@ def main() -> None:
                 "r1": m["r1"],
                 "r2": m["r2"],
                 "rmax": m["rmax"],
+                "r_j2": m["r_j2"],
+                "fcst_danger": m["fcst_danger"],
                 "r1_init": m["r1_init"],
                 "evol1": m["evol1"],
                 "r2_init": m["r2_init"],
@@ -2048,6 +2198,11 @@ def main() -> None:
                 "wind_dir": round(float(m["meteo"]["wind72_dir_from_deg"]), 0),
                 "vw": round(float(m["meteo"]["vw72_max"]), 1),
                 "snow72": round(float(m["meteo"]["snow72_mm"]), 1),
+                "fcst_snow24": round(float(m["fcst_meteo"]["snow24_mm"]), 1),
+                "fcst_snow72": round(float(m["fcst_meteo"]["snow72_mm"]), 1),
+                "fcst_vw": round(float(m["fcst_meteo"]["vw72_max"]), 1),
+                "fcst_wind_dir": round(float(m["fcst_meteo"]["wind72_dir_from_deg"]), 0),
+                "fcst_ta24": round(float(m["fcst_meteo"]["ta24_mean"]), 1),
                 "snowline_n": m["snowline_n"],
                 "snowline_s": m["snowline_s"],
                 "accidentel": m["accidentel"],
