@@ -662,6 +662,7 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
       hr, hrRScale, hrCScale, hrROff, hrCOff,
     } = reg;
     const regHasRunout = showRunout && stride >= 12;
+    const isVoellmyRunout = Boolean(reg.isVoellmyRunout);
     const hasForest = stride >= 12;
 
     for (let px = 0; px < TILE_SIZE; px++) {
@@ -778,7 +779,9 @@ function renderTilePng(z, x, y, activeRegions, compiled, isD3, frGroup, tracked,
 
         let palIdx = 0;
         if (sl < 30.0) {
-          const runoutThresh = dBera >= 4 ? 24.0 : dBera >= 3 ? 26.0 : 28.0;
+          const runoutThresh = isVoellmyRunout
+            ? (dBera >= 4 ? 24.0 : dBera >= 3 ? 45.0 : 70.0)
+            : (dBera >= 4 ? 24.0 : dBera >= 3 ? 26.0 : 28.0);
           if (dBera >= 2 && runoutAlpha >= runoutThresh && ((px + py) & 7) < 2) {
             palIdx = dBera >= 4 ? 6 : dBera >= 3 ? 5 : 4;
           }

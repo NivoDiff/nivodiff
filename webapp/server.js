@@ -432,12 +432,30 @@ function continuousAspectFR(critW) {
   return Math.pow(2, 1.0 - critW);
 }
 
-// Continuous log-linear Werner Munter slope reduction factor:
-// passes exactly through Munter anchors (25° -> 8, 30° -> 4, 35° -> 2, >=40° -> 1)
+const IS_VOELLMY_RUNOUT = String(META.runout_model || "").startsWith("voellmy");
+
 function runoutThresholdForDanger(danger) {
+  if (IS_VOELLMY_RUNOUT) {
+    if (danger >= 4) return 24.0;
+    if (danger >= 3) return 45.0;
+    return 70.0;
+  }
   if (danger >= 4) return 24.0;
   if (danger >= 3) return 26.0;
   return 28.0;
+}
+
+function runoutRegimeForScore(score) {
+  if (IS_VOELLMY_RUNOUT) {
+    if (score >= 70.0) return "bra2";
+    if (score >= 45.0) return "bra3";
+    if (score >= 24.0) return "bra4";
+    return "none";
+  }
+  if (score >= 28.0) return "bra2";
+  if (score >= 26.0) return "bra3";
+  if (score >= 24.0) return "bra4";
+  return "none";
 }
 
 function continuousSlopeFR(sl) {
@@ -710,6 +728,8 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     forestPct: Math.round(forestPct),
     frForest: Number(frForest.toFixed(2)),
     runoutAlpha: Math.round(runoutAlpha),
+    runoutModel: IS_VOELLMY_RUNOUT ? "voellmy_salm_60m" : "alpha_cone",
+    runoutRegime: runoutRegimeForScore(runoutAlpha),
     isRunoutExposed,
     bra_version: bra.state.version,
     dem_source: demSource,
@@ -1296,6 +1316,7 @@ function getTileWorker() {
     hrCScale: reg.hrCScale,
     hrROff: reg.hrROff,
     hrCOff: reg.hrCOff,
+    isVoellmyRunout: IS_VOELLMY_RUNOUT,
   }));
   const w = new Worker(path.join(__dirname, "tile_worker.js"), {
     workerData: { regions: workerRegions },

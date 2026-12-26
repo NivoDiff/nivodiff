@@ -28,6 +28,7 @@ const REGIONS = (workerData.regions || []).map((r) => ({
   hrCScale: r.hrCScale,
   hrROff: r.hrROff,
   hrCOff: r.hrCOff,
+  isVoellmyRunout: Boolean(r.isVoellmyRunout),
 }));
 
 let compiledVer = null;

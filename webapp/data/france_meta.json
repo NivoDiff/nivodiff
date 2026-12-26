@@ -1362,5 +1362,6 @@
     2100,
     2500,
     3000
-  ]
+  ],
+  "runout_model": "voellmy_salm_60m"
 }

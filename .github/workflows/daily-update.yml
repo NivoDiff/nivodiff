@@ -79,11 +79,11 @@ jobs:
           pip install --quiet -e ".[dev]"
           cd webapp && npm ci --omit=dev
 
-      - name: Cache Copernicus 30 m DEM & ESA WorldCover terrain tiles
+      - name: Cache Copernicus 30 m DEM, ESA WorldCover & Voellmy-Salm runout rasters
         uses: actions/cache@v4
         with:
           path: data/raw/terrain
-          key: nivodiff-terrain-v5
+          key: nivodiff-terrain-v6
 
       - name: Ensure Copernicus 30 m DEM & ESA WorldCover forest grids
         run: PYTHONPATH=. python scripts/download_france_terrain.py
