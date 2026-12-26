@@ -1,10 +1,10 @@
 """Automated LaTeX / BibTeX structural audit and JSON <-> manuscript metric consistency checks.
 
-- Structural checks (citations, BibTeX hygiene, zero forbidden legacy jargon or personal/devbox
+- Structural checks (citations, BibTeX hygiene, zero forbidden internal codenames or devbox
   paths) run on every commit, including clean GitHub CI checkouts.
-- Quantitative cross-checks verify that Tables 1-4, the abstract, and calibration paragraphs in
-  ``paper/nivodiff_nhess.tex`` match the authoritative JSON reports in ``data/processed/``
-  whenever those reports are present locally.
+- Quantitative cross-checks verify that Tables 1-5, the abstract, calibration paragraphs, and
+  the 8-winter S2M comparison in ``paper/nivodiff_nhess.tex`` match the authoritative JSON
+  reports in ``data/processed/`` whenever those reports are present locally.
 """
 
 from __future__ import annotations
@@ -58,12 +58,13 @@ def test_manuscript_latex_bibtex_and_hygiene() -> None:
     assert not missing_bib, f"Citations missing from references.bib: {missing_bib}"
     assert not unused_bib, f"Unused entries in references.bib: {unused_bib}"
 
-    # 2. Zero forbidden legacy model codenames, personal names, or local devbox paths
+    # 2. Zero forbidden legacy model codenames, internal version labels, or local devbox paths
     forbidden = [
         r"\bYETI\b",
         r"\bB8\+?\b",
         r"\bB9\+?\b",
         r"\bBERA5\b",
+        r"\bv[345][a-f]?\b",
         r"/home/antigravity",
         r"skillful-advantage",
         r"nivodiff-france\.cloud\.run",
@@ -80,7 +81,7 @@ def test_manuscript_numbers_match_authoritative_json_reports() -> None:
     """Cross-verify all key metrics in paper/nivodiff_nhess.tex against data/processed/*.json."""
     final_path = PROC_DIR / "final_paper_metrics.json"
     mepra_path = PROC_DIR / "mepra_comparison_france.json"
-    cal_path = PROC_DIR / "empirical_calibration_france_v3_report.json"
+    cal_path = PROC_DIR / "empirical_calibration_france_v5e_report.json"
 
     missing = [p.name for p in (final_path, mepra_path, cal_path) if not p.exists()]
     if missing:
@@ -100,6 +101,8 @@ def test_manuscript_numbers_match_authoritative_json_reports() -> None:
     assert str(ds["pos_task_b"]) in t1
     assert f"{final['skitour']['n_indep']:,}".replace(",", "{,}") in t1
     assert str(final["skitour"]["n_pos"]) in t1
+    if "n_snowpack_profiles" in ds:
+        assert f"{ds['n_snowpack_profiles']:,}".replace(",", "{,}") in t1
 
     # --- Table 2: National Benchmark (Exp 1a, 1b, 2a, 2b) ---
     t2 = _extract_table_block(tex, "tab:national")
@@ -111,7 +114,7 @@ def test_manuscript_numbers_match_authoritative_json_reports() -> None:
             assert _in_text_rounded(t2, 100.0 * m["fom80"], 1, "\\%"), f"{proto_key}.{model_key} FoM@80 missing in tab:national"
             assert _in_text_rounded(t2, m["d23_auroc"], 3), f"{proto_key}.{model_key} D2-3 {m['d23_auroc']} missing in tab:national"
 
-    # --- Table 3: Controlled same-forcing MEPRA / SNOWPACK comparison ---
+    # --- Table 3: Classical 1D MEPRA / SNOWPACK comparison ---
     t3 = _extract_table_block(tex, "tab:mepra")
     mepra_checks = [
         ("MEPRA_Racc_4lvl", "task_a", True),
@@ -138,7 +141,7 @@ def test_manuscript_numbers_match_authoritative_json_reports() -> None:
             assert _in_text_rounded(t3, rec["auroc"], 3), f"mepra.b1_loso.{task}.{k} AUROC {rec['auroc']} missing in tab:mepra"
             assert _in_text_rounded(t3, 100.0 * rec["fom80"], 1, "\\%"), f"mepra.b1_loso.{task}.{k} FoM@80 missing in tab:mepra"
 
-    # --- Calibration section (nested 7-region spatial Platt) ---
+    # --- Calibration section (nested 7-region spatial Platt on deployed model) ---
     cal_bra = cal["calibration_nested_2a_bra"]
     cal_0 = cal["calibration_nested_2a_0pct"]
     assert _in_text_rounded(tex, 100.0 * cal_bra["ece"], 2, "\\%"), "Calibrated +BERA ECE mismatch in tex"
@@ -150,27 +153,21 @@ def test_manuscript_numbers_match_authoritative_json_reports() -> None:
         assert _in_text_rounded(tex, 100.0 * b["obs_rate"], 1, "\\%"), f"Calibration bin {b['bin']} obs_rate missing in tex"
 
     # --- Table 5: Skitour.fr external validation & deployed multi-source Bayes-factor ensemble ---
-    t4 = _extract_table_block(tex, "tab:skitour")
+    t5 = _extract_table_block(tex, "tab:skitour")
     for panel in ("zero_shot", "disjoint_loso"):
         for model_key in ("BERA", "NivoDiff_0pct", "NivoDiff_BERA"):
             m = final["skitour"][panel][model_key]
-            assert _in_text_rounded(t4, m["auroc"], 3), f"skitour.{panel}.{model_key} AUROC {m['auroc']} missing in tab:skitour"
-            assert _in_text_rounded(t4, 100.0 * m["fom80"], 1, "\\%"), f"skitour.{panel}.{model_key} FoM@80 missing in tab:skitour"
-            assert _in_text_rounded(t4, m["d23_auroc"], 3), f"skitour.{panel}.{model_key} D2-3 {m['d23_auroc']} missing in tab:skitour"
+            assert _in_text_rounded(t5, m["auroc"], 3), f"skitour.{panel}.{model_key} AUROC {m['auroc']} missing in tab:skitour"
+            assert _in_text_rounded(t5, 100.0 * m["fom80"], 1, "\\%"), f"skitour.{panel}.{model_key} FoM@80 missing in tab:skitour"
+            assert _in_text_rounded(t5, m["d23_auroc"], 3), f"skitour.{panel}.{model_key} D2-3 {m['d23_auroc']} missing in tab:skitour"
 
-    v4_path = PROC_DIR / "empirical_calibration_france_v4_report.json"
-    if v4_path.exists():
-        v4 = json.loads(v4_path.read_text(encoding="utf-8"))
-        for proto in ("exp1b", "exp2a", "exp2b"):
-            assert _in_text_rounded(t4, v4["c2c_metrics"][f"{proto}_bra_auc"], 3), f"v4 C2C {proto} AUROC missing in tab:skitour"
-            assert _in_text_rounded(t4, 100.0 * v4["c2c_metrics"][f"{proto}_bra_fom80"], 1, "\\%"), f"v4 C2C {proto} FoM@80 missing in tab:skitour"
-            assert _in_text_rounded(t4, v4["skitour_metrics"][f"{proto}_bra_auc"], 3), f"v4 ST {proto} AUROC missing in tab:skitour"
-            assert _in_text_rounded(t4, 100.0 * v4["skitour_metrics"][f"{proto}_bra_fom80"], 1, "\\%"), f"v4 ST {proto} FoM@80 missing in tab:skitour"
-        v4_cal = v4["calibration_nested_2a_bra"]
-        assert _in_text_rounded(tex, 100.0 * v4_cal["ece"], 2, "\\%"), "v4 calibrated +BERA ECE missing in tex"
-        assert _in_text_rounded(tex, v4_cal["brier"], 4), "v4 calibrated +BERA Brier missing in tex"
+    for proto in ("exp1b", "exp2a", "exp2b"):
+        assert _in_text_rounded(t5, cal["c2c_metrics"][f"{proto}_bra_auc"], 3), f"C2C {proto} AUROC missing in tab:skitour"
+        assert _in_text_rounded(t5, 100.0 * cal["c2c_metrics"][f"{proto}_bra_fom80"], 1, "\\%"), f"C2C {proto} FoM@80 missing in tab:skitour"
+        assert _in_text_rounded(t5, cal["skitour_metrics"][f"{proto}_bra_auc"], 3), f"ST {proto} AUROC missing in tab:skitour"
+        assert _in_text_rounded(t5, 100.0 * cal["skitour_metrics"][f"{proto}_bra_fom80"], 1, "\\%"), f"ST {proto} FoM@80 missing in tab:skitour"
 
-    # --- Table 4: Official 8-winter 100%-France AERIS S2M Crocus-MEPRA & 2x2 forcing ablation ---
+    # --- Table 4: Official 8-winter 100%-France AERIS S2M Crocus-MEPRA & open forcing comparison ---
     s2m_path = PROC_DIR / "s2m_benchmark_report.json"
     if s2m_path.exists():
         s2m = json.loads(s2m_path.read_text(encoding="utf-8"))
@@ -183,3 +180,7 @@ def test_manuscript_numbers_match_authoritative_json_reports() -> None:
             blk = s2m["ablation_2x2"][proto_k]
             for cfg_k in ("NASA_SNOWPACK_v3_BERA", "SAFRAN_SNOWPACK_v3_BERA", "SAFRAN_SNOWPACK_plus_CrocusMEPRA_BERA", "Transfer_SAFRAN_to_NASA_BERA"):
                 assert _in_text_rounded(t_s2m, blk[cfg_k]["auroc"], 3), f"S2M ablation {proto_k}.{cfg_k} missing in tab:s2m"
+            if "s2m_8y_safran_lite" in final:
+                sl = final["s2m_8y_safran_lite"][proto_k]
+                assert _in_text_rounded(t_s2m, sl["0pct_auroc"], 3), f"S2M 8y SAFRAN-lite 0% {proto_k} missing in tab:s2m"
+                assert _in_text_rounded(t_s2m, sl["bra_auroc"], 3), f"S2M 8y SAFRAN-lite +BERA {proto_k} missing in tab:s2m"

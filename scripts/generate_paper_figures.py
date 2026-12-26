@@ -93,7 +93,7 @@ def make_fig1(fm: Dict[str, Any], fr: Dict[str, Any]) -> None:
     ax1.axvline(p1b["BERA"]["auroc"], color=COL_BERA, linestyle=":", linewidth=1.2)
     ax1.set_yticks(y_pos)
     ax1.set_yticklabels([r[0] for r in rows], fontsize=8.6)
-    ax1.set_xlim(0.50, 0.745)
+    ax1.set_xlim(0.50, 0.755)
     ax1.set_ylim(-0.6, len(rows) - 0.15)
     ax1.set_xlabel("Out-of-Sample AUROC (95% Stratified Bootstrap CI)")
     ax1.set_title(f"(a) National Discrimination (Task B, n = {p1b['n']:,}, {n_m} Massifs)", pad=22)
@@ -287,15 +287,15 @@ def make_fig4(fm: Dict[str, Any], fr: Dict[str, Any]) -> None:
     ax2.set_yticks(y_pos)
     ax2.set_yticklabels([r["name"] for r in rows], fontsize=8.0)
     ax2.invert_yaxis()
-    ax2.set_xlim(0.648, 0.692)
+    ax2.set_xlim(0.658, 0.706)
     ax2.set_xlabel("Out-of-Sample AUROC (Task B, n = 6,931)")
-    ax2.set_title("(b) Component Ablations (LOSO & Spatial CV)")
+    ax2.set_title("(b) Component Ablations (LOSO & Spatial CV)", pad=22)
     ax2.legend(
         handles=[
             Patch(facecolor="#475569", edgecolor="#1e293b", alpha=0.9, label="Exp 1b (9-Winter LOSO)"),
             Patch(facecolor="#475569", edgecolor="#1e293b", alpha=0.45, hatch="///", label="Exp 2a (7-Region Spatial)"),
         ],
-        loc="lower right", fontsize=7.6,
+        loc="upper center", bbox_to_anchor=(0.5, 1.09), ncol=2, fontsize=7.6,
     )
 
     fig.tight_layout(w_pad=2.2)

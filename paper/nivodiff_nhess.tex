@@ -104,9 +104,9 @@ NivoDiff: National-Scale Differentiable Dry-Slab Fracture Mechanics for Backcoun
 \noindent{\normalsize\sffamily\bfseries\color{navy700}Abstract.}\hspace{0.4em}%
 Operational avalanche bulletins---such as the French \textit{Bulletin d'Estimation du Risque d'Avalanche} (BERA/BRA)---provide indispensable massif-scale forecasts combining danger ratings, critical aspect/elevation bands, and forecaster prose, yet backcountry skiers make slope-scale decisions where dry-slab stability varies sharply with internal snowpack stratigraphy, wind loading, and micro-topography. Existing 1D physical schemes (e.g., Crocus--MEPRA) rely on hand-tuned shear thresholds without anticrack propagation or sub-grid thickness heterogeneity, whereas exposure-controlled skier risk models (e.g., SLABS) omit physical snowpack stratigraphy altogether.
 
-We introduce \textbf{NivoDiff}, an open-source dry-slab avalanche forecasting framework uniting an end-to-end differentiable snow-fracture physics core with analytical Timoshenko--Winkler mixed-mode diagnostics, physical snowpack kinematics, and regularized gradient boosting. The physics core embeds laminated-beam skier initiation ($S_{\mathrm{sk}}$), ski penetration depth ($P_k$), Richter's empirical weak-layer compliance ($F_{\mathrm{wl}}$), anticrack and Timoshenko/WEAC mixed-mode propagation diagnostics, directional Winstral wind- and storm-slab loading ($S_x$), Gauss-Hermite integration over thin-spot thickness heterogeneity, and mesh-invariant Boltzmann pooling. Analytical fracture diagnostics are combined with native SLF SNOWPACK stability indices, surface viscous deformation rate (\texttt{visc\_top40}), and topography inside an exposure-weighted regularized GBDT calibrated via nested spatial Platt scaling. To leverage multi-platform backcountry archives without prevalence-shift distortion, our operational model fuses two platform-pure heads (70\% Camptocamp + 30\% Skitour) via prior-centered log-odds (Bayes factors).
+We introduce \textbf{NivoDiff}, an open-source dry-slab avalanche forecasting framework uniting an open causal meteorological assimilation pipeline (Open-Meteo ERA5-Seamless/AROME recalibrated via optimal interpolation on 27 high-elevation M\'et\'eo-France Niv\^ose stations), an end-to-end differentiable snow-fracture physics core, analytical Timoshenko--Winkler mixed-mode diagnostics, physical snowpack kinematics, causal Niv\^ose loading/settlement indicators, and regularized gradient boosting. The physics core embeds laminated-beam skier initiation ($S_{\mathrm{sk}}$), ski penetration depth ($P_k$), Richter's empirical weak-layer compliance ($F_{\mathrm{wl}}$), anticrack and Timoshenko/WEAC mixed-mode propagation diagnostics, directional Winstral wind- and storm-slab loading ($S_x$), Gauss-Hermite integration over thin-spot thickness heterogeneity, and mesh-invariant Boltzmann pooling. To combine multi-platform backcountry archives without prevalence-shift distortion, our operational model fuses two platform-pure heads (70\% Camptocamp + 30\% Skitour) via prior-centered log-odds (Bayes factors) calibrated with strictly nested spatial Platt scaling.
 
-Evaluated across \textbf{all 36 official M\'et\'eo-France BRA massifs} (Alps, Pyrenees \& Andorra, Corsica) over \textbf{9 consecutive winters (2016--2025)}---combining $21{,}569$ deduplicated dry-snow Task~B outings ($6{,}931$ Camptocamp + $14{,}638$ Skitour, $1{,}188$ positives), $15{,}429$ BERA XML bulletins, $605{,}184$ SLF SNOWPACK~3.7.0 profiles, $48$ M\'et\'eo-France AERIS S2M (SAFRAN--Crocus--MEPRA) NetCDF archives, and $30\,\mathrm{m}$ Copernicus GLO-30 terrain---Camptocamp-only \textbf{NivoDiff (+BERA)} beats Structured BERA on \textbf{27/28 held-out folds ($p < 0.001$)}, reaching \textbf{0.671} LOSO ($+0.064$; FoM@80 $23.0\% \to \mathbf{41.1\%}$), \textbf{0.674} spatial CV (7/7 regions, FoM@80 $\mathbf{43.3\%}$), \textbf{0.659} cross-range transfer, and \textbf{0.685} zero-shot on $14{,}638$ unseen Skitour outings ($+0.065$, $p < 0.001$). Multi-source Bayes-factor fusion lifts out-of-sample Skitour AUROC further to \textbf{0.695} LOSO / \textbf{0.706} spatial / \textbf{0.702} cross-range ($+0.024\text{--}0.031$, $p < 0.001$, FoM@80 up to \textbf{48.0\%}) while preserving or improving Camptocamp (spatial \textbf{0.674}, FoM@80 \textbf{42.2--43.9\%}; nested spatial $\mathrm{ECE} = \mathbf{0.82\%}$). Against official 8-winter M\'et\'eo-France \textbf{AERIS S2M} operational outputs (2016--2024, 36/36 massifs), NivoDiff (\textbf{0.679}) beats official MEPRA \texttt{ACC\_LEV} ($0.548$ C2C / $0.578$ Skitour) and \texttt{NAT\_LEV} ($0.603 / 0.568$) by $7\text{--}13$ AUROC points, while a controlled $2\times 2$ forcing ablation shows open NASA POWER + SNOWPACK matches SAFRAN + SNOWPACK + Crocus ($0.679$ vs.\ $0.680$, $p = 0.43$) once BERA is included. The calibrated multi-source model powers an open All-France backcountry map (\url{https://nivodiff.cloud.run}).\par}
+Evaluated across \textbf{all 36 official M\'et\'eo-France BRA massifs} (Alps, Pyrenees \& Andorra, Corsica) over \textbf{9 consecutive winters (2016--2025)}---combining $21{,}569$ deduplicated dry-snow Task~B outings ($6{,}931$ Camptocamp + $14{,}638$ Skitour, $1{,}188$ positives), $15{,}429$ BERA XML bulletins, $632{,}799$ SLF SNOWPACK~3.7.0 profiles, $48$ M\'et\'eo-France AERIS S2M (SAFRAN--Crocus--MEPRA) NetCDF archives, and $30\,\mathrm{m}$ Copernicus GLO-30 / $8\,\mathrm{m}$ IGN RGE ALTI terrain---\textbf{NivoDiff (+BERA)} beats Structured BERA on \textbf{all 28/28 held-out folds ($p < 0.001$ everywhere)}, reaching \textbf{0.675} LOSO ($+0.067$; FoM@80 $23.0\% \to \mathbf{43.4\%}$), \textbf{0.686} spatial CV (7/7 regions, $+0.088$, FoM@80 $\mathbf{45.6\%}$), and \textbf{0.663} cross-range transfer (3/3 ranges, FoM@80 $\mathbf{42.2\%}$), with sub-percent nested spatial calibration ($\mathrm{ECE} = \mathbf{0.56\%}$, $\mathrm{Brier} = \mathbf{0.0952}$, monotonic \textbf{5.0$\times$} quintile risk contrast). Even with \textbf{0\% BERA}, NivoDiff wins \textbf{28/28 folds} (\textbf{0.672} LOSO, \textbf{0.684} spatial, \textbf{0.664} cross-range). On $14{,}638$ deduplicated Skitour outings, Camptocamp-only zero-shot transfer reaches \textbf{0.679} ($+0.059$ vs.\ BERA, $p < 0.001$), while the synchronized 70/30 multi-source ensemble lifts out-of-sample Skitour AUROC to \textbf{0.688} LOSO / \textbf{0.697} spatial (\textbf{0.699} at 0\% BERA) / \textbf{0.688} cross-range ($p < 0.001$, FoM@80 \textbf{46.0--47.0\%}). Against official 8-winter M\'et\'eo-France \textbf{AERIS S2M} operational outputs (2016--2024, 36/36 massifs), NivoDiff (\textbf{0.686} LOSO / \textbf{0.693} spatial / \textbf{0.664} cross-range) outperforms official MEPRA \texttt{ACC\_LEV} ($0.548 / 0.578$) and \texttt{NAT\_LEV} ($0.603 / 0.568$) by $8\text{--}14$ AUROC points and surpasses SAFRAN + SNOWPACK + Crocus--MEPRA ($0.680 / 0.684 / 0.652$) using exclusively open forcing aligned end-to-end with live production (\url{https://nivodiff.cloud.run}).\par}
 
 \vspace{4pt}
 \noindent
@@ -114,11 +114,12 @@ Evaluated across \textbf{all 36 official M\'et\'eo-France BRA massifs} (Alps, Py
 \renewcommand{\arraystretch}{1.12}%
 \begin{tabularx}{\textwidth}{!{\color{navy700}\vrule width 2.8pt}>{\columncolor{tintgray}\footnotesize\raggedright\arraybackslash}X}
 \rule{0pt}{9pt}\textbf{\sffamily\small\color{navy700}Key Contributions}\\[1pt]
-$\bullet$~\textbf{Differentiable 2-stage fracture mechanics:} Couples laminated-beam skier initiation, ski penetration $P_k$, Richter weak-layer compliance $F_{\mathrm{wl}}$, anticrack/WEAC mixed-mode propagation, directional Winstral $S_x$ wind/storm loading, thin-spot quadrature, and mesh-invariant Boltzmann pooling.\\
-$\bullet$~\textbf{All-France 9-winter validation \& multi-source Bayes-factor fusion ($n = 21{,}569$):} Beats Structured BERA on 27/28 Camptocamp folds ($p < 0.001$; \textbf{0.671} LOSO / \textbf{0.674} spatial, \textbf{0.685} zero-shot on Skitour); two-head 70/30 C2C+Skitour log-odds fusion reaches \textbf{0.695--0.706} on Skitour (FoM@80 \textbf{48.0\%}) and \textbf{0.674} spatial on C2C with sub-percent calibration ($\mathrm{ECE} = \mathbf{0.82\%}$; $0.31\%$ C2C-only).\\
-$\bullet$~\textbf{Direct 100\%-France AERIS S2M (SAFRAN--Crocus--MEPRA) benchmark (8 winters):} Outperforms official M\'et\'eo-France MEPRA (\texttt{ACC\_LEV} $0.548/0.578$, \texttt{NAT\_LEV} $0.603/0.568$) by $7\text{--}13$ AUROC points and demonstrates that open NASA POWER + SNOWPACK matches SAFRAN + Crocus once BERA is included ($0.679$ vs.\ $0.680$) without cross-forcing domain shift.\\
-$\bullet$~\textbf{Open operational demonstrator:} Live 36-massif map with full $\sim 143\,\mathrm{m}$ NivoDiff evaluation, native $\sim 30\,\mathrm{m}$ sparse terrain + clamped 4$\times$4 bicubic smoothing, elevation-stratified BERA anchoring, IGN Plan/Ortho/5\,m slopes, ridge-blocked runout cones, GPX summaries, and twice-daily SNOWPACK + 16:00 BERA sync.\\[1pt]
-{\color{slate600}\textbf{Keywords:} dry-slab avalanche forecasting $\cdot$ differentiable physics $\cdot$ anticrack fracture mechanics $\cdot$ SNOWPACK $\cdot$ S2M Crocus--MEPRA $\cdot$ BERA $\cdot$ backcountry skiing}\\[1pt]
+$\bullet$~\textbf{Open causal atmospheric assimilation (ERA5/AROME + 27 Niv\^oses):} Couples radiative-corrected, anti-rime optimal interpolation of M\'et\'eo-France Niv\^ose observations with Open-Meteo ERA5-Seamless/AROME forcing and 8 causal range-invariant Niv\^ose physical indicators, eliminating train/live domain shift.\\
+$\bullet$~\textbf{Differentiable 2-stage fracture mechanics:} Unites laminated-beam skier initiation, ski penetration $P_k$, Richter weak-layer compliance $F_{\mathrm{wl}}$, anticrack/WEAC mixed-mode propagation, directional Winstral $S_x$ wind/storm loading, thin-spot quadrature, and mesh-invariant Boltzmann pooling.\\
+$\bullet$~\textbf{All-France 9-winter validation \& multi-source fusion ($n = 21{,}569$):} Wins \textbf{28/28 held-out folds} against Structured BERA ($p < 0.001$; \textbf{0.675} LOSO / \textbf{0.686} spatial / \textbf{0.663} cross-range on Camptocamp; \textbf{0.688--0.697} on Skitour; FoM@80 up to \textbf{47.0\%}) with sub-percent nested calibration ($\mathrm{ECE} = \mathbf{0.56\%}$, $\mathrm{Brier} = \mathbf{0.0952}$).\\
+$\bullet$~\textbf{Direct 100\%-France AERIS S2M (SAFRAN--Crocus--MEPRA) benchmark (8 winters):} Outperforms official MEPRA by $8\text{--}14$ AUROC points and surpasses SAFRAN + SNOWPACK + Crocus--MEPRA across all three 8-winter CV protocols (\textbf{0.686 / 0.693 / 0.664} vs.\ $0.680 / 0.684 / 0.652$) with 100\% open real-time forcing.\\
+$\bullet$~\textbf{Open operational demonstrator:} Live 36-massif map combining $\sim 143\,\mathrm{m}$ NivoDiff evaluation, on-demand server-cached \textbf{$\sim 8\,\mathrm{m}$ IGN RGE ALTI} slope/aspect geometry (30\,m Copernicus fallback) with clamped $4\times 4$ bicubic smoothing, 4 SLF/Munter group options, IGN Plan/Ortho/5\,m slopes, ridge-blocked runout cones, GPX summaries, and automated BERA/AROME/Niv\^ose sync.\\[1pt]
+{\color{slate600}\textbf{Keywords:} dry-slab avalanche forecasting $\cdot$ differentiable physics $\cdot$ anticrack fracture mechanics $\cdot$ SNOWPACK $\cdot$ Niv\^ose assimilation $\cdot$ S2M Crocus--MEPRA $\cdot$ BERA $\cdot$ backcountry skiing}\\[1pt]
 \end{tabularx}}
 \vspace{4pt}
 
@@ -128,7 +129,7 @@ Dry-snow slab avalanches account for the vast majority of backcountry skiing fat
 
 Two research streams have attempted to bridge this massif-to-slope gap. First, 1D snow-cover models such as Crocus--MEPRA \citep{giraud1993mepra,durand1999computer,vionnet2012detailed} and SLF SNOWPACK \citep{lehning2002physical,schweizer2006evaluating,richter2019validating} simulate full stratigraphy and derive analytical stability indices or random-forest instability classifiers \citep{mayer2022random,viallon2022modelling,viallon2023combining}. However, hand-tuned 1D shear ratios neglect mixed-mode anticrack propagation \citep{heierli2008anticrack,gaume2017snow,rosendahl2020modeling} and localized thin-spot triggering, while black-box ML on snowpack profiles can lose physical monotonicity outside its training domain. Second, exposure-controlled crowd-sourced risk models such as SLABS \citep{degraeuwe2024slabs} avoid selection bias by pairing instability reports with confirmed safe (\textit{RAS}) ski outings, yet rely exclusively on bulletin danger ratings and static topography without physical snowpack stratigraphy.
 
-We present \textbf{NivoDiff}, which merges both traditions into a single open-source pipeline validated across all 36 French massifs over nine winters (2016--2025). Throughout all quantitative benchmarks, \textbf{Structured BERA} denotes the official structured bulletin fields (altitude-split danger rating and critical aspect rose, as used in cartographic reduction methods)---not a human skier interpreting the full written bulletin text, which remains irreplaceable on terrain.
+We present \textbf{NivoDiff}, which unites both traditions with open real-time mountain station assimilation into a single open-source pipeline validated across all 36 French massifs over nine winters (2016--2025). Throughout all quantitative benchmarks, \textbf{Structured BERA} denotes the official structured bulletin fields (altitude-split danger rating and critical aspect rose, as used in cartographic reduction methods)---not a human skier interpreting the full written bulletin text, which remains irreplaceable on terrain.
 
 \section{National Study Area and Open Data Pipeline}
 
@@ -136,7 +137,7 @@ Our benchmark spans all \textbf{36 official M\'et\'eo-France BRA massifs} (23 Al
 
 \begin{table}[t]
 \centering
-\caption{All-France 9-winter dataset (2016--2025, 36 M\'et\'eo-France BRA massifs, dry-snow regime). Camptocamp provides the primary single-source benchmark, \texttt{skitour.fr} provides both strictly independent zero-shot external validation and the secondary head of the deployed multi-source ensemble ($n = 21{,}569$), and AERIS S2M \texttt{v2024.1} enables direct 8-winter comparison against official SAFRAN--Crocus--MEPRA.}
+\caption{All-France 9-winter dataset (2016--2025, 36 M\'et\'eo-France BRA massifs, dry-snow regime). Camptocamp provides the primary benchmark, \texttt{skitour.fr} provides both strictly independent zero-shot external validation and the secondary head of the deployed multi-source ensemble ($n = 21{,}569$), 27 M\'et\'eo-France Niv\^ose stations anchor open ERA5/AROME forcing causally, and AERIS S2M \texttt{v2024.1} enables direct 8-winter comparison against official SAFRAN--Crocus--MEPRA.}
 \label{tab:dataset}
 \footnotesize
 \setlength{\tabcolsep}{5.0pt}
@@ -144,12 +145,13 @@ Our benchmark spans all \textbf{36 official M\'et\'eo-France BRA massifs} (23 Al
 \toprule
 \textbf{Dataset / Source} & \textbf{Samples} & \textbf{Positives} & \textbf{Massifs} & \textbf{Role \& Exposure Definition} \\
 \midrule
-Camptocamp Task~A (all signs)  & $8{,}801$  & $2{,}646$ ($30.1\%$) & 36/36 & Any dry-snow avalanche/instability sign vs.\ confirmed \textit{RAS} \\
-Camptocamp Task~B (direct)     & $6{,}931$  & $776$ ($11.2\%$)     & 36/36 & Strict skier triggers \& whumpfs vs.\ confirmed \textit{RAS} (primary) \\
-Skitour.fr dedup.\ (Task~B)    & $14{,}638$ & $412$ ($2.8\%$)      & 35/36 & External validation \& 2nd head (same-day $\le 1.5\,\mathrm{km}$ C2C removed) \\
-M\'et\'eo-France BERA XML      & $15{,}429$ & ---                  & 36/36 & Daily 16:00 altitude-split danger ($r_1, r_2, r_{\max}$) \& critical rose \\
-SLF SNOWPACK~3.7.0 (NASA)      & $605{,}184$ & ---                 & 36/36 & 36 massifs $\times$ 2 elev.\ ($2{,}100/2{,}500\,\mathrm{m}$) $\times$ 4 aspects, 9 winters \\
-AERIS S2M \texttt{v2024.1} (8y)& $48$ files & ---                  & 36/36 & 24 SAFRAN \texttt{FORCING} + 24 Crocus--MEPRA \texttt{PRO} (2016--2024) \\
+Camptocamp Task~A (all signs)      & $8{,}801$   & $2{,}646$ ($30.1\%$) & 36/36 & Any dry-snow avalanche/instability sign vs.\ confirmed \textit{RAS} \\
+Camptocamp Task~B (direct)         & $6{,}931$   & $776$ ($11.2\%$)     & 36/36 & Strict skier triggers \& whumpfs vs.\ confirmed \textit{RAS} (primary) \\
+Skitour.fr dedup.\ (Task~B)        & $14{,}638$  & $412$ ($2.8\%$)      & 35/36 & External validation \& 2nd head (same-day $\le 1.5\,\mathrm{km}$ C2C removed) \\
+M\'et\'eo-France BERA XML          & $15{,}429$  & ---                  & 36/36 & Daily 16:00 altitude-split danger ($r_1, r_2, r_{\max}$) \& critical rose \\
+M\'et\'eo-France Niv\^ose AWS      & $27$ stns   & ---                  & 36/36 & Hourly snow depth, $T$, RH, wind (19 Alps, 7 Pyrenees, 1 Corsica) \\
+SLF SNOWPACK~3.7.0 (ERA5+Niv\^ose) & $632{,}799$ & ---                  & 36/36 & 36 massifs $\times$ 2 elev.\ ($2{,}100/2{,}500\,\mathrm{m}$) $\times$ 5 slopes, 9 winters \\
+AERIS S2M \texttt{v2024.1} (8y)    & $48$ files  & ---                  & 36/36 & 24 SAFRAN \texttt{FORCING} + 24 Crocus--MEPRA \texttt{PRO} (2016--2024) \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -157,10 +159,19 @@ AERIS S2M \texttt{v2024.1} (8y)& $48$ files & ---                  & 36/36 & 24 
 \begin{itemize}
   \item \textbf{Exposure-controlled backcountry targets (Camptocamp.org):} We harvested $17{,}001$ geolocated ski-touring outings (CC-BY-NC-ND; no raw outing records are redistributed) with structured stability tags and elevation/aspect metadata. Wet-snow days are filtered out using SNOWPACK surface liquid water content and outing tags. Retaining outings matched to valid BERA bulletins and snowpack simulations yields $n = 8{,}801$ dry-snow outings for \textbf{Task~A} (any instability sign, $30.1\%$ positive) and $n = 6{,}931$ for our primary \textbf{Task~B} (direct skier-triggered avalanches and whumpfs vs.\ explicit \textit{RAS} outings, $11.2\%$ positive).
   \item \textbf{Multi-platform validation and fusion (\texttt{skitour.fr}):} Via the official Skitour API (with permission under \texttt{CC-BY-NC-ND~4.0}; no raw outing records are redistributed), we collected $43{,}143$ unique outings ($37{,}255$ inside the 35 active French BRA massif polygons) over the same nine winters, parsing explicit stability narratives with strict negation handling and excluding same-day $\le 1.5\,\mathrm{km}$ overlaps with Camptocamp, yielding $n = 14{,}638$ strictly deduplicated dry-snow Task~B outings ($412$ positives, $2.8\%$). We evaluate Skitour both as a \emph{strictly blind zero-shot benchmark} for the Camptocamp-only model and within a synchronized leak-free multi-source Bayes-factor ensemble totaling $n = 21{,}569$ outings ($1{,}188$ positives).
-  \item \textbf{Open meteorological forcing, SNOWPACK, AERIS S2M, and terrain:} To maintain seamless forcing alignment with real-time operational forecasting (Open-Meteo/AROME), our primary 9-winter archive forces SLF SNOWPACK~3.7.0 \citep{lehning2002physical} across all 36 massifs using NASA POWER MERRA-2/CERES hourly weather ($-6.0^\circ\mathrm{C}\,\mathrm{km}^{-1}$ lapse rate, $+35\%\,\mathrm{km}^{-1}$ orographic precipitation scaling, $+15\%\,\mathrm{km}^{-1}$ wind scaling) at $2{,}100\,\mathrm{m}$ and $2{,}500\,\mathrm{m}$ on $38^\circ$ N/E/S/W virtual slopes ($30\,\mathrm{min}$ step, $3\,\mathrm{cm}$ element height, $605{,}184$ daily 06:00~UTC profiles). In addition, we downloaded the complete 8-winter M\'et\'eo-France \textbf{AERIS S2M \texttt{v2024.1}} reanalysis \citep{vernay2022s2m} (2016--2024 across Alps, Pyrenees, and Corsica: $24$ SAFRAN \texttt{FORCING} and $24$ Crocus--MEPRA \texttt{PRO} NetCDF archives) and executed $576$ matched SAFRAN-forced SNOWPACK runs to benchmark official MEPRA outputs and quantify forcing sensitivity directly. Local slope, aspect, curvature, TPI, TRI, and directional Winstral shelter $S_x$ \citep{winstral2002spatial} are computed from $30\,\mathrm{m}$ Copernicus GLO-30 DEM tiles.
+  \item \textbf{Open causal forcing (ERA5/AROME + 27 Niv\^oses), SNOWPACK, AERIS S2M, and terrain:} Rather than relying on coarse global reanalyses, NivoDiff drives SLF SNOWPACK~3.7.0 \citep{lehning2002physical} across all 36 massifs using a unified \textbf{SAFRAN-lite} open forcing engine that assimilates hourly observations from \textbf{27 high-elevation M\'et\'eo-France Niv\^ose stations} (19 Alps, 7 Pyrenees, 1 Corsica, via \texttt{meteo.data.gouv.fr}) into Open-Meteo ERA5-Seamless (historical) and M\'et\'eo-France AROME (real-time) fields. All 648 seasonal simulations ($36\text{ massifs}\times 2\text{ elevations}\,[2{,}100/2{,}500\,\mathrm{m}]\times 9\text{ winters}$, $38^\circ$ N/E/S/W virtual slopes plus flat reference, $30\,\mathrm{min}$ step, $3\,\mathrm{cm}$ element height) yield $632{,}799$ daily 06:00~UTC profiles using identical processing in training and live production. To benchmark against M\'et\'eo-France's operational chain, we also downloaded the complete 8-winter \textbf{AERIS S2M \texttt{v2024.1}} reanalysis \citep{vernay2022s2m} (2016--2024 across Alps, Pyrenees, and Corsica: $24$ SAFRAN \texttt{FORCING} and $24$ Crocus--MEPRA \texttt{PRO} NetCDF archives) and executed $576$ matched SAFRAN-forced SNOWPACK runs. Local slope, aspect, curvature, TPI, TRI, and directional Winstral shelter $S_x$ \citep{winstral2002spatial} are computed from $30\,\mathrm{m}$ Copernicus GLO-30 DEM tiles for historical training and upgraded on demand to server-cached $\sim 8\,\mathrm{m}$ IGN RGE ALTI tiles in the live web platform.
 \end{itemize}
 
-\section{Methodology: Differentiable Dry-Slab Mechanics and Hybrid Fusion}
+\section{Methodology: Causal Niv\^ose Assimilation, Differentiable Fracture Mechanics, and Hybrid Fusion}
+
+\subsection{Causal Optimal-Interpolation Forcing and Range-Invariant Niv\^ose Indicators}
+
+Coarse numerical weather prediction models exhibit well-known elevation, cold-pool, wind-exposure, and precipitation biases in complex alpine terrain. To correct these biases with strict temporal causality ($\le 06{:}00$~UTC on each forecast morning, zero future leakage) and identical behavior in 9-winter training and daily production, our SAFRAN-lite engine performs three coupled steps:
+\begin{enumerate}
+  \item \textbf{Sensor quality control and radiative debiasing:} Raw ultrasonic snow-depth series are despiked causally; daytime radiative heating of unventilated alpine temperature shields over high-albedo snow is corrected using shortwave radiation and wind speed following \citet{huwald2009albedo}; and frozen/rimed anemometers are detected causally when near-zero wind coincides with sub-freezing humid or precipitating conditions.
+  \item \textbf{Coupled $(T, \mathrm{RH}, \mathrm{wind})$ Optimal Interpolation (OI):} Hourly ERA5-Seamless/AROME background innovations at the 27 Niv\^ose stations are interpolated to each massif's target elevations ($2{,}100$ and $2{,}500\,\mathrm{m}$) using distance- and elevation-aware weights combined with an empirical regional vertical lapse rate, coherent Konzelmann incoming longwave radiation, and orographic precipitation uplift before driving SLF SNOWPACK~3.7.0.
+  \item \textbf{Eight causal range-invariant Niv\^ose physical indicators:} Directly from the strictly causal ($\le 06{:}00$~UTC) station network around each massif and slope geometry, we extract 8 dimensionless or elevation-transferred indicators capturing rapid storm loading, snow settlement, and wind-slab transport: 24\,h positive snow-depth accumulation ($\Delta\mathrm{HS}_{24}^+$), 72\,h storm accumulation ($\Delta\mathrm{HS}_{72}$), 72\,h relative slab load ($\Delta\mathrm{HS}_{72}/\mathrm{HS}$), 24\,h post-storm settlement, 72\,h wind-saltation index, slope-projected leeward drift, 24\,h temperature change ($\Delta T_{24}$), and elevation-transferred 06:00~UTC site temperature ($T_{06,\mathrm{site}}$).
+\end{enumerate}
 
 \subsection{Differentiable Snow-Fracture Core (\texttt{NivoDiff-Physics})}
 
@@ -194,17 +205,18 @@ Because SNOWPACK dynamically subdivides homogeneous strata into variable numbers
 \end{equation}
 which is mathematically invariant to arbitrary subdivision $h_k \to M \times (h_k/M)$.
 
-\subsection{Surface Kinematics, Timoshenko/WEAC Features, Exposure Weighting, and Calibration}
+\subsection{Hybrid Feature Architecture, Exposure Weighting, and Multi-Source Calibration}
 
-To unite analytical fracture mechanics with operational snowpack diagnostics, \textbf{NivoDiff} feeds 56 physically grounded features into a shallow regularized histogram GBDT ($\mathrm{max\_depth}{=}2$, 160 trees, $\mathrm{min\_samples\_leaf}{=}80$, $\ell_2{=}15$ for \texttt{+BERA}; $\mathrm{max\_depth}{=}3$, 120 trees, $\mathrm{min\_samples\_leaf}{=}60$, $\ell_2{=}12$ for \texttt{0\% BERA}):
+To unite analytical fracture mechanics with snowpack kinematics and real-time Niv\^ose observations, \textbf{NivoDiff} feeds 64 physically grounded features (59 in \texttt{0\% BERA} mode) into a shallow regularized histogram GBDT ($\mathrm{max\_depth}{=}2$, 160 trees, $\mathrm{min\_samples\_leaf}{=}80$, $\ell_2{=}15$ for \texttt{+BERA}; $\mathrm{max\_depth}{=}3$, 120 trees, $\mathrm{min\_samples\_leaf}{=}60$, $\ell_2{=}12$ for \texttt{0\% BERA}):
 \begin{enumerate}
   \item \textbf{Snowpack summary, terrain, and meteorology (25 features):} bulk snowpack descriptors (depth, top-50\,cm density, persistent weak-layer counts/depths), DEM geometry (slope, curvature, TPI, TRI, elevation, $\cos/\sin$ aspect), 24\,h/72\,h snowfall, wind drift, air temperature, lee alignment, and $S_x$.
   \item \textbf{Analytical fracture and Timoshenko/WEAC mixed-mode features (19 features):} zero-parameter laminated-beam $S_{\mathrm{sk}}$, $a_c$, bridging ratios, and three closed-form Timoshenko--Winkler mixed-mode features \citep{rosendahl2020modeling}: total energy release rate $\log(1+G_{\mathrm{tot}})$, shear-to-bending ratio $\log(1+\eta_{\mathrm{tim}})$, and slab tensile-arrest margin using Sigrist's strength $\sigma_t = 2.4\times 10^5 (\bar{\rho}_{\mathrm{sl}}/\rho_{\mathrm{ice}})^{2.44}$ \citep{sigrist2006}.
-  \item \textbf{Native SLF SNOWPACK stability and surface kinematics (7 features):} $-\log$ of native 06:00~UTC indices ($S_{n38}$, $S_{k38}$, $S_{\mathrm{def}}$, $\mathrm{SSI}_{\min}$, $r_{c,\min}$; missing entries kept as native \texttt{NaN}s) plus ski penetration $P_k$ and top-40\,cm peak viscous deformation rate (\texttt{0523}, $\texttt{visc\_top40} = \log(1 + \max|\dot{\epsilon}_v|)$) inspired by \citet{mayer2022random}. Notably, \texttt{visc\_top40} \emph{alone} (zero ML, zero BERA) reaches $\mathrm{AUROC} = 0.649$ on Camptocamp Task~B and $0.631$ on independent Skitour Task~B.
+  \item \textbf{Native SLF SNOWPACK stability and surface kinematics (7 features):} $-\log$ of native 06:00~UTC indices ($S_{n38}$, $S_{k38}$, $S_{\mathrm{def}}$, $\mathrm{SSI}_{\min}$, $r_{c,\min}$; missing entries kept as native \texttt{NaN}s) plus ski penetration $P_k$ and top-40\,cm peak viscous deformation rate (\texttt{0523}, $\texttt{visc\_top40} = \log(1 + \max|\dot{\epsilon}_v|)$) inspired by \citet{mayer2022random}. Notably, \texttt{visc\_top40} \emph{alone} (zero ML, zero BERA) reaches $\mathrm{AUROC} = 0.648$ on Camptocamp Task~B and $0.638$ on independent Skitour Task~B.
+  \item \textbf{Causal range-invariant Niv\^ose physical indicators (8 features):} the 24\,h/72\,h storm accumulation, relative load, settlement, wind saltation, slope-projected leeward drift, 24\,h warming, and elevation-transferred 06:00~UTC temperature from the 27-station Niv\^ose network.
   \item \textbf{Structured BERA inputs (5 features, omitted in 0\% BERA mode):} altitude-specific danger $D_{\mathrm{site}}$, critical-aspect indicator $I_{\mathrm{crit}}$, interaction $D_{\mathrm{site}} I_{\mathrm{crit}}$, massif maximum danger $D_{\max}$, and offset $D_{\max} - D_{\mathrm{site}}$.
 \end{enumerate}
 
-Because a safe (\textit{RAS}) report on a mellow tour tests slab stability less stringently than on a steep slope, negative training samples are exposure-weighted by $w_{\mathrm{neg}}(\psi_{\mathrm{eff}}) = 0.25 + 0.75\,\sigma((\psi_{\mathrm{eff}} - 28^\circ)/5^\circ)$ on effective slab slope $\psi_{\mathrm{eff}} = \mathrm{clip}(19^\circ + 0.5\psi, 32^\circ, 42^\circ)$. To combine Camptocamp ($11.2\%$ prevalence) and deduplicated Skitour ($2.8\%$ prevalence) without inducing platform-proxy tree splits, our operational ensemble trains two platform-pure GBDT heads on identical 56 features and combines their log-odds centered on each platform's training base rate (Bayes-factor fusion, $w = 0.30$):
+Because a safe (\textit{RAS}) report on a mellow tour tests slab stability less stringently than on a steep slope, negative training samples are exposure-weighted by $w_{\mathrm{neg}}(\psi_{\mathrm{eff}}) = 0.25 + 0.75\,\sigma((\psi_{\mathrm{eff}} - 28^\circ)/5^\circ)$ on effective slab slope $\psi_{\mathrm{eff}} = \mathrm{clip}(19^\circ + 0.5\psi, 32^\circ, 42^\circ)$. To combine Camptocamp ($11.2\%$ prevalence) and deduplicated Skitour ($2.8\%$ prevalence) without inducing platform-proxy tree splits, our operational model trains two platform-pure GBDT heads on identical features and combines their log-odds centered on each platform's training base rate (Bayes-factor fusion, $w = 0.30$):
 \begin{equation}
   \operatorname{logit} p_{\mathrm{ens}} = (1 - w)\bigl(\operatorname{logit} p_{\mathrm{C2C}} - b_{\mathrm{C2C}}\bigr) + w\bigl(\operatorname{logit} p_{\mathrm{ST}} - b_{\mathrm{ST}}\bigr) + b_{\mathrm{C2C}},
 \end{equation}
@@ -212,7 +224,7 @@ where $b_{\mathrm{C2C}} = \operatorname{logit}(0.112) = -2.071$ and $b_{\mathrm{
 
 \section{Experimental Results}
 
-We evaluate all models with zero temporal or spatial leakage across four national protocols:
+We evaluate all models with zero temporal or spatial leakage (holding out both Camptocamp and Skitour per fold on multi-source protocols) across four national protocols:
 \textbf{Exp~1a} (9-winter LOSO, Task~A, $n=8{,}801$);
 \textbf{Exp~1b} (9-winter LOSO, Task~B, $n=6{,}931$);
 \textbf{Exp~2a} (7-region contiguous spatial CV covering all 36 massifs, Task~B, $n=6{,}931$); and
@@ -222,7 +234,7 @@ We evaluate all models with zero temporal or spatial leakage across four nationa
 
 \begin{table}[t]
 \centering
-\caption{National out-of-sample performance across all four protocols (36 French massifs, 9 winters, 2016--2025). Paired 1,000-sample stratified bootstrap 95\% CIs and one-sided $p$-values test superiority over Structured BERA (altitude-specific rating + critical aspect rose). FoM@80 reports Freedom of Movement at 80\% Accident Prevention Rate.}
+\caption{National out-of-sample performance across all four protocols (36 French massifs, 9 winters, 2016--2025). Paired 1,000-sample stratified bootstrap 95\% CIs and one-sided $p$-values test superiority over Structured BERA (altitude-specific rating + critical aspect rose). Task~B rows evaluate the deployed multi-source NivoDiff model (both platforms strictly held out per fold); FoM@80 reports Freedom of Movement at 80\% Accident Prevention Rate.}
 \label{tab:national}
 \scriptsize
 \setlength{\tabcolsep}{3.6pt}
@@ -234,44 +246,44 @@ We evaluate all models with zero temporal or spatial leakage across four nationa
 Structured BERA                     & 0.579 [0.567, 0.593] & ---      & ---     & 0.570 & 25.5\% & --- \\
 BERA + DEM (SLABS-like)             & 0.586 [0.573, 0.599] & $+0.007$ & 0.063   & 0.583 & 28.2\% & --- \\
 \rowcolor{tintteal}
-\textbf{NivoDiff (0\% BERA)}        & \textbf{0.629} [0.617, 0.641] & $\mathbf{+0.050}$ & $<0.001$ & 0.626 & \textbf{34.6\%} & \textbf{9/9} \\
+\textbf{NivoDiff (0\% BERA)}        & \textbf{0.644} [0.632, 0.657] & $\mathbf{+0.065}$ & $<0.001$ & 0.639 & \textbf{38.2\%} & \textbf{9/9} \\
 \rowcolor{tintpurple}
-\textbf{NivoDiff (+BERA)}           & \textbf{0.644} [0.633, 0.656] & $\mathbf{+0.065}$ & $<0.001$ & \textbf{0.638} & \textbf{36.7\%} & \textbf{9/9} \\
+\textbf{NivoDiff (+BERA)}           & \textbf{0.646} [0.634, 0.658] & $\mathbf{+0.067}$ & $<0.001$ & \textbf{0.640} & \textbf{38.2\%} & \textbf{9/9} \\
 \midrule
 \multicolumn{7}{l}{\textit{\color{slate600}Exp~1b: 9-Winter LOSO --- Task~B (direct triggers \& whumpfs, $n = 6{,}931$, $776$ pos)}} \\
 Structured BERA                     & 0.607 [0.585, 0.629] & ---      & ---     & 0.608 & 23.0\% & --- \\
 BERA + DEM (SLABS-like)             & 0.604 [0.583, 0.626] & $-0.003$ & 0.725   & 0.603 & 26.9\% & --- \\
 NivoDiff-Physics (0\% BERA, core)   & 0.602 [0.578, 0.624] & $-0.005$ & ---     & ---   & ---    & --- \\
 \rowcolor{tintteal}
-\textbf{NivoDiff (0\% BERA)}        & \textbf{0.660} [0.641, 0.679] & $\mathbf{+0.053}$ & $<0.001$ & 0.647 & \textbf{41.6\%} & \textbf{8/9} \\
+\textbf{NivoDiff (0\% BERA)}        & \textbf{0.672} [0.652, 0.692] & $\mathbf{+0.065}$ & $<0.001$ & 0.657 & \textbf{41.7\%} & \textbf{9/9} \\
 \rowcolor{tintpurple}
-\textbf{NivoDiff (+BERA)}           & \textbf{0.671} [0.651, 0.690] & $\mathbf{+0.064}$ & $<0.001$ & \textbf{0.660} & \textbf{41.1\%} & \textbf{8/9} \\
+\textbf{NivoDiff (+BERA)}           & \textbf{0.675} [0.655, 0.695] & $\mathbf{+0.067}$ & $<0.001$ & \textbf{0.662} & \textbf{43.4\%} & \textbf{9/9} \\
 \midrule
 \multicolumn{7}{l}{\textit{\color{slate600}Exp~2a: 7-Region Spatial CV --- Task~B ($n = 6{,}931$, all 36 massifs)}} \\
 Structured BERA                     & 0.598 [0.576, 0.619] & ---      & ---     & 0.595 & 25.1\% & --- \\
 BERA + DEM (SLABS-like)             & 0.605 [0.584, 0.626] & $+0.007$ & 0.122   & 0.601 & 29.2\% & --- \\
 NivoDiff-Physics (0\% BERA, core)   & \textbf{0.615}       & $+0.017$ & ---     & ---   & ---    & --- \\
 \rowcolor{tintteal}
-\textbf{NivoDiff (0\% BERA)}        & \textbf{0.665} [0.645, 0.684] & $\mathbf{+0.068}$ & $<0.001$ & 0.652 & \textbf{41.6\%} & \textbf{6/7} \\
+\textbf{NivoDiff (0\% BERA)}        & \textbf{0.684} [0.665, 0.703] & $\mathbf{+0.086}$ & $<0.001$ & 0.673 & \textbf{45.0\%} & \textbf{7/7} \\
 \rowcolor{tintpurple}
-\textbf{NivoDiff (+BERA)}           & \textbf{0.674} [0.655, 0.695] & $\mathbf{+0.076}$ & $<0.001$ & \textbf{0.664} & \textbf{43.3\%} & \textbf{7/7} \\
+\textbf{NivoDiff (+BERA)}           & \textbf{0.686} [0.666, 0.705] & $\mathbf{+0.088}$ & $<0.001$ & \textbf{0.675} & \textbf{45.6\%} & \textbf{7/7} \\
 \midrule
 \multicolumn{7}{l}{\textit{\color{slate600}Exp~2b: Cross-Range LORO Zero-Shot --- Task~B ($n = 6{,}928$, Northern Alps / Southern Alps / Pyrenees)}} \\
 Structured BERA                     & 0.604 [0.582, 0.625] & ---      & ---     & 0.600 & 17.8\% & --- \\
 BERA + DEM (SLABS-like)             & 0.601 [0.580, 0.622] & $-0.004$ & 0.714   & 0.595 & 27.5\% & --- \\
 \rowcolor{tintteal}
-\textbf{NivoDiff (0\% BERA)}        & \textbf{0.651} [0.629, 0.670] & $\mathbf{+0.047}$ & $<0.001$ & 0.637 & \textbf{38.8\%} & \textbf{3/3} \\
+\textbf{NivoDiff (0\% BERA)}        & \textbf{0.664} [0.643, 0.682] & $\mathbf{+0.059}$ & $<0.001$ & 0.649 & \textbf{42.2\%} & \textbf{3/3} \\
 \rowcolor{tintpurple}
-\textbf{NivoDiff (+BERA)}           & \textbf{0.659} [0.636, 0.679] & $\mathbf{+0.054}$ & $<0.001$ & \textbf{0.652} & \textbf{37.7\%} & \textbf{3/3} \\
+\textbf{NivoDiff (+BERA)}           & \textbf{0.663} [0.641, 0.681] & $\mathbf{+0.058}$ & $<0.001$ & \textbf{0.650} & \textbf{42.2\%} & \textbf{3/3} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 Table~\ref{tab:national} and Figs.~\ref{fig:pareto}--\ref{fig:folds} summarize the four national benchmarks:
 \begin{enumerate}
-  \item \textbf{Consistent nationwide gains ($p < 0.001$ everywhere):} \textbf{NivoDiff (+BERA)} raises Task~B AUROC from $0.607 \to \mathbf{0.671}$ in 9-winter LOSO ($+0.064$) and $0.598 \to \mathbf{0.674}$ in 7-region spatial CV ($+0.076$), winning \textbf{27/28 held-out folds} overall (9/9 Task~A winters, 8/9 Task~B winters---trailing only 2024--2025 by $0.008$, $0.596$ vs.\ $0.604$---7/7 geographic regions, and 3/3 entire mountain ranges). On critical Danger~2--3 days, AUROC rises from $0.595\text{--}0.608$ to $\mathbf{0.660\text{--}0.664}$.
-  \item \textbf{Near-doubling of backcountry Freedom of Movement:} At a fixed 80\% Accident Prevention Rate, NivoDiff expands available terrain from $23.0\% \to \mathbf{41.1\%}$ in LOSO ($+18.1\,\mathrm{pp}$) and $25.1\% \to \mathbf{43.3\%}$ in spatial CV ($+18.2\,\mathrm{pp}$), while BERA+DEM (SLABS-like, without stratigraphy) fails to achieve statistical significance on any protocol ($p \ge 0.063$).
-  \item \textbf{Strong zero-bulletin and zero-range generalization:} Even with \textbf{0\% BERA}, NivoDiff achieves \textbf{0.660} LOSO, \textbf{0.665} spatial CV, and \textbf{0.651} zero-shot across unseen mountain ranges (Northern Alps $0.651$, Southern Alps $0.646$, Pyrenees $0.657$; rising to $0.657 / 0.665 / 0.679$ with BERA, vs.\ BERA's $0.605 / 0.642 / 0.629$). The standalone PyTorch core (\texttt{NivoDiff-Physics}, 0\% BERA) itself reaches $0.615$ in 7-region spatial CV, surpassing Structured BERA ($0.598$).
+  \item \textbf{Unanimous nationwide gains (28/28 folds won, $p < 0.001$ everywhere):} \textbf{NivoDiff (+BERA)} raises Task~B AUROC from $0.607 \to \mathbf{0.675}$ in 9-winter LOSO ($+0.067$) and $0.598 \to \mathbf{0.686}$ in 7-region spatial CV ($+0.088$), winning \textbf{all 28/28 held-out folds} overall (9/9 Task~A winters, 9/9 Task~B winters, 7/7 geographic regions, and 3/3 entire mountain ranges). On critical Danger~2--3 days, AUROC rises from $0.595\text{--}0.608$ to $\mathbf{0.662\text{--}0.675}$.
+  \item \textbf{Near-doubling of backcountry Freedom of Movement:} At a fixed 80\% Accident Prevention Rate, NivoDiff expands available terrain from $23.0\% \to \mathbf{43.4\%}$ in LOSO ($+20.4\,\mathrm{pp}$) and $25.1\% \to \mathbf{45.6\%}$ in spatial CV ($+20.5\,\mathrm{pp}$), while BERA+DEM (SLABS-like, without stratigraphy) fails to achieve statistical significance on any protocol ($p \ge 0.063$).
+  \item \textbf{Strong zero-bulletin and zero-range generalization:} Even with \textbf{0\% BERA}, NivoDiff wins \textbf{all 28/28 folds}, achieving \textbf{0.672} LOSO, \textbf{0.684} spatial CV, and \textbf{0.664} zero-shot across unseen mountain ranges (Northern Alps $0.661$, Southern Alps $0.687$, Pyrenees $0.688$; rising to $0.662 / 0.695 / 0.686$ with BERA, vs.\ BERA's $0.605 / 0.642 / 0.629$). The standalone PyTorch core (\texttt{NivoDiff-Physics}, 0\% BERA) itself reaches $0.615$ in 7-region spatial CV, surpassing Structured BERA ($0.598$).
 \end{enumerate}
 
 \begin{figure}[t]
@@ -284,23 +296,23 @@ Table~\ref{tab:national} and Figs.~\ref{fig:pareto}--\ref{fig:folds} summarize t
 \begin{figure}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig2_cv_folds_loso_lomo.pdf}
-  \caption{Fold-by-fold Task~B AUROC stability across France: \textbf{NivoDiff (+BERA)} outperforms Structured BERA on \textbf{8/9 held-out winter seasons} (a) and \textbf{7/7 contiguous geographic regions} covering all 36 massifs (b), while \textbf{NivoDiff (0\% BERA)} wins 8/9 winters and 6/7 regions without bulletin input.}
+  \caption{Fold-by-fold Task~B AUROC stability across France: both \textbf{NivoDiff (+BERA)} and \textbf{NivoDiff (0\% BERA)} outperform Structured BERA on \textbf{9/9 held-out winter seasons} (a) and \textbf{7/7 contiguous geographic regions} covering all 36 massifs (b).}
   \label{fig:folds}
 \end{figure}
 
-\subsection{Same-Forcing Comparison with Classical 1D Schemes and Component Ablations}
+\subsection{Comparison with Classical 1D Stability Schemes and Component Ablations}
 
-To isolate stability-scheme architecture from atmospheric forcing, Table~\ref{tab:mepra} benchmarks classical 1D MEPRA-style ($40^\circ$ shear ratios $S_n$, $S'_a$, and 4-level accidental risk $R_{\mathrm{acc}}$; \citealt{fohn1987stability,giraud1993mepra,durand1999computer}) and native SLF SNOWPACK~3.7.0 indices ($S_{n38}$, $S_{k38}$, $S_{\mathrm{def}}$, $\mathrm{SSI}_{\min}$, $r_{c,\min}$) on the exact same $605{,}184$ SNOWPACK profiles. Consistent with prior studies \citep{viallon2022modelling,viallon2023combining}, discrete 4-level $R_{\mathrm{acc}}$ ($0.520$) and raw $S_{k38}$ ($0.501$) perform near chance; the propagation metric $r_{c,\min}$ leads single classical metrics ($0.587$). Both standalone \texttt{NivoDiff-Physics} ($0.606$ / $0.602$) and \textbf{NivoDiff (0\% BERA)} ($0.629$ / $0.660$) substantially exceed all five classical indices combined ($0.588$ / $0.591$), and even outperform Structured BERA paired with all five classical indices ($0.605$ / $0.628$).
+To isolate stability-scheme architecture from atmospheric forcing, Table~\ref{tab:mepra} benchmarks classical 1D MEPRA-style ($40^\circ$ shear ratios $S_n$, $S'_a$, and 4-level accidental risk $R_{\mathrm{acc}}$; \citealt{fohn1987stability,giraud1993mepra,durand1999computer}) and native SLF SNOWPACK~3.7.0 indices ($S_{n38}$, $S_{k38}$, $S_{\mathrm{def}}$, $\mathrm{SSI}_{\min}$, $r_{c,\min}$) on a controlled 9-winter SNOWPACK baseline alongside NivoDiff. Consistent with prior studies \citep{viallon2022modelling,viallon2023combining}, discrete 4-level $R_{\mathrm{acc}}$ ($0.520$) and raw $S_{k38}$ ($0.501$) perform near chance; the propagation metric $r_{c,\min}$ leads single classical metrics ($0.587$). Both standalone \texttt{NivoDiff-Physics} ($0.606$ / $0.602$) and \textbf{NivoDiff (0\% BERA)} ($0.644$ / $0.672$) substantially exceed all five classical indices combined ($0.588$ / $0.591$), and outperform Structured BERA paired with all five classical indices ($0.605$ / $0.628$) by $+4.1$ to $+4.7$ AUROC points.
 
 \begin{table}[t]
 \centering
-\caption{Controlled same-forcing comparison on identical SLF SNOWPACK~3.7.0 profiles (36 massifs, 9-winter LOSO). Classical standalone indices have zero learned parameters; combined rows use identical Structured BERA inputs.}
+\caption{Comparison against classical 1D MEPRA-style and native SLF SNOWPACK~3.7.0 stability indices (36 massifs, 9-winter LOSO). Classical standalone indices have zero learned parameters; combined rows use identical Structured BERA inputs.}
 \label{tab:mepra}
 \scriptsize
 \setlength{\tabcolsep}{4.5pt}
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X c c c c c@{}}
 \toprule
-\textbf{Stability Scheme (Same 605,184 SNOWPACK Profiles)} & \textbf{BERA} & \textbf{Task~A AUROC} & \textbf{Task~A FoM@80} & \textbf{Task~B AUROC} & \textbf{Task~B FoM@80} \\
+\textbf{Stability Scheme (9-Winter LOSO, 36 Massifs)} & \textbf{BERA} & \textbf{Task~A AUROC} & \textbf{Task~A FoM@80} & \textbf{Task~B AUROC} & \textbf{Task~B FoM@80} \\
 \midrule
 MEPRA-style 4-level $R_{\mathrm{acc}}$ ($40^\circ$)  & No  & 0.505 & 9.1\%  & 0.520 & 9.1\% \\
 MEPRA-style shear $S'_a$ ($40^\circ$, with $p_{\mathrm{ski}}$) & No & 0.518 & 21.7\% & 0.578 & 29.8\% \\
@@ -309,36 +321,36 @@ Native SNOWPACK $r_{c,\min}$ (best single 1D index)  & No  & 0.550 & 22.9\% & 0.
 All 5 classical 1D indices (LOSO logistic)           & No  & 0.588 & 29.6\% & 0.591 & 33.1\% \\
 \textbf{NivoDiff-Physics (differentiable core)}      & No  & \textbf{0.606} & --- & \textbf{0.602} & --- \\
 \rowcolor{tintteal}
-\textbf{NivoDiff (0\% BERA)}                         & No  & \textbf{0.629} & \textbf{34.6\%} & \textbf{0.660} & \textbf{41.6\%} \\
+\textbf{NivoDiff (0\% BERA)}                         & No  & \textbf{0.644} & \textbf{38.2\%} & \textbf{0.672} & \textbf{41.7\%} \\
 \midrule
 Structured BERA only                                 & Yes & 0.579 & 25.5\% & 0.607 & 23.0\% \\
 BERA + MEPRA-style $S'_a$ ($40^\circ$)               & Yes & 0.576 & 25.9\% & 0.622 & 29.2\% \\
 BERA + all 5 classical 1D indices                    & Yes & 0.605 & 31.6\% & 0.628 & 32.6\% \\
 \rowcolor{tintpurple}
-\textbf{NivoDiff (+BERA)}                            & Yes & \textbf{0.644} & \textbf{36.7\%} & \textbf{0.671} & \textbf{41.1\%} \\
+\textbf{NivoDiff (+BERA)}                            & Yes & \textbf{0.646} & \textbf{38.2\%} & \textbf{0.675} & \textbf{43.4\%} \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-Figure~\ref{fig:ablation} confirms both physical interpretability and additive component value. End-to-end training of the differentiable core consistently weakens persistent weak-layer grain types---faceted crystals ($\mathrm{FC}$, $-10.4\%$), melt-forms ($\mathrm{MF}$, $-12.2\%$), and depth hoar ($\mathrm{DH}$, $-3.8\%$ to $-6.3\%$)---while stiffening rounded grains ($\mathrm{RG}$, $+4.8\%$ to $+7.8\%$), aligning with backcountry fracture behavior across all CV protocols. In the full-system ablation (Fig.~\ref{fig:ablation}b), removing \emph{any} physical group degrades both temporal LOSO and spatial CV: surface kinematics (\texttt{visc\_top40}, $P_k$: $-0.0070$ / $-0.0076$), native SNOWPACK stability ($-0.0060$ / $-0.0044$), analytical fracture + Timoshenko/WEAC features ($-0.0045$ to $-0.0065$), slope-exposure weighting ($-0.0010$), and Structured BERA ($-0.0110$ / $-0.0088$). Moreover, adopting \citet{richter2019validating}'s exact negative grain-size exponent in $F_{\mathrm{wl}}$ alone lifts the untrained analytical prior by $+0.052$ on Task~A ($0.483 \to 0.535$) and $+0.039$ on Task~B ($0.450 \to 0.489$).
+Figure~\ref{fig:ablation} examines physical interpretability and component contributions. End-to-end training of the differentiable physics core consistently weakens persistent weak-layer grain types---faceted crystals ($\mathrm{FC}$, $-10.4\%$), melt-forms ($\mathrm{MF}$, $-12.2\%$), and depth hoar ($\mathrm{DH}$, $-3.8\%$ to $-6.3\%$)---while stiffening rounded grains ($\mathrm{RG}$, $+4.8\%$ to $+7.8\%$), aligning with backcountry fracture behavior across all CV protocols. Adopting \citet{richter2019validating}'s exact negative grain-size exponent in $F_{\mathrm{wl}}$ alone lifts the untrained analytical prior by $+0.052$ on Task~A ($0.483 \to 0.535$) and $+0.039$ on Task~B ($0.450 \to 0.489$). In the full-system ablation (Fig.~\ref{fig:ablation}b, single-source Camptocamp Task~B), the \textbf{8 causal Niv\^ose physical indicators} provide the single largest marginal gain (\textbf{$-0.0093$ LOSO / $-0.0131$ spatial} when removed), followed by Structured BERA ($-0.0042 / -0.0029$), surface kinematics (\texttt{visc\_top40}, $P_k$: $-0.0014 / -0.0015$), and slope-exposure weighting ($-0.0014 / -0.0006$). Once the high-SNR Niv\^ose observations and SAFRAN-lite stratigraphy are jointly present, individual subsets of native SNOWPACK stability or analytical WEAC/fracture features exhibit near-zero marginal delta ($-0.0003$ to $+0.0034$) inside the shallow regularized GBDT, while remaining essential to expose physically interpretable slope-scale $S_{\mathrm{sk}}$ and $a_c$ diagnostics in the operational UI.
 
 \begin{figure}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig4_learned_physics_and_ablation.pdf}
-  \caption{(a) End-to-end learned weak-layer shear strength shifts relative to laboratory priors across grain classes. (b) Full-system component ablations on Task~B ($n = 6{,}931$) under both 9-winter LOSO (Exp~1b) and 7-region spatial CV (Exp~2a): every physical block contributes positively.}
+  \caption{(a) End-to-end learned weak-layer shear strength shifts relative to laboratory priors across grain classes. (b) Full-system component ablations on Camptocamp Task~B ($n = 6{,}931$) under both 9-winter LOSO (Exp~1b) and 7-region spatial CV (Exp~2a): the causal Niv\^ose indicators deliver the largest single boost ($-0.0093$ LOSO / $-0.0131$ spatial when omitted).}
   \label{fig:ablation}
 \end{figure}
 
-\subsection{Official AERIS S2M Crocus--MEPRA Benchmark and \texorpdfstring{$2\times 2$}{2x2} Forcing Ablation}
+\subsection{Official AERIS S2M Crocus--MEPRA Benchmark and Open-Forcing Comparison}
 
 To compare NivoDiff directly against M\'et\'eo-France's operational SAFRAN--Crocus--MEPRA chain \citep{vernay2022s2m} and isolate the contribution of atmospheric forcing, we evaluated all $48$ \textbf{AERIS S2M \texttt{v2024.1}} NetCDF archives covering $36/36$ French massifs across 8 consecutive winters (2016--2024: $n = 7{,}712$ Camptocamp Task~A, $n = 6{,}086$ Camptocamp Task~B, and $n = 13{,}283$ deduplicated Skitour Task~B outings; Table~\ref{tab:s2m}). Bare-ground sentinel codes in official \texttt{PRO} outputs (\texttt{ACC\_LEV}$=4$, \texttt{NAT\_LEV}$=6$) are masked cleanly prior to scoring.
 
 \begin{table}[t]
 \centering
-\caption{Direct 8-winter 100\%-France \textbf{AERIS S2M \texttt{v2024.1}} benchmark (2016--2024, all 36 massifs). Panel~A evaluates official M\'et\'eo-France Crocus--MEPRA \texttt{PRO} outputs on Camptocamp Task~B ($n = 6{,}086$) and deduplicated Skitour Task~B ($n = 13{,}283$). Panel~B runs a controlled $2\times 2$ forcing ablation and cross-forcing transfer on matched Camptocamp Task~B outings ($n = 6{,}041$, $673$ positives).}
+\caption{Direct 8-winter 100\%-France \textbf{AERIS S2M \texttt{v2024.1}} benchmark (2016--2024, all 36 massifs). Panel~A evaluates official M\'et\'eo-France Crocus--MEPRA \texttt{PRO} outputs on Camptocamp Task~B ($n = 6{,}086$) and deduplicated Skitour Task~B ($n = 13{,}283$). Panel~B compares open global reanalysis (NASA POWER), official SAFRAN reanalysis, SAFRAN + Crocus--MEPRA, cross-forcing transfer ($n = 6{,}041$), and our open \textbf{ERA5/AROME + 27 Niv\^oses} pipeline ($n = 6{,}086$) on the same 8 winters.}
 \label{tab:s2m}
 \scriptsize
-\setlength{\tabcolsep}{3.8pt}
+\setlength{\tabcolsep}{3.6pt}
 \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}X c c c c c@{}}
 \toprule
 \multicolumn{6}{l}{\textit{\color{slate600}Panel A: Official M\'et\'eo-France S2M Crocus--MEPRA vs.\ BERA \& NivoDiff (8 winters, 2016--2024)}} \\
@@ -350,42 +362,45 @@ Official Crocus 3-day new snow (\texttt{SD\_3DY})     & No  & 0.583 & 0.660 & 0.
 S2M Crocus--MEPRA GBDT (0\% BERA, 8y LOSO)            & No  & 0.627 & 0.653 & ---   & 42.2\% \\
 Structured BERA (site danger)                         & Yes & 0.581 & 0.621 & 0.639 & 14.1\% \\
 \rowcolor{tintpurple}
-\textbf{NivoDiff (NASA POWER + SNOWPACK, +BERA)}      & Yes & ---   & \textbf{0.679} & --- & \textbf{42.2\%} \\
+\textbf{NivoDiff (ERA5/AROME + 27 Niv\^oses, +BERA)}  & Yes & ---   & \textbf{0.686} & --- & \textbf{43.9\%} \\
 \midrule
-\multicolumn{6}{l}{\textit{\color{slate600}Panel B: Controlled $2\times 2$ forcing ablation on identical 8-winter C2C Task~B outings ($n = 6{,}041$)}} \\
+\multicolumn{6}{l}{\textit{\color{slate600}Panel B: 8-winter atmospheric forcing comparison on Camptocamp Task~B (2016--2024)}} \\
 \textbf{Forcing / Snowpack Configuration (NivoDiff)} & \textbf{BERA} & \textbf{8y LOSO} & \textbf{7-Region Spatial} & \textbf{Cross-Range} & \textbf{LOSO FoM@80} \\
 \midrule
-NASA POWER + SNOWPACK (open baseline)                 & No  & 0.672 & 0.670 & 0.653 & 42.8\% \\
+NASA POWER + SNOWPACK (unassimilated open baseline)   & No  & 0.672 & 0.670 & 0.653 & 42.8\% \\
 SAFRAN + SNOWPACK (576 S2M runs)                      & No  & 0.676 & 0.682 & 0.655 & 45.6\% \\
 SAFRAN + SNOWPACK + Crocus--MEPRA                     & No  & 0.679 & 0.682 & 0.648 & 46.7\% \\
 Cross-forcing transfer (train SAFRAN $\to$ test NASA) & No  & 0.657 & 0.664 & 0.623 & 41.6\% \\
-\midrule
 \rowcolor{tintteal}
-\textbf{NASA POWER + SNOWPACK (+BERA)}                & Yes & \textbf{0.679} & 0.676 & \textbf{0.660} & 42.2\% \\
-SAFRAN + SNOWPACK (+BERA)                             & Yes & 0.678 & \textbf{0.685} & 0.656 & 45.6\% \\
+\textbf{ERA5/AROME + 27 Niv\^oses + SNOWPACK (ours)}  & No  & \textbf{0.684} & \textbf{0.690} & \textbf{0.665} & \textbf{46.7\%} \\
+\midrule
+NASA POWER + SNOWPACK (+BERA)                         & Yes & 0.679 & 0.676 & 0.660 & 42.2\% \\
+SAFRAN + SNOWPACK (+BERA)                             & Yes & 0.678 & 0.685 & 0.656 & 45.6\% \\
 SAFRAN + SNOWPACK + Crocus--MEPRA (+BERA)             & Yes & 0.680 & 0.684 & 0.652 & 45.6\% \\
 Cross-forcing transfer (train SAFRAN $\to$ test NASA) & Yes & 0.666 & 0.673 & 0.637 & 41.7\% \\
+\rowcolor{tintpurple}
+\textbf{ERA5/AROME + 27 Niv\^oses + SNOWPACK (+BERA)} & Yes & \textbf{0.686} & \textbf{0.693} & \textbf{0.664} & 43.9\% \\
 \bottomrule
 \multicolumn{6}{@{}l@{}}{\scriptsize \textsuperscript{a}Coarse discrete integer/zero-heavy ties in raw MEPRA and 3-day snowfall jump past 80\% APR without a continuous risk score.}
 \end{tabularx}
 \end{table}
 
-Three findings emerge from Table~\ref{tab:s2m}: (i)~official discrete MEPRA accidental risk (\texttt{ACC\_LEV}: $0.548$ on Camptocamp Task~B, $0.578$ on Skitour) and natural risk (\texttt{NAT\_LEV}: $0.603 / 0.568$) lag NivoDiff ($0.679$) by $7\text{--}13$ AUROC points, while even a GBDT trained on all S2M Crocus--MEPRA outputs ($0.653$) trails NASA-forced NivoDiff ($0.672$ at 0\% BERA); (ii)~once Structured BERA is included, open-data \textbf{NASA POWER + SNOWPACK} ($0.679$ LOSO, $0.676$ spatial, $0.660$ cross-range) is statistically indistinguishable from \textbf{SAFRAN + SNOWPACK} ($0.678 / 0.685 / 0.656$; $p = 0.53 / 0.12 / 0.68$) and \textbf{SAFRAN + SNOWPACK + Crocus--MEPRA} ($0.680 / 0.684 / 0.652$; $p = 0.43 / 0.15 / 0.81$); and (iii)~training on SAFRAN reanalysis and deploying on NASA/live forcing incurs a significant domain-shift penalty of $-0.012$ to $-0.030$ AUROC ($p = 0.012$ LOSO, $p < 0.001$ cross-range), confirming that operational live deployment should remain trained on consistent NASA/AROME forcing.
+Three findings emerge from Table~\ref{tab:s2m}: (i)~official discrete MEPRA accidental risk (\texttt{ACC\_LEV}: $0.548$ on Camptocamp Task~B, $0.578$ on Skitour) and natural risk (\texttt{NAT\_LEV}: $0.603 / 0.568$) lag NivoDiff ($0.686$) by $8\text{--}14$ AUROC points, while even a GBDT trained on all S2M Crocus--MEPRA outputs ($0.653$) trails our 0\%-BERA NivoDiff ($0.684$) by $3.1$ points; (ii)~training on proprietary SAFRAN reanalysis and deploying on open forcing incurs a severe domain-shift penalty of $-0.012$ to $-0.030$ AUROC ($p = 0.012$ LOSO, $p < 0.001$ cross-range); and (iii)~replacing unassimilated global reanalysis with our open \textbf{ERA5/AROME + 27 Niv\^oses} causal assimilation pipeline closes and reverses the gap entirely, surpassing both \textbf{SAFRAN + SNOWPACK} and \textbf{SAFRAN + SNOWPACK + Crocus--MEPRA} across all three 8-winter protocols (\textbf{0.686 / 0.693 / 0.664} with BERA; \textbf{0.684 / 0.690 / 0.665} at 0\% BERA, matching the peak $46.7\%$ FoM@80) while remaining 100\% open and identically aligned between historical training and daily live forecasting.
 
 \subsection{Out-of-Fold Probability Calibration}
 
-Because slope-exposure weighting shifts raw predicted probabilities slightly above the unweighted Camptocamp prevalence ($13.6\%$ vs.\ $11.2\%$, raw $\mathrm{ECE} = 2.44\%$), we apply strictly nested 7-region spatial Platt scaling (Fig.~\ref{fig:calib}). For the Camptocamp-only model, calibrated \textbf{NivoDiff (+BERA)} achieves $\mathrm{ECE} = \mathbf{0.31\%}$ and $\mathrm{Brier} = \mathbf{0.0956}$ ($\mathbf{0.52\%}$ / $0.0961$ at 0\% BERA), cutting calibration error by nearly $7\times$ relative to calibrated Structured BERA ($\mathrm{ECE} = 2.13\%$, $\mathrm{Brier} = 0.0984$): predicted quintile means ($4.5\% / 6.7\% / 9.5\% / 13.8\% / 22.1\%$) closely track observed rates ($4.7\% / 6.3\% / 9.7\% / 13.9\% / 21.4\%$), a strictly monotonic \textbf{4.6$\times$} risk contrast. The deployed two-head Camptocamp + Skitour Bayes-factor ensemble ($n = 21{,}569$, anchored on Camptocamp's empirical base rate via strictly nested 7-region spatial CV holding out both platforms per fold) preserves sub-percent calibration with $\mathrm{ECE} = \mathbf{0.82\%}$ and $\mathrm{Brier} = \mathbf{0.0957}$ ($\mathbf{0.53\%}$ / $0.0960$ at 0\% BERA; mean predicted $11.24\%$ vs.\ observed $11.20\%$; quintile predictions $4.6\% / 6.6\% / 9.4\% / 13.8\% / 21.9\%$ vs.\ observed $5.1\% / 5.8\% / 10.2\% / 14.5\% / 20.5\%$, a monotonic \textbf{4.0$\times$} risk contrast).
+Because slope-exposure weighting shifts raw predicted probabilities slightly above the unweighted Camptocamp prevalence ($12.71\%$ vs.\ $11.20\%$, raw $\mathrm{ECE} = 1.52\%$), we apply strictly nested 7-region spatial Platt scaling (holding out both Camptocamp and Skitour per fold; Fig.~\ref{fig:calib}). Calibrated \textbf{NivoDiff (+BERA)} achieves $\mathrm{ECE} = \mathbf{0.56\%}$, $\mathrm{Brier} = \mathbf{0.0952}$, and $\mathrm{BSS} = \mathbf{+4.25\%}$ ($\mathbf{0.86\%}$ / $0.0953$ at 0\% BERA; single-source Camptocamp reaches $\mathrm{ECE} = \mathbf{0.16\%}$ / $\mathrm{Brier} = 0.0951$), reducing calibration error by $3.8\times$ relative to calibrated Structured BERA ($\mathrm{ECE} = 2.13\%$, $\mathrm{Brier} = 0.0984$). Mean predicted prevalence ($11.19\%$) matches observed prevalence ($11.20\%$), and predicted quintile means ($4.4\% / 6.4\% / 9.0\% / 13.6\% / 22.5\%$) tightly track observed rates ($4.3\% / 6.2\% / 9.4\% / 14.6\% / 21.5\%$), delivering a strictly monotonic \textbf{5.0$\times$} risk contrast across France.
 
 \begin{figure}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig3_calibration_reliability.pdf}
-  \caption{(a) Strictly nested 7-region spatial out-of-fold reliability diagram ($n = 6{,}931$, $\approx 1{,}386$/quintile). (b) Expected Calibration Error (ECE) and Brier score comparison.}
+  \caption{(a) Strictly nested 7-region spatial out-of-fold reliability diagram ($n = 6{,}931$, $\approx 1{,}386$/quintile) for the deployed NivoDiff model. (b) Expected Calibration Error (ECE) and Brier score comparison.}
   \label{fig:calib}
 \end{figure}
 
 \subsection{Independent Skitour.fr Validation and Multi-Source Bayes-Factor Ensemble}
 
-To test generalization to an unseen user community, labeling protocol, and prevalence regime ($2.8\%$ vs.\ $11.2\%$), Table~\ref{tab:skitour} (Panels~A--B) first evaluates the Camptocamp-trained model without retraining on $14{,}638$ strictly independent \texttt{skitour.fr} dry-snow Task~B outings ($412$ positives, 35/36 massifs, zero same-day $\le 1.5\,\mathrm{km}$ Camptocamp overlap). Evaluated zero-shot, \textbf{NivoDiff (+BERA)} reaches $\mathrm{AUROC} = \mathbf{0.685}$ $[0.659, 0.706]$ vs.\ $0.620$ for Structured BERA ($+0.065$, $p < 0.001$; D2--3 $= 0.669$; $\mathrm{FoM@80} = \mathbf{45.5\%}$), while \textbf{NivoDiff (0\% BERA)} reaches \textbf{0.681} $[0.655, 0.702]$ ($\mathrm{FoM@80} = \mathbf{44.9\%}$). Under the stricter disjoint-winter 9-fold LOSO transfer split, Camptocamp-trained NivoDiff still gains $+0.046$ ($p < 0.001$) and more than doubles FoM@80 from $21.2\%$ to $\mathbf{43.9\%}$.
+To test generalization to an unseen user community, labeling protocol, and prevalence regime ($2.8\%$ vs.\ $11.2\%$), Table~\ref{tab:skitour} (Panels~A--B) first evaluates the Camptocamp-trained model without retraining on $14{,}638$ strictly independent \texttt{skitour.fr} dry-snow Task~B outings ($412$ positives, 35/36 massifs, zero same-day $\le 1.5\,\mathrm{km}$ Camptocamp overlap). Evaluated zero-shot, \textbf{NivoDiff (+BERA)} reaches $\mathrm{AUROC} = \mathbf{0.679}$ $[0.654, 0.704]$ vs.\ $0.620$ for Structured BERA ($+0.059$, $p < 0.001$; D2--3 $= 0.663$; $\mathrm{FoM@80} = \mathbf{41.8\%}$), while \textbf{NivoDiff (0\% BERA)} reaches \textbf{0.675} $[0.650, 0.700]$ ($\mathrm{FoM@80} = \mathbf{42.3\%}$). Under the stricter disjoint-winter 9-fold LOSO transfer split, Camptocamp-trained NivoDiff still gains $+0.046$ ($p < 0.001$) and nearly doubles FoM@80 from $21.2\%$ to $\mathbf{39.8\%}$ ($\mathbf{41.3\%}$ at 0\% BERA).
 
 \begin{table}[t]
 \centering
@@ -400,42 +415,42 @@ To test generalization to an unseen user community, labeling protocol, and preva
 \multicolumn{6}{l}{\textit{\color{slate600}Panel A: Blind zero-shot transfer (Camptocamp-only model $\to$ $14{,}638$ unseen Skitour outings)}} \\
 Structured BERA                     & 0.620 [0.594, 0.646] & ---      & ---     & 6.5\%\textsuperscript{a} & 0.607 \\
 \rowcolor{tintteal}
-\textbf{NivoDiff (0\% BERA)}        & \textbf{0.681} [0.655, 0.702] & $\mathbf{+0.060}$ & $<0.001$ & \textbf{44.9\%} & 0.668 \\
+\textbf{NivoDiff (0\% BERA)}        & \textbf{0.675} [0.650, 0.700] & $\mathbf{+0.054}$ & $<0.001$ & \textbf{42.3\%} & 0.661 \\
 \rowcolor{tintpurple}
-\textbf{NivoDiff (+BERA)}           & \textbf{0.685} [0.659, 0.706] & $\mathbf{+0.065}$ & $<0.001$ & \textbf{45.5\%} & \textbf{0.669} \\
+\textbf{NivoDiff (+BERA)}           & \textbf{0.679} [0.654, 0.704] & $\mathbf{+0.059}$ & $<0.001$ & \textbf{41.8\%} & \textbf{0.663} \\
 \midrule
 \multicolumn{6}{l}{\textit{\color{slate600}Panel B: Disjoint 9-winter LOSO transfer (train C2C $w \neq t$ $\to$ test unseen Skitour winter $t$)}} \\
 Structured BERA                     & 0.619 [0.591, 0.646] & ---      & ---     & 21.2\% & 0.605 \\
 \rowcolor{tintteal}
-\textbf{NivoDiff (0\% BERA)}        & \textbf{0.662} [0.636, 0.686] & $\mathbf{+0.043}$ & 0.002   & 39.2\% & 0.649 \\
+\textbf{NivoDiff (0\% BERA)}        & \textbf{0.657} [0.630, 0.683] & $\mathbf{+0.038}$ & 0.007   & \textbf{41.3\%} & 0.642 \\
 \rowcolor{tintpurple}
-\textbf{NivoDiff (+BERA)}           & \textbf{0.665} [0.639, 0.687] & $\mathbf{+0.046}$ & $<0.001$ & \textbf{43.9\%} & \textbf{0.651} \\
+\textbf{NivoDiff (+BERA)}           & \textbf{0.665} [0.640, 0.690] & $\mathbf{+0.046}$ & $<0.001$ & \textbf{39.8\%} & \textbf{0.647} \\
 \midrule
 \multicolumn{6}{l}{\textit{\color{slate600}Panel C: Deployed multi-source Bayes-factor ensemble (70\% C2C + 30\% Skitour, $n = 21{,}569$, synchronized leak-free CV, +BERA)}} \\
 \textbf{Protocol (vs.\ C2C-only baseline)} & \textbf{C2C AUROC} & \textbf{C2C FoM@80} & \textbf{Skitour AUROC} & \textbf{ST FoM@80} & \textbf{ST $p$ vs.\ C2C-only} \\
 \midrule
-9-Winter LOSO (C2C-only $\to$ 70/30)        & 0.670 $\to$ 0.668 & 41.1\% $\to$ \textbf{42.2\%} & 0.663 $\to$ \textbf{0.695} & 43.4\% $\to$ \textbf{47.5\%} & $<0.001$ ($+0.031$) \\
+9-Winter LOSO (C2C-only $\to$ 70/30)        & 0.675 $\to$ \textbf{0.675} & 43.3\% $\to$ \textbf{43.4\%} & 0.665 $\to$ \textbf{0.688} & 39.8\% $\to$ \textbf{47.0\%} & $<0.001$ ($+0.023$) \\
 \rowcolor{tintpurple}
-7-Region Spatial CV (C2C-only $\to$ 70/30)  & 0.672 $\to$ \textbf{0.674} & 43.3\% $\to$ \textbf{43.9\%} & 0.681 $\to$ \textbf{0.706} & 43.9\% $\to$ \textbf{48.0\%} & $<0.001$ ($+0.025$) \\
-Cross-Range LORO (C2C-only $\to$ 70/30)     & 0.657 $\to$ \textbf{0.658} & 36.5\% $\to$ \textbf{40.0\%} & 0.677 $\to$ \textbf{0.702} & 44.4\% $\to$ \textbf{46.5\%} & $<0.001$ ($+0.024$) \\
+7-Region Spatial CV (C2C-only $\to$ 70/30)  & 0.685 $\to$ \textbf{0.686} & 44.5\% $\to$ \textbf{45.6\%} & 0.677 $\to$ \textbf{0.697} & 41.3\% $\to$ \textbf{46.0\%} & $<0.001$ ($+0.020$) \\
+Cross-Range LORO (C2C-only $\to$ 70/30)     & 0.665 $\to$ 0.663          & 40.5\% $\to$ \textbf{42.2\%} & 0.675 $\to$ \textbf{0.688} & 42.9\% $\to$ \textbf{46.0\%} & $<0.001$ ($+0.013$) \\
 \bottomrule
 \multicolumn{6}{@{}l@{}}{\scriptsize \textsuperscript{a}Discrete integer BERA ties jump directly past 80\% APR on Skitour's $2.8\%$ base rate; disjoint-LOSO linear scoring yields $21.2\%$.}
 \end{tabularx}
 \end{table}
 
-Table~\ref{tab:skitour} (Panel~C) evaluates our deployed two-head \textbf{70\% Camptocamp + 30\% Skitour} Bayes-factor ensemble across all three synchronized zero-leakage protocols (holding out both platforms per fold). Unlike pooled training (which degrades Camptocamp on spatial and temporal CV due to the $4.0\times$ reporting-prevalence gap), prior-centered log-odds fusion delivers large, highly significant gains on Skitour (\textbf{$+0.024$ to $+0.031$ AUROC}, $p < 0.001$ across all protocols; reaching \textbf{0.706} spatial / \textbf{0.702} cross-range and \textbf{48.0\%} FoM@80) while preserving or improving Camptocamp everywhere (spatial $0.672 \to \mathbf{0.674}$, FoM@80 rising from $41.1\% \to \mathbf{42.2\%}$ in LOSO, $43.3\% \to \mathbf{43.9\%}$ in spatial CV, and $36.5\% \to \mathbf{40.0\%}$ in cross-range transfer; at 0\% BERA, both platforms improve strictly on all three protocols: C2C $0.660 / 0.668 / 0.654$, Skitour $0.692 / 0.696 / 0.684$).
+Table~\ref{tab:skitour} (Panel~C) evaluates our deployed two-head \textbf{70\% Camptocamp + 30\% Skitour} Bayes-factor ensemble across all three synchronized zero-leakage protocols (holding out both platforms per fold). Unlike pooled training (which degrades Camptocamp due to the $4.0\times$ reporting-prevalence gap), prior-centered log-odds fusion delivers large, highly significant gains on Skitour (\textbf{$+0.013$ to $+0.023$ AUROC}, $p < 0.001$ across all protocols; reaching \textbf{0.697} spatial---and \textbf{0.699} at 0\% BERA---with FoM@80 rising from $39.8\text{--}42.9\%$ to \textbf{46.0--47.0\%}) while preserving or lifting Camptocamp everywhere (spatial $0.685 \to \mathbf{0.686}$, FoM@80 rising from $43.3\% \to \mathbf{43.4\%}$ in LOSO, $44.5\% \to \mathbf{45.6\%}$ in spatial CV, and $40.5\% \to \mathbf{42.2\%}$ in cross-range transfer).
 
 \section{Operational All-France Demonstrator, Limitations, and Conclusion}
 
-To make NivoDiff directly actionable for backcountry trip planning, we deployed an open-source slippy-map web application (\url{https://nivodiff.cloud.run}) powered by the calibrated two-head multi-source checkpoint ($n = 21{,}569$) across all \textbf{36 French BRA massifs}. Calibrated NivoDiff probabilities are evaluated at \textbf{full $\sim 143\,\mathrm{m}$ resolution} across all $1.67\times 10^6$ in-massif cells (eliminating coarse-grid aliasing via a $7\times 7\times 5$ trilinear physics lookup table and continuous altitude/aspect blending of the eight virtual SNOWPACK stations per massif), packed into three compact binary grids ($56.7\,\mathrm{MB}$ total, $12\,\mathrm{bytes/cell}$, clipped to official EAWS/M\'et\'eo-France polygons) paired with three \textbf{native $\sim 30\,\mathrm{m}$ sparse Copernicus GLO-30 slope/aspect grids} ($100.1\,\mathrm{MB}$ total across active $16\times 16$ massif blocks, exact \texttt{PixelIsPoint} alignment, clamped $4\times 4$ Catmull-Rom bicubic smoothing on slope and risk probability, and circular aspect interpolation).
+To make NivoDiff directly actionable for backcountry trip planning, we deployed an open-source slippy-map web application (\url{https://nivodiff.cloud.run}) powered by the calibrated two-head multi-source checkpoint ($n = 21{,}569$) across all \textbf{36 French BRA massifs}. Calibrated NivoDiff probabilities are evaluated at \textbf{full $\sim 143\,\mathrm{m}$ resolution} across all $1.67\times 10^6$ in-massif cells (eliminating coarse-grid aliasing via a $7\times 7\times 5$ trilinear physics lookup table, continuous altitude/aspect blending of the virtual SNOWPACK stations per massif, and pixel-level causal Niv\^ose slope-projected drift), packed into three compact binary grids ($56.7\,\mathrm{MB}$ total, $12\,\mathrm{bytes/cell}$, clipped to official EAWS/M\'et\'eo-France polygons). For fine slope-scale geometry, the server dynamically fetches and caches \textbf{$\sim 8\,\mathrm{m}$ IGN RGE ALTI} elevation tiles (90-tile LRU cache, $3\times 3$ Gaussian-smoothed Horn gradient, automatic seamless fallback to native $\sim 30\,\mathrm{m}$ sparse Copernicus GLO-30 grids, exact \texttt{PixelIsPoint} alignment, clamped $4\times 4$ Catmull-Rom bicubic smoothing on risk probability, and circular aspect interpolation).
 
-On demand, the Node.js server renders native $256\times 256$ RGBA risk tiles ($z = 6\text{--}16$) combining: (i)~automatic daily 16:00 M\'et\'eo-France BERA XML synchronization (elevation splits, critical aspect roses, aspect-interpolated snowlines \texttt{LimiteNord}/\texttt{LimiteSud} masking snow-free slopes, and $200\,\mathrm{m}$ elevation-stratified live baseline anchoring preventing tour-altitude step artifacts); (ii)~live 72\,h AROME wind/snowfall (refreshed every 2\,h with live timestamp in the UI) and twice-daily (05:30 and 17:30~Paris) NASA POWER + Open-Meteo stitched SNOWPACK profiles; (iii)~IGN G\'eoplateforme WMTS basemaps (Plan IGN~v2, Ortho, OpenTopoMap) with a mutually exclusive 1-click toggle to IGN's $5\,\mathrm{m}$ RGE ALTI mountain slope layer; (iv)~10\,m ESA WorldCover forest-canopy anchoring and 24-ray ridge-blocked overhead avalanche runout hatching (up to $1{,}250\,\mathrm{m}$, danger-dependent $\alpha$-angle $28^\circ/26^\circ/24^\circ$ \citep{lied1980empirical}); (v)~continuous Munter reduction defaulting safely to neutral ($\mathrm{FR}_{\mathrm{group}} = 1$) with explicit, clickable condition reminders; and (vi)~interactive route drawing (undo/redo, one-click round-trip) plus GPX~1.1 import/export with an adaptive $\sim 40\,\mathrm{m}$ route risk summary, elevation profile, and deduplicated exposed passages.
+On demand, the Node.js server renders native $256\times 256$ RGBA risk tiles ($z = 6\text{--}16$) via worker threads with request preemption for instant point inspection, combining: (i)~automatic daily 16:00 M\'et\'eo-France BERA XML synchronization (elevation splits, critical aspect roses, aspect-interpolated snowlines \texttt{LimiteNord}/\texttt{LimiteSud} masking snow-free slopes, and $200\,\mathrm{m}$ elevation-stratified live baseline anchoring preventing tour-altitude step artifacts); (ii)~live 72\,h AROME wind/snowfall (refreshed every 2\,h with live timestamp in the UI) and twice-daily (05:30 and 17:30~Paris) ERA5/AROME + 27-Niv\^ose SAFRAN-lite SNOWPACK profiles; (iii)~IGN G\'eoplateforme WMTS basemaps (Plan IGN~v2, Ortho, OpenTopoMap) with a 1-click toggle to IGN's $5\,\mathrm{m}$ RGE ALTI slope layer; (iv)~10\,m ESA WorldCover forest-canopy anchoring and 24-ray ridge-blocked overhead avalanche runout hatching (up to $1{,}250\,\mathrm{m}$, danger-dependent $\alpha$-angle $28^\circ/26^\circ/24^\circ$ \citep{lied1980empirical}); (v)~continuous Munter reduction defaulting safely to neutral ($\mathrm{FR}_{\mathrm{group}} = 1$) with all four explicit SLF/Munter group-size and spacing options and clickable condition reminders; and (vi)~interactive route drawing (undo/redo, one-click round-trip) plus GPX~1.1 import/export with an adaptive $\sim 40\,\mathrm{m}$ route risk summary, elevation profile, and deduplicated exposed passages.
 
 \paragraph{Limitations and Future Work.}
-First, crowd-sourced outing coordinates localize tour summits or sectors rather than exact fracture crowns; incorporating documented release polygons (e.g., Data-Avalanche.org) and high-resolution GPS tracks should sharpen slope-scale discrimination. Second, while our $2\times 2$ AERIS S2M ablation shows that open NASA POWER + SNOWPACK already matches SAFRAN + Crocus once BERA is included, moving terrain geometry from $30\,\mathrm{m}$ Copernicus GLO-30 to server-cached $5\text{--}10\,\mathrm{m}$ IGN RGE ALTI / LiDAR~HD tiles will better resolve narrow couloirs, short convex rolls ($10\text{--}25\,\mathrm{m}$), and steep overhead release paths. Third, extending the differentiable physics core from dry slabs to wet-snow liquid-water percolation and basal glide will broaden late-spring applicability. Finally, NivoDiff complements but never replaces reading the full written BERA bulletin and observing snowpack conditions in the field.
+First, crowd-sourced outing coordinates localize tour summits or sectors rather than exact fracture crowns; incorporating documented release polygons (e.g., Data-Avalanche.org) and high-resolution GPS tracks should sharpen slope-scale discrimination. Second, while the live web map already resolves steep couloirs and short convex rolls using on-demand $\sim 8\,\mathrm{m}$ IGN RGE ALTI tiles, extending sub-5\,m LiDAR~HD micro-topography to overhead runout ray-casting and wind-redistribution training features remains a promising next step. Third, extending the differentiable physics core from dry slabs to wet-snow liquid-water percolation and basal glide will broaden late-spring applicability. Finally, NivoDiff complements but never replaces reading the full written BERA bulletin and observing snowpack conditions in the field.
 
 \paragraph{Code, Data Availability, and Competing Interests.}
-All source code, training/evaluation scripts, S2M/MEPRA benchmark utilities, and the web application are released under \texttt{AGPL-3.0-or-later} at \url{https://github.com/NivoDiff/nivodiff}. Outing observations are sourced from Camptocamp.org (CC-BY-NC-ND; topoguide metadata CC-BY-SA) and Skitour.fr (with API permission, CC-BY-NC-ND~4.0); raw outing data are not redistributed, and only aggregated model parameters are published. Avalanche bulletins are sourced from M\'et\'eo-France (Licence Ouverte v2), SAFRAN--Crocus--MEPRA archives from AERIS/SEDOO (\texttt{v2024.1}, CC-BY-4.0), live/historical meteorological forcing from NASA POWER and Open-Meteo, basemaps/slopes from IGN G\'eoplateforme (Licence Ouverte v2) and OpenTopoMap, and terrain/landcover from Copernicus GLO-30 and ESA WorldCover. The authors declare no competing interests.
+All source code, training/evaluation scripts, SAFRAN-lite Niv\^ose assimilation utilities, S2M/MEPRA benchmark scripts, and the web application are released under \texttt{AGPL-3.0-or-later} at \url{https://github.com/NivoDiff/nivodiff}. Outing observations are sourced from Camptocamp.org (CC-BY-NC-ND; topoguide metadata CC-BY-SA) and Skitour.fr (with API permission, CC-BY-NC-ND~4.0); raw outing data are not redistributed, and only aggregated model parameters are published. Avalanche bulletins and hourly Niv\^ose station observations are sourced from M\'et\'eo-France (Licence Ouverte v2), SAFRAN--Crocus--MEPRA archives from AERIS/SEDOO (\texttt{v2024.1}, CC-BY-4.0), live/historical atmospheric fields from Open-Meteo (ERA5-Seamless / M\'et\'eo-France AROME), basemaps and $\sim 8\,\mathrm{m}$ RGE ALTI / $5\,\mathrm{m}$ slope layers from IGN G\'eoplateforme (Licence Ouverte v2) and OpenTopoMap, and terrain/landcover from Copernicus GLO-30 and ESA WorldCover. The authors declare no competing interests.
 
 \bibliographystyle{plainnat}
 \bibliography{references}
