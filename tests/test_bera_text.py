@@ -222,3 +222,72 @@ def test_hybrid_live_bundle_bera_text_roundtrip_and_fallback(tmp_path) -> None:
     assert out_fb["p_b9_emp"].shape == (1,)
     assert np.all(np.isfinite(out_fb["p_b9_emp"]))
 
+
+def test_node_firestore_bera_history_and_trends_parity() -> None:
+    """Verify Node bra_updater rolling 14-day Firestore history, pruning, and exact Python trend parity."""
+    from pathlib import Path
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[1]
+    js = r"""
+const assert = require("assert");
+const { createBraManager, computeBeraTrendForMassif, mergeDangerHistory } = require("./webapp/bra_updater");
+
+const hist = { "2025-01-10": 2, "2025-01-11": 3, "2025-01-12": 4 };
+const tr = computeBeraTrendForMassif(hist, "2025-01-12", 4);
+assert.strictEqual(tr.bera_trend_1d, 1);
+assert.strictEqual(tr.bera_trend_3d, 1.5);
+assert.strictEqual(tr.bera_max_3d, 4);
+assert.ok(Math.abs(tr.bera_days_ge3_7d - 2 / 3) < 1e-3);
+
+const trGap = computeBeraTrendForMassif(hist, "2025-01-22", 2);
+assert.strictEqual(trGap.bera_trend_1d, 0);
+assert.strictEqual(trGap.bera_trend_3d, 0);
+assert.strictEqual(trGap.bera_max_3d, 2);
+
+const h2 = {};
+mergeDangerHistory(h2, { belledonne: { "2026-12-01": 2, "2026-12-20": 3, "2026-12-27": 2 } }, 14);
+assert.strictEqual(h2.belledonne["2026-12-01"], undefined);
+assert.strictEqual(h2.belledonne["2026-12-20"], 3);
+assert.strictEqual(h2.belledonne["2026-12-27"], 2);
+
+let savedSnap = null;
+const baseMeta = {
+  target_date: "2026-12-27",
+  massifs: [{
+    key: "belledonne", name: "Belledonne", r1: 2, r2: 2, rmax: 2,
+    date: "2026-12-26", date_validite: "2026-12-27T18:00:00",
+    aspects: ["N"], snow72: 5, vw: 4, wind_dir: 270,
+  }],
+};
+(async () => {
+  const m1 = createBraManager(baseMeta, {
+    firestoreEnabled: true,
+    projectId: "test",
+    persistSaveFn: async (s) => { savedSnap = s; },
+    backfillFetchFn: async () => ({ belledonne: { "2026-12-25": 3, "2026-12-26": 3 } }),
+  });
+  const bf = await m1.backfillHistoryIfNeeded({ force: true });
+  assert.strictEqual(bf.backfilled, true);
+  assert.strictEqual(bf.daysStored, 3);
+  assert.strictEqual(savedSnap.dangerHistory.belledonne["2026-12-25"], 3);
+
+  const m2 = createBraManager(baseMeta, {
+    firestoreEnabled: true,
+    projectId: "test",
+    persistLoadFn: async () => savedSnap,
+  });
+  await m2.hydrateFromFirestore();
+  const snap2 = m2.getHistorySnapshot();
+  assert.strictEqual(snap2.daysStored, 3);
+  assert.strictEqual(snap2.trends.belledonne.bera_trend_1d, -1);
+  assert.strictEqual(snap2.trends.belledonne.bera_max_3d, 3);
+  console.log("OK");
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+    proc = subprocess.run(["node", "-e", js], cwd=str(repo_root), capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, f"Node test failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "OK" in proc.stdout
+
+

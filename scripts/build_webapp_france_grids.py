@@ -27,7 +27,14 @@ import torch
 from nivodiff.data.bera import fetch_bera_day, parse_bera_xml
 from nivodiff.data.bera_text import (
     build_live_bera_text7_for_pixels,
+    compute_bera_trend_from_history_map,
+    fetch_live_bera_history_from_api,
     parse_bera_text_signals,
+)
+from nivodiff.data.snowpack_dynamics import (
+    SNOWPACK_DYNAMICS_ALL_COLS,
+    load_latest_live_dynamics,
+    select_dynamics_cols,
 )
 from nivodiff.data.massif_polygons import rasterize_massif_grid
 from nivodiff.data.massifs import ALL_FRANCE_MASSIFS, ASPECTS_8
@@ -885,6 +892,7 @@ def build_region_grid(
     force_rebuild: bool = False,
     all_kin: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
     niv_states: Optional[Dict[str, MassifNivoseMorningState]] = None,
+    all_dyn: Optional[Dict[str, Dict[Tuple[int, str], np.ndarray]]] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     lat_min, lat_max, lon_min, lon_max = cfg["bounds"]
@@ -1047,6 +1055,24 @@ def build_region_grid(
         if getattr(bundle, "bera_tfidf_scorer", None) is not None
         else 0.0
     )
+    d3_bera_trends = np.array([1.0, 1.0, 3.0, 0.5], dtype=np.float32)
+    _d3_dyn_map = {
+        "sp_d_sk38_1d": 0.4,
+        "sp_d_sk38_3d": 0.6,
+        "sp_d_sn38_3d": 0.6,
+        "sp_d_rc_3d": 0.4,
+        "sp_sk38_max_3d": 1.2,
+        "sp_d_hs_1d": 0.15,
+        "sp_d_hs_3d": 0.35,
+        "sp_d_swe_3d": 0.25,
+        "sp_d_rho_top30_3d": -35.0,
+        "sp_days_since_load": 0.0,
+        "sp_tg_mean_7d": 8.0,
+        "sp_d_pwl_thick_7d": 0.05,
+        "sp_d_lwc_3d": 0.0,
+    }
+    dyn_cols_bundle = tuple(getattr(bundle, "snowpack_dynamics_cols", ()) or ())
+    d3_dyn_vec = np.array([_d3_dyn_map.get(c, 0.0) for c in dyn_cols_bundle], dtype=np.float32)
 
     def _pick_station(mapping: Dict[Tuple[int, str], Any], se: int, a4: str) -> Any:
         if not mapping:
@@ -1204,6 +1230,27 @@ def build_region_grid(
                     sig_j = d3_bera_signals if is_d3 else mm["bera_signals"]
                     tf_j = d3_bera_tfidf if is_d3 else float(mm["bera_tfidf"])
                     X_btxt_c[j] = build_live_bera_text7_for_pixels(sig_j, tf_j, np.array([z_c[i]], dtype=np.float32))[0]
+            X_btrd_c = None
+            if bool(getattr(bundle, "uses_bera_trends", False)):
+                X_btrd_c = np.zeros((ml, 4), dtype=np.float32)
+                for j, i in enumerate(sub_idx):
+                    mk = ALL_MASSIF_KEYS[int(midx_c[i])]
+                    X_btrd_c[j] = d3_bera_trends if is_d3 else m_meta[mk]["bera_trends"]
+            X_dyn_c = None
+            if bool(getattr(bundle, "uses_snowpack_dynamics", False)) and len(dyn_cols_bundle) > 0:
+                X_dyn_c = np.zeros((ml, len(dyn_cols_bundle)), dtype=np.float32)
+                for j, i in enumerate(sub_idx):
+                    if is_d3:
+                        X_dyn_c[j] = d3_dyn_vec
+                    else:
+                        mk = ALL_MASSIF_KEYS[int(midx_c[i])]
+                        pmap = all_profs[mk]
+                        avail_e = sorted({int(e) for (e, _) in pmap.keys()}) or [2100, 2500]
+                        se = nearest_massif_elevation_m(mk, float(z_c[i]), available=avail_e)
+                        a4 = ASPECT_TO_4[azimuth_to_aspect_8(float(asp_c[i]))]
+                        bd = _pick_station((all_dyn or {}).get(mk, {}), se, a4)
+                        if bd is not None:
+                            X_dyn_c[j] = select_dynamics_cols(bd, dyn_cols_bundle)
             out = bundle.predict_grid(
                 profiles=profs_k,
                 slopes=slopes_eff_c[sub_idx],
@@ -1217,6 +1264,8 @@ def build_region_grid(
                 X_kin_raw=X_kin,
                 X_nivose_raw=X_niv_c,
                 X_bera_text_raw=X_btxt_c,
+                X_sp_dynamics_raw=X_dyn_c,
+                X_bera_trends_raw=X_btrd_c,
             )
             p9[sub_idx] = out["p_b9_emp"]
             trig = out["pred_b4"].trigger
@@ -1304,7 +1353,10 @@ def build_region_grid(
         uses_kin = bool(getattr(bundle, "uses_surface_kinematics", False))
         uses_weac3 = bool(getattr(bundle, "uses_weac3", False))
         uses_nivose_ri = bool(getattr(bundle, "uses_nivose_ri", False))
+        uses_sp_dyn = bool(getattr(bundle, "uses_snowpack_dynamics", False)) and len(dyn_cols_bundle) > 0
+        n_dyn = len(dyn_cols_bundle)
         uses_bera_text = bool(getattr(bundle, "uses_bera_text", False))
+        uses_bera_trends = bool(getattr(bundle, "uses_bera_trends", False))
         use_richter = bool(getattr(bundle, "uses_richter_in_analytical", False))
         scaler_dim = len(bundle.scaler_mean) if bundle.scaler_mean is not None else 15
         n_features_gbdt = int(getattr(bundle.b9_gbdt, "n_features_in_", 0))
@@ -1384,6 +1436,10 @@ def build_region_grid(
                 tf_m = d3_bera_tfidf if is_d3 else float(mm["bera_tfidf"])
                 X_btxt_m = build_live_bera_text7_for_pixels(sig_m, tf_m, zm)
                 X_bera_m = np.hstack([X_bera_m, X_btxt_m]).astype(np.float32)
+            if uses_bera_trends:
+                tr_vec = d3_bera_trends if is_d3 else mm["bera_trends"]
+                X_btrd_m = np.broadcast_to(tr_vec, (M, 4)).astype(np.float32)
+                X_bera_m = np.hstack([X_bera_m, X_btrd_m]).astype(np.float32)
 
             X_niv_m = (
                 eval_nivose_ri_pixels((niv_states or {}).get(mk), zm, slm, leem, is_d3=is_d3)
@@ -1403,6 +1459,7 @@ def build_region_grid(
             pmap = all_profs[mk]
             smap = all_stab.get(mk, {})
             kmap = (all_kin or {}).get(mk, {})
+            dmap = (all_dyn or {}).get(mk, {})
             drifts_a = np.full(n_lut, drift_i, dtype=np.float32)
             sn72s_a = np.full(n_lut, sn72_i, dtype=np.float32)
 
@@ -1421,6 +1478,14 @@ def build_region_grid(
                     base_p = _pick_station(pmap, se, a4)
                     base_nat = _pick_station(smap, se, a4)
                     base_kin = _pick_station(kmap, se, a4)
+                    base_dyn = _pick_station(dmap, se, a4) if uses_sp_dyn else None
+                    if uses_sp_dyn:
+                        if is_d3:
+                            dyn_vec = d3_dyn_vec
+                        elif base_dyn is not None:
+                            dyn_vec = select_dynamics_cols(base_dyn, dyn_cols_bundle)
+                        else:
+                            dyn_vec = np.zeros(n_dyn, dtype=np.float32)
 
                     # Build 7x7x5 physics LUT for this virtual station
                     lut_parts: List[np.ndarray] = []
@@ -1537,6 +1602,8 @@ def build_region_grid(
                             parts.append(xw_c)
                         if uses_nivose_ri and X_niv_m is not None:
                             parts.append(X_niv_m[sc])
+                        if uses_sp_dyn:
+                            parts.append(np.broadcast_to(dyn_vec, (nc, n_dyn)))
 
                         n_hyb = sum(p.shape[1] for p in parts)
                         n_need = (n_features_gbdt - n_hyb) if n_features_gbdt > 0 else 5
@@ -1823,6 +1890,24 @@ def main() -> None:
             all_kin[mk] = all_kin[nearest]
     print(f"  Loaded live SNOWPACK kinematics for {len(non_empty_k)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
 
+    all_dyn: Dict[str, Dict[Tuple[int, str], np.ndarray]] = {
+        mk: load_latest_live_dynamics(sp_dir, mk) for mk in ALL_MASSIF_KEYS
+    }
+    non_empty_d = [k for k, v in all_dyn.items() if v]
+    for mk in ALL_MASSIF_KEYS:
+        if not all_dyn.get(mk) and non_empty_d:
+            c0 = ALL_FRANCE_MASSIFS[mk]
+            nearest = min(
+                non_empty_d,
+                key=lambda k: (ALL_FRANCE_MASSIFS[k].lat_center - c0.lat_center) ** 2
+                + (ALL_FRANCE_MASSIFS[k].lon_center - c0.lon_center) ** 2,
+            )
+            all_dyn[mk] = all_dyn[nearest]
+    print(f"  Loaded live SNOWPACK temporal dynamics for {len(non_empty_d)}/{len(ALL_MASSIF_KEYS)} massifs", flush=True)
+
+    bera_hist_all = fetch_live_bera_history_from_api()
+    print(f"  Fetched Firestore BERA rolling history for {len(bera_hist_all)}/36 massifs", flush=True)
+
     m_meta: Dict[str, Dict[str, Any]] = {}
     for mk in ALL_MASSIF_KEYS:
         cfg = ALL_FRANCE_MASSIFS[mk]
@@ -1855,6 +1940,12 @@ def main() -> None:
             if getattr(bundle, "bera_tfidf_scorer", None) is not None
             else 0.0
         )
+        valid_ymd_m = (b.get("date_validite") or "")[:10] or b.get("date", "") or target_day.isoformat()
+        rmax_m_val = int(b.get("rmax", 2))
+        bera_trd = np.asarray(
+            compute_bera_trend_from_history_map(bera_hist_all.get(mk), valid_ymd_m, rmax_m_val),
+            dtype=np.float32,
+        )
         m_meta[mk] = {
             "key": mk,
             "name": cfg.name,
@@ -1864,7 +1955,7 @@ def main() -> None:
             "lon": round(cfg.lon_center, 4),
             "r1": int(b.get("r1", 2)),
             "r2": int(b.get("r2", 2)),
-            "rmax": int(b.get("rmax", 2)),
+            "rmax": rmax_m_val,
             "r1_init": b.get("r1_init"),
             "evol1": b.get("evol1"),
             "r2_init": b.get("r2_init"),
@@ -1883,6 +1974,7 @@ def main() -> None:
             "sat2": sat2_val,
             "bera_signals": bera_sig,
             "bera_tfidf": bera_tf,
+            "bera_trends": bera_trd,
             "meteo": met,
         }
 
@@ -1899,6 +1991,7 @@ def main() -> None:
             force_rebuild=args.force,
             all_kin=all_kin,
             niv_states=niv_states,
+            all_dyn=all_dyn,
         )
         rm["fy"] = int(rcfg["fy"])
         rm["fx"] = int(rcfg["fx"])
@@ -1924,6 +2017,8 @@ def main() -> None:
         "model_version": calib.get("version", default_ver),
         "runout_model": "voellmy_salm_60m",
         "bera_text_features": bool(getattr(bundle, "uses_bera_text", False)),
+        "bera_trends_features": bool(getattr(bundle, "uses_bera_trends", False)),
+        "snowpack_dynamics_features": list(getattr(bundle, "snowpack_dynamics_cols", ()) or ()),
         "target_date": latest_date,
         "snowpack_date": snowpack_date,
         "built_at_utc": built_at_utc,

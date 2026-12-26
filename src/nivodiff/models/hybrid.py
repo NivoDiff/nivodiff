@@ -174,7 +174,10 @@ class HybridLiveBundle:
     uses_weac3: bool = False
     uses_nivose_ri: bool = False
     uses_richter_in_analytical: bool = False
+    uses_snowpack_dynamics: bool = False
+    snowpack_dynamics_cols: Tuple[str, ...] = ()
     uses_bera_text: bool = False
+    uses_bera_trends: bool = False
     bera_text_cols: Tuple[str, ...] = ()
     bera_tfidf_scorer: Optional[Any] = None
     b1_scaler: Optional[Any] = None
@@ -234,6 +237,8 @@ class HybridLiveBundle:
         X_kin_raw: Optional[np.ndarray] = None,
         X_nivose_raw: Optional[np.ndarray] = None,
         X_bera_text_raw: Optional[np.ndarray] = None,
+        X_sp_dynamics_raw: Optional[np.ndarray] = None,
+        X_bera_trends_raw: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """Run differentiable physics + hybrid models + empirical probabilities on a slope grid."""
         batch = collate_profiles(profiles)
@@ -284,6 +289,12 @@ class HybridLiveBundle:
                     parts.append(np.asarray(X_nivose_raw, dtype=np.float32))
                 else:
                     parts.append(np.zeros((len(profiles), 8), dtype=np.float32))
+            if self.uses_snowpack_dynamics:
+                n_dyn = len(self.snowpack_dynamics_cols) or 6
+                if X_sp_dynamics_raw is not None:
+                    parts.append(np.asarray(X_sp_dynamics_raw, dtype=np.float32)[:, :n_dyn])
+                else:
+                    parts.append(np.zeros((len(profiles), n_dyn), dtype=np.float32))
             X_hyb = np.hstack(parts).astype(np.float32)
 
         if self.b8_gbdt is not None and X_hyb is not None:
@@ -308,8 +319,10 @@ class HybridLiveBundle:
                     pad5 = np.column_stack([xb_all[:, 0], np.zeros(len(xb_all), dtype=np.float32)])
                     xb_all = np.hstack([xb_all, pad5[:, : 5 - xb_all.shape[1]]])
                 xb_all = np.hstack([xb_all[:, :5], np.asarray(X_bera_text_raw, dtype=np.float32)])
+            if self.uses_bera_trends and X_bera_trends_raw is not None:
+                xb_all = np.hstack([xb_all, np.asarray(X_bera_trends_raw, dtype=np.float32)])
             if xb_all.shape[1] < n_need:
-                # Backward-compatible pad for legacy 3- or 5-column callers
+                # Backward-compatible pad for legacy callers
                 if xb_all.shape[1] < 5:
                     pad5 = np.column_stack([xb_all[:, 0], np.zeros(len(xb_all), dtype=np.float32)])
                     xb_all = np.hstack([xb_all, pad5[:, : min(5, n_need) - xb_all.shape[1]]])

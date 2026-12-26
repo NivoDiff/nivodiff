@@ -35,10 +35,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
+from typing import Optional
+
 from nivodiff.data.bera_text import (
     BERA_TEXT7_COLS,
     BERA_TEXT_SCALAR_COLS,
     BERA_TOP6_TEXT_COLS,
+    BERA_TREND_COLS,
     build_bera_enriched_table,
     build_bera_text_doc,
     extract_bera_text_features_for_df,
@@ -46,8 +49,15 @@ from nivodiff.data.bera_text import (
     get_bera_stop_words,
 )
 from nivodiff.data.massifs import ALL_FRANCE_MASSIFS, ASPECT_TO_DEG
+from nivodiff.data.terrain import azimuth_to_aspect_8
+from nivodiff.live.forecaster import ASPECT_TO_4
 from nivodiff.data.safran_lite import NIVOSE_RI_COLS, SafranLiteOI
-from nivodiff.data.snowpack_runner import SnowpackArchive
+from nivodiff.data.snowpack_dynamics import (
+    SNOWPACK_DYNAMICS_PROD_COLS,
+    extract_snowpack_dynamics_matrix,
+    select_dynamics_cols,
+)
+from nivodiff.data.snowpack_runner import SnowpackArchive, nearest_massif_elevation_m
 from nivodiff.eval.calibration import PlattCalibrator, calibration_diagnostics
 from nivodiff.eval.pareto import compute_pareto_frontier, leave_one_season_out
 from scipy.sparse import vstack
@@ -133,6 +143,64 @@ def _bera_docs_for_df(df: pd.DataFrame, bera_enr: pd.DataFrame) -> np.ndarray:
     )
 
 
+def _extract_or_load_sp_dynamics(
+    df_c2c: pd.DataFrame,
+    df_st: pd.DataFrame,
+    arch_dir: Path,
+    allowed_elevs: tuple[int, ...],
+    use_fast_cache: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(Xd13_c2c, Xd13_st)` strictly causal 13-feature temporal SNOWPACK dynamics."""
+    dyn_cache = PROC_DIR / "_cache_sp_dynamics_9y.npz"
+    if use_fast_cache and dyn_cache.exists():
+        d_npz = np.load(dyn_cache)
+        xc, xs = d_npz["Xd_c"].astype(np.float32), d_npz["Xd_s"].astype(np.float32)
+        if len(xc) == len(df_c2c) and len(xs) == len(df_st):
+            return xc, xs
+
+    runs_dir = arch_dir / "runs"
+    asp_idx_map = {"N": 1, "E": 2, "S": 3, "W": 4}
+    pro_index: dict[tuple[str, int, str, str], str] = {}
+    for p in runs_dir.glob("*_*m_*/*.pro"):
+        parts = p.parent.name.rsplit("_", 2)
+        if len(parts) != 3:
+            continue
+        mk, e_str, seas = parts[0], parts[1].rstrip("m"), parts[2]
+        if not e_str.isdigit():
+            continue
+        elev = int(e_str)
+        for a4, idx_s in asp_idx_map.items():
+            if f"{elev}{idx_s}_" in p.name or p.name.endswith(f"_{idx_s}.pro"):
+                pro_index[(mk, elev, seas, a4)] = str(p)
+                break
+
+    def _row_paths(df: pd.DataFrame) -> tuple[list[Optional[str]], list[str]]:
+        dc = "date_start" if "date_start" in df.columns else "date"
+        dates_iso = pd.to_datetime(df[dc]).dt.strftime("%Y-%m-%d").tolist()
+        asps_deg = _aspect_deg_from_df(df)
+        elevs_m = _elev_from_df(df)
+        paths: list[Optional[str]] = []
+        for mk, seas, z_v, a_deg in zip(
+            df["massif"].astype(str),
+            df["season"].astype(str),
+            elevs_m,
+            asps_deg,
+        ):
+            se = nearest_massif_elevation_m(mk, float(z_v), available=allowed_elevs)
+            a4 = ASPECT_TO_4[azimuth_to_aspect_8(float(a_deg))]
+            pp = pro_index.get((mk, se, seas, a4)) or pro_index.get((mk, se, seas, "N"))
+            paths.append(pp)
+        return paths, dates_iso
+
+    pc, dc_list = _row_paths(df_c2c)
+    ps, ds_list = _row_paths(df_st)
+    all_mat = extract_snowpack_dynamics_matrix(pc + ps, dc_list + ds_list, max_workers=4)
+    xc = all_mat[: len(df_c2c)].astype(np.float32)
+    xs = all_mat[len(df_c2c) :].astype(np.float32)
+    np.savez_compressed(dyn_cache, Xd_c=xc, Xd_s=xs)
+    return xc, xs
+
+
 def _run_two_head_cv_with_tfidf(
     df_c: pd.DataFrame,
     X_c: np.ndarray,
@@ -147,8 +215,13 @@ def _run_two_head_cv_with_tfidf(
     split_fn,
     stop_words: list[str],
     w_st: float = WEIGHT_SKITOUR,
+    X_post_c: Optional[np.ndarray] = None,
+    X_post_s: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Strictly zero-leakage two-head CV with nested confounder-free TF-IDF inside every fold."""
+    """Strictly zero-leakage two-head CV with nested confounder-free TF-IDF inside every fold.
+
+    Feature order matches HybridLiveBundle.predict_grid: `[X_pre, tfidf_score, X_post]`.
+    """
     df_all = pd.concat(
         [df_c[["season", "massif", "mountain"]], df_s[["season", "massif", "mountain"]]],
         ignore_index=True,
@@ -158,6 +231,11 @@ def _run_two_head_cv_with_tfidf(
     oof_s = np.full(len(df_s), np.nan, dtype=np.float64)
     pr_c = _logit_scalar(float(y_c.mean()))
     pr_s = _logit_scalar(float(y_s.mean()))
+
+    def _assemble(X_pre: np.ndarray, tf_sc: np.ndarray, X_post: Optional[np.ndarray], idx: np.ndarray) -> np.ndarray:
+        if X_post is not None and X_post.shape[1] > 0:
+            return np.column_stack([X_pre[idx], tf_sc, X_post[idx]])
+        return np.column_stack([X_pre[idx], tf_sc])
 
     for _, tr_all, te_all in split_fn(df_all):
         tr_c = tr_all[tr_all < n_c]
@@ -194,16 +272,16 @@ def _run_two_head_cv_with_tfidf(
             if np.any(ms_va):
                 sub_s[ms_va] = lr_sub.decision_function(M_s[ms_va]).astype(np.float32)
 
-        clf_c = _make_v3_gbdt_bra().fit(np.column_stack([X_c[tr_c], sub_c]), y_c[tr_c], sample_weight=sw_c[tr_c])
-        clf_s = _make_st_gbdt().fit(np.column_stack([X_s[tr_s], sub_s]), y_s[tr_s], sample_weight=sw_s[tr_s])
+        clf_c = _make_v3_gbdt_bra().fit(_assemble(X_c, sub_c, X_post_c, tr_c), y_c[tr_c], sample_weight=sw_c[tr_c])
+        clf_s = _make_st_gbdt().fit(_assemble(X_s, sub_s, X_post_s, tr_s), y_s[tr_s], sample_weight=sw_s[tr_s])
 
         if len(te_c):
-            Xc_te = np.column_stack([X_c[te_c], te_c_sc])
+            Xc_te = _assemble(X_c, te_c_sc, X_post_c, te_c)
             lc = _prob_to_logit(clf_c.predict_proba(Xc_te)[:, 1]) - pr_c
             ls = _prob_to_logit(clf_s.predict_proba(Xc_te)[:, 1]) - pr_s
             oof_c[te_c] = 1.0 / (1.0 + np.exp(-((1.0 - w_st) * lc + w_st * ls + pr_c)))
         if len(te_s):
-            Xs_te = np.column_stack([X_s[te_s], te_s_sc])
+            Xs_te = _assemble(X_s, te_s_sc, X_post_s, te_s)
             lc_s = _prob_to_logit(clf_c.predict_proba(Xs_te)[:, 1]) - pr_c
             ls_s = _prob_to_logit(clf_s.predict_proba(Xs_te)[:, 1]) - pr_s
             oof_s[te_s] = 1.0 / (1.0 + np.exp(-((1.0 - w_st) * lc_s + w_st * ls_s + pr_s)))
@@ -225,6 +303,16 @@ def main() -> None:
         help="Disable 7-feature BERA full-text + confounder-free TF-IDF block (legacy 64-feature mode)",
     )
     ap.add_argument(
+        "--no-snowpack-dynamics",
+        action="store_true",
+        help="Disable causal 72h SNOWPACK fracture-mechanics dynamics (sp_d_sn38_3d, sp_d_rc_3d)",
+    )
+    ap.add_argument(
+        "--no-bera-trends",
+        action="store_true",
+        help="Disable 4-feature causal rolling BERA danger trends (trend_1d, trend_3d, max_3d, days_ge3_7d)",
+    )
+    ap.add_argument(
         "--reuse-aligned-cache",
         action="store_true",
         help="Reuse pre-aligned 3-band feature cache & 0%-BERA physics core if present (identical inputs)",
@@ -232,6 +320,9 @@ def main() -> None:
     args = ap.parse_args()
     use_3band = args.bands == "3band"
     use_bera_text = not bool(args.no_bera_text)
+    use_snowpack_dynamics = not bool(args.no_snowpack_dynamics)
+    use_bera_trends = not bool(args.no_bera_trends)
+    dyn_cols = SNOWPACK_DYNAMICS_PROD_COLS if use_snowpack_dynamics else ()
     arch_dir = V5_4B_ARCHIVE_DIR if use_3band else V5C_ARCHIVE_DIR
     ckpt_out = CKPT_V5E_3B_PATH if use_3band else CKPT_V5E_PATH
     report_out = REPORT_V5E_3B_PATH if use_3band else REPORT_V5E_PATH
@@ -240,7 +331,8 @@ def main() -> None:
     t0 = time.perf_counter()
     print(
         f"=== Training & Calibrating NivoDiff v5e ({args.bands} {allowed_elevs}, "
-        f"SAFRAN-lite + 27 Nivôses, bera_text={use_bera_text}, w_st={WEIGHT_SKITOUR:.2f}) ===",
+        f"SAFRAN-lite + 27 Nivôses, sp_dyn={list(dyn_cols)}, bera_text={use_bera_text}, "
+        f"bera_trends={use_bera_trends}, w_st={WEIGHT_SKITOUR:.2f}) ===",
         flush=True,
     )
 
@@ -318,37 +410,53 @@ def main() -> None:
         Xn_st = oi_eng.compute_nivose_ri_for_dataframe(df_st)
 
         # Exact HybridLiveBundle feature layout:
-        #   B8 (0% BERA, 59 cols) = [X_51, X_niv_ri(8)]
-        #   B9 (+BERA,   64 cols) = [X_51, X_niv_ri(8), X_bera(5)]
-        #   B9 (+BERA+Text, 71 cols) = [X_51, X_niv_ri(8), X_bera(5), X_top6(6), bera_tfidf(1)]
+        #   B8 (0% BERA, 59+k cols) = [X_51, X_niv_ri(8), X_sp_dyn(k)]
+        #   B9 (+BERA,   77 cols)   = [X_51, X_niv_ri(8), X_sp_dyn(k), X_bera(5), X_top6(6), bera_tfidf(1), X_bera_trends(4)]
         X0_c2c = np.hstack([X51_c2c, Xn_c2c]).astype(np.float32)
-        Xb_c2c = np.hstack([X0_c2c, Xb5_c2c]).astype(np.float32)
         X0_st = np.hstack([X51_st, Xn_st]).astype(np.float32)
-        Xb_st = np.hstack([X0_st, Xb5_st]).astype(np.float32)
-        assert X0_c2c.shape[1] == 59 and Xb_c2c.shape[1] == 64
-        assert X0_st.shape[1] == 59 and Xb_st.shape[1] == 64
+        assert X0_c2c.shape[1] == 59 and X0_st.shape[1] == 59
         sw_c2c = _slope_exposure_weights(y_c2c, sl_c2c)
         sw_st = _slope_exposure_weights(y_st, sl_st)
 
+    if use_snowpack_dynamics and dyn_cols:
+        Xd13_c, Xd13_s = _extract_or_load_sp_dynamics(df_c2c, df_st, arch_dir, allowed_elevs, use_fast_cache)
+        Xdyn_c = select_dynamics_cols(Xd13_c, dyn_cols)
+        Xdyn_s = select_dynamics_cols(Xd13_s, dyn_cols)
+        X0_c2c = np.hstack([X0_c2c, Xdyn_c]).astype(np.float32)
+        X0_st = np.hstack([X0_st, Xdyn_s]).astype(np.float32)
+
+    Xb_c2c = np.hstack([X0_c2c, Xb5_c2c]).astype(np.float32)
+    Xb_st = np.hstack([X0_st, Xb5_st]).astype(np.float32)
+
     docs_c2c: Optional[np.ndarray] = None
     docs_st: Optional[np.ndarray] = None
+    Xtrd_c: Optional[np.ndarray] = None
+    Xtrd_s: Optional[np.ndarray] = None
     stop_words = list(get_bera_stop_words())
-    if use_bera_text:
+    if use_bera_text or use_bera_trends:
         bera_raw = pd.read_parquet(PROC_DIR / "bera_france_2016_2025_full.parquet")
         bera_enr = build_bera_enriched_table(bera_raw)
-        Xtxt_c, _ = extract_bera_text_features_for_df(
+        Xtxt_c, Xtrd_c_all = extract_bera_text_features_for_df(
             df_c2c, bera_enr, Xb5_c2c[:, 1], _aspect_deg_from_df(df_c2c), _elev_from_df(df_c2c)
         )
-        Xtxt_s, _ = extract_bera_text_features_for_df(
+        Xtxt_s, Xtrd_s_all = extract_bera_text_features_for_df(
             df_st, bera_enr, Xb5_st[:, 1], _aspect_deg_from_df(df_st), _elev_from_df(df_st)
         )
-        t_idx = {c: i for i, c in enumerate(BERA_TEXT_SCALAR_COLS)}
-        top6_idx = [t_idx[c] for c in BERA_TOP6_TEXT_COLS]
-        Xb_c2c_pre = np.hstack([Xb_c2c, Xtxt_c[:, top6_idx]]).astype(np.float32)  # 70 cols (+1 nested TF-IDF -> 71)
-        Xb_st_pre = np.hstack([Xb_st, Xtxt_s[:, top6_idx]]).astype(np.float32)
-        docs_c2c = _bera_docs_for_df(df_c2c, bera_enr)
-        docs_st = _bera_docs_for_df(df_st, bera_enr)
-        n_feat_bra = Xb_c2c_pre.shape[1] + 1
+        if use_bera_trends:
+            Xtrd_c = Xtrd_c_all.astype(np.float32)
+            Xtrd_s = Xtrd_s_all.astype(np.float32)
+        if use_bera_text:
+            t_idx = {c: i for i, c in enumerate(BERA_TEXT_SCALAR_COLS)}
+            top6_idx = [t_idx[c] for c in BERA_TOP6_TEXT_COLS]
+            Xb_c2c_pre = np.hstack([Xb_c2c, Xtxt_c[:, top6_idx]]).astype(np.float32)
+            Xb_st_pre = np.hstack([Xb_st, Xtxt_s[:, top6_idx]]).astype(np.float32)
+            docs_c2c = _bera_docs_for_df(df_c2c, bera_enr)
+            docs_st = _bera_docs_for_df(df_st, bera_enr)
+            n_feat_bra = Xb_c2c_pre.shape[1] + 1 + (Xtrd_c.shape[1] if Xtrd_c is not None else 0)
+        else:
+            Xb_c2c_pre = np.hstack([Xb_c2c, Xtrd_c]).astype(np.float32) if Xtrd_c is not None else Xb_c2c
+            Xb_st_pre = np.hstack([Xb_st, Xtrd_s]).astype(np.float32) if Xtrd_s is not None else Xb_st
+            n_feat_bra = Xb_c2c_pre.shape[1]
     else:
         Xb_c2c_pre = Xb_c2c
         Xb_st_pre = Xb_st
@@ -358,7 +466,7 @@ def main() -> None:
         f"  C2C Task B: n={len(y_c2c)} (pos={y_c2c.sum()}) | "
         f"Skitour Task B dedup: n={len(y_st)} (pos={y_st.sum()}) | "
         f"Total: n={len(y_c2c)+len(y_st)} (pos={y_c2c.sum()+y_st.sum()}) | "
-        f"features=59/{n_feat_bra}",
+        f"features={X0_c2c.shape[1]}/{n_feat_bra}",
         flush=True,
     )
 
@@ -372,18 +480,21 @@ def main() -> None:
 
     if use_bera_text and docs_c2c is not None and docs_st is not None:
         oof_1b_b_c, oof_1b_b_s = _run_two_head_cv_with_tfidf(
-            df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, docs_c2c, df_st, Xb_st_pre, y_st, sw_st, docs_st, _loso, stop_words
+            df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, docs_c2c, df_st, Xb_st_pre, y_st, sw_st, docs_st,
+            _loso, stop_words, X_post_c=Xtrd_c, X_post_s=Xtrd_s,
         )
         oof_2a_b_c, oof_2a_b_s = _run_two_head_cv_with_tfidf(
-            df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, docs_c2c, df_st, Xb_st_pre, y_st, sw_st, docs_st, make_geographic_cluster_splits, stop_words
+            df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, docs_c2c, df_st, Xb_st_pre, y_st, sw_st, docs_st,
+            make_geographic_cluster_splits, stop_words, X_post_c=Xtrd_c, X_post_s=Xtrd_s,
         )
         oof_2b_b_c, oof_2b_b_s = _run_two_head_cv_with_tfidf(
-            df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, docs_c2c, df_st, Xb_st_pre, y_st, sw_st, docs_st, make_range_splits, stop_words
+            df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, docs_c2c, df_st, Xb_st_pre, y_st, sw_st, docs_st,
+            make_range_splits, stop_words, X_post_c=Xtrd_c, X_post_s=Xtrd_s,
         )
     else:
-        oof_1b_b_c, oof_1b_b_s = _run_two_head_cv(df_c2c, Xb_c2c, y_c2c, sw_c2c, df_st, Xb_st, y_st, sw_st, _loso, _make_v3_gbdt_bra)
-        oof_2a_b_c, oof_2a_b_s = _run_two_head_cv(df_c2c, Xb_c2c, y_c2c, sw_c2c, df_st, Xb_st, y_st, sw_st, make_geographic_cluster_splits, _make_v3_gbdt_bra)
-        oof_2b_b_c, oof_2b_b_s = _run_two_head_cv(df_c2c, Xb_c2c, y_c2c, sw_c2c, df_st, Xb_st, y_st, sw_st, make_range_splits, _make_v3_gbdt_bra)
+        oof_1b_b_c, oof_1b_b_s = _run_two_head_cv(df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, df_st, Xb_st_pre, y_st, sw_st, _loso, _make_v3_gbdt_bra)
+        oof_2a_b_c, oof_2a_b_s = _run_two_head_cv(df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, df_st, Xb_st_pre, y_st, sw_st, make_geographic_cluster_splits, _make_v3_gbdt_bra)
+        oof_2b_b_c, oof_2b_b_s = _run_two_head_cv(df_c2c, Xb_c2c_pre, y_c2c, sw_c2c, df_st, Xb_st_pre, y_st, sw_st, make_range_splits, _make_v3_gbdt_bra)
 
     for arr_name, arr in (
         ("LOSO 0% C2C", oof_1b_0_c),
@@ -454,11 +565,17 @@ def main() -> None:
             lr_b = LogisticRegression(C=0.10, max_iter=200).fit(M_sub, y_sub)
             oof_tf_c[mc_va] = lr_b.decision_function(M_c_all[mc_va]).astype(np.float32)
             oof_tf_s[ms_va] = lr_b.decision_function(M_s_all[ms_va]).astype(np.float32)
-        Xb_c2c_final = np.column_stack([Xb_c2c_pre, oof_tf_c]).astype(np.float32)
-        Xb_st_final = np.column_stack([Xb_st_pre, oof_tf_s]).astype(np.float32)
+        if Xtrd_c is not None and Xtrd_s is not None:
+            Xb_c2c_final = np.column_stack([Xb_c2c_pre, oof_tf_c, Xtrd_c]).astype(np.float32)
+            Xb_st_final = np.column_stack([Xb_st_pre, oof_tf_s, Xtrd_s]).astype(np.float32)
+        else:
+            Xb_c2c_final = np.column_stack([Xb_c2c_pre, oof_tf_c]).astype(np.float32)
+            Xb_st_final = np.column_stack([Xb_st_pre, oof_tf_s]).astype(np.float32)
     else:
-        Xb_c2c_final = Xb_c2c
-        Xb_st_final = Xb_st
+        Xb_c2c_final = Xb_c2c_pre
+        Xb_st_final = Xb_st_pre
+
+    assert Xb_c2c_final.shape[1] == n_feat_bra and Xb_st_final.shape[1] == n_feat_bra
 
     b8_gbdt = _make_v3_gbdt_0pct().fit(X0_c2c, y_c2c, sample_weight=sw_c2c)
     b9_gbdt = _make_v3_gbdt_bra().fit(Xb_c2c_final, y_c2c, sample_weight=sw_c2c)
@@ -490,21 +607,27 @@ def main() -> None:
     b1_lr = _make_logreg(alpha=1.0).fit(b1_sc.transform(Xb5_c2c), y_c2c)
 
     print("[5/5] Saving calibrated checkpoint & empirical report...", flush=True)
+    extras = []
+    if use_snowpack_dynamics:
+        extras.append("SP dynamics")
+    if use_bera_text:
+        extras.append("BERA text")
+    if use_bera_trends:
+        extras.append("BERA trends")
+    extra_s = (" + " + " + ".join(extras)) if extras else ""
     ver_label = (
-        "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses, 2100/2500/3000 m + BERA text)"
-        if (use_3band and use_bera_text)
-        else (
-            "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses, 2100/2500/3000 m)"
-            if use_3band
-            else "NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses)"
-        )
+        f"NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses, 2100/2500/3000 m{extra_s})"
+        if use_3band
+        else f"NivoDiff v5e (SAFRAN-lite ERA5/AROME + 27 Nivôses{extra_s})"
     )
     report = {
         "version": ver_label,
         "forcing": "Open-Meteo ERA5-Seamless / AROME + 27 Météo-France Nivôses (0% NASA POWER)",
         "elevations_m": list(allowed_elevs),
         "nivose_ri_features": list(NIVOSE_RI_COLS),
+        "snowpack_dynamics_features": list(dyn_cols),
         "bera_text_features": list(BERA_TEXT7_COLS) if use_bera_text else [],
+        "bera_trend_features": list(BERA_TREND_COLS) if use_bera_trends else [],
         "n_features_0pct": int(X0_c2c.shape[1]),
         "n_features_bra": int(Xb_c2c_final.shape[1]),
         "n_eval_c2c": int(len(y_c2c)),
@@ -547,9 +670,17 @@ def main() -> None:
     }
     report_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
+    ver_tag = "v5e_3band" if use_3band else "v5e"
+    if use_snowpack_dynamics:
+        ver_tag += "_spdyn"
+    if use_bera_text:
+        ver_tag += "_beratext"
+    if use_bera_trends:
+        ver_tag += "_beratrends"
+
     torch.save(
         {
-            "version": ("v5e_3band_beratext" if use_bera_text else "v5e_3band") if use_3band else "v5e",
+            "version": ver_tag,
             "elevations_m": list(allowed_elevs),
             "calib_report": report,
             "model_state": model_state,
@@ -578,8 +709,12 @@ def main() -> None:
             "uses_weac3": True,
             "uses_nivose_ri": True,
             "uses_richter_in_analytical": False,
+            "uses_snowpack_dynamics": use_snowpack_dynamics,
+            "snowpack_dynamics_cols": list(dyn_cols),
             "uses_bera_text": use_bera_text,
+            "uses_bera_trends": use_bera_trends,
             "bera_text_cols": list(BERA_TEXT7_COLS) if use_bera_text else [],
+            "bera_trend_cols": list(BERA_TREND_COLS) if use_bera_trends else [],
             "bera_tfidf_scorer": bera_tfidf_dict,
             "nivose_ri_cols": list(NIVOSE_RI_COLS),
             "b1_scaler": b1_sc,

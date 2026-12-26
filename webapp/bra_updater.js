@@ -654,6 +654,202 @@ function isInDailyPublishWindow(now = new Date()) {
   return mins >= 15 * 60 + 45 && mins <= 19 * 60;
 }
 
+function ymdToEpochDays(ymd) {
+  if (!ymd || typeof ymd !== "string" || ymd.length < 10) return null;
+  const parts = ymd.slice(0, 10).split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+  return Math.floor(Date.UTC(parts[0], parts[1] - 1, parts[2]) / 86400000);
+}
+
+/**
+ * Merge `(valid_date -> rmax)` entries into `history` and prune dates older than `maxDays`
+ * behind the newest stored date so the Firestore snapshot stays bounded (< 6 KB).
+ */
+function mergeDangerHistory(history, incomingByMassif, maxDays = 14) {
+  if (!incomingByMassif || typeof incomingByMassif !== "object") return history;
+  let newestDay = -Infinity;
+  for (const [mk, entries] of Object.entries(incomingByMassif)) {
+    if (!entries || typeof entries !== "object") continue;
+    if (!history[mk] || typeof history[mk] !== "object") history[mk] = {};
+    for (const [d, rawVal] of Object.entries(entries)) {
+      const ed = ymdToEpochDays(d);
+      const v = toDangerOrNull(rawVal);
+      if (ed === null || v === null) continue;
+      history[mk][d.slice(0, 10)] = v;
+      if (ed > newestDay) newestDay = ed;
+    }
+  }
+  for (const entries of Object.values(history)) {
+    if (!entries || typeof entries !== "object") continue;
+    for (const d of Object.keys(entries)) {
+      const ed = ymdToEpochDays(d);
+      if (ed !== null && ed > newestDay) newestDay = ed;
+    }
+  }
+  if (Number.isFinite(newestDay) && maxDays > 0) {
+    const cutoff = newestDay - maxDays;
+    for (const entries of Object.values(history)) {
+      if (!entries || typeof entries !== "object") continue;
+      for (const d of Object.keys(entries)) {
+        const ed = ymdToEpochDays(d);
+        if (ed === null || ed < cutoff) delete entries[d];
+      }
+    }
+  }
+  return history;
+}
+
+function recordMassifHistory(history, massifs, maxDays = 14) {
+  const incoming = {};
+  for (const m of massifs || []) {
+    if (!m || !m.key) continue;
+    const vd = getMassifValidDate(m);
+    const r = toDangerOrNull(m.rmax ?? Math.max(Number(m.r1 || 0), Number(m.r2 || 0)));
+    if (vd && r !== null) {
+      incoming[m.key] = { [vd]: r };
+    }
+  }
+  return mergeDangerHistory(history, incoming, maxDays);
+}
+
+function countHistoryDays(history) {
+  const uniq = new Set();
+  for (const entries of Object.values(history || {})) {
+    if (!entries || typeof entries !== "object") continue;
+    for (const d of Object.keys(entries)) {
+      if (d && d.length >= 10) uniq.add(d.slice(0, 10));
+    }
+  }
+  return uniq.size;
+}
+
+/**
+ * Compute strictly causal 4-feature BERA danger trends matching `nivodiff.data.bera_text.build_bera_enriched_table`:
+ *   - bera_trend_1d: r(T) - r(T-1d)  (0 if T-1d missing)
+ *   - bera_trend_3d: r(T) - mean(r(T-3d..T-1d))  (0 if none)
+ *   - bera_max_3d: max(r(T-3d..T))
+ *   - bera_days_ge3_7d: fraction of days in [T-6d..T] with r >= 3
+ */
+function computeBeraTrendForMassif(histMap, currentValidDate, currentRmax) {
+  const rCur = toDangerOrNull(currentRmax) ?? 2;
+  const dCur = ymdToEpochDays(currentValidDate);
+  if (dCur === null || !histMap || typeof histMap !== "object") {
+    return {
+      bera_trend_1d: 0,
+      bera_trend_3d: 0,
+      bera_max_3d: rCur,
+      bera_days_ge3_7d: rCur >= 3 ? 1 : 0,
+      history_days: 0,
+    };
+  }
+  let prev1 = null;
+  const prev3 = [];
+  const win3 = [rCur];
+  let ge3 = rCur >= 3 ? 1 : 0;
+  let tot7 = 1;
+  let histCount = 0;
+
+  for (const [dStr, rawVal] of Object.entries(histMap)) {
+    const ed = ymdToEpochDays(dStr);
+    const rv = toDangerOrNull(rawVal);
+    if (ed === null || rv === null) continue;
+    const gap = dCur - ed;
+    if (gap <= 0 || gap > 6) continue;
+    histCount++;
+    if (gap === 1) prev1 = rv;
+    if (gap <= 3) {
+      prev3.push(rv);
+      win3.push(rv);
+    }
+    tot7++;
+    if (rv >= 3) ge3++;
+  }
+
+  const trend1d = prev1 !== null ? rCur - prev1 : 0;
+  const trend3d = prev3.length > 0 ? rCur - prev3.reduce((a, b) => a + b, 0) / prev3.length : 0;
+  const max3d = Math.max(...win3);
+  const daysGe3 = ge3 / Math.max(tot7, 1);
+
+  return {
+    bera_trend_1d: Number(trend1d.toFixed(4)),
+    bera_trend_3d: Number(trend3d.toFixed(4)),
+    bera_max_3d: Number(max3d.toFixed(4)),
+    bera_days_ge3_7d: Number(daysGe3.toFixed(4)),
+    history_days: histCount + 1,
+  };
+}
+
+/**
+ * One-time bootstrap helper: fetch the last `days` calendar days from data.gouv.fr open archive
+ * to populate Firestore's rolling 14-day history on first deploy (never needed once warm).
+ */
+async function fetchHistoryBackfillFromDataGouv(massifKeys, referenceYmd, days = 8) {
+  const out = {};
+  for (let delta = 1; delta <= days; delta++) {
+    const ymd = addDaysYmd(referenceYmd, -delta);
+    const [yyyy, mm, dd] = ymd.split("-");
+    const dirUrl = `${BRA_ARCHIVE_BASE}/${yyyy}/${mm}/${dd}/xml/`;
+    let html = "";
+    try {
+      const resp = await fetchWithTimeout(dirUrl, {}, 10000);
+      if (!resp.ok) continue;
+      html = await resp.text();
+    } catch {
+      continue;
+    }
+    const hrefs = [...html.matchAll(/href="([^"]+\.xml)"/gi)].map((m) => m[1]);
+    if (hrefs.length === 0) continue;
+
+    const toFetch = [];
+    for (const mk of massifKeys) {
+      const spec = MASSIF_SPECS[mk];
+      if (!spec) continue;
+      let bestHref = null;
+      let bestName = "";
+      for (const href of hrefs) {
+        const fname = href.split("/").pop() || "";
+        const norm = normToken(fname.replace(/_\d{8,14}\.xml$/i, ""));
+        if (spec.tokens.some((tok) => norm === normToken(tok))) {
+          if (!bestHref || fname > bestName) {
+            bestHref = href;
+            bestName = fname;
+          }
+        }
+      }
+      if (bestHref) {
+        const fullUrl = bestHref.startsWith("http")
+          ? bestHref
+          : bestHref.startsWith("/")
+            ? `https://files.data.gouv.fr${bestHref}`
+            : `${dirUrl}${bestHref}`;
+        toFetch.push({ mk, fullUrl });
+      }
+    }
+
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(8, toFetch.length) }, async () => {
+      while (cursor < toFetch.length) {
+        const { mk, fullUrl } = toFetch[cursor++];
+        try {
+          const r = await fetchWithTimeout(fullUrl, {}, 10000);
+          if (!r.ok) continue;
+          const parsed = parseBeraXml(await r.text());
+          const vd = getMassifValidDate(parsed);
+          const rm = parsed ? toDangerOrNull(parsed.rmax) : null;
+          if (vd && rm !== null) {
+            if (!out[mk]) out[mk] = {};
+            out[mk][vd] = rm;
+          }
+        } catch {
+          // Ignore transient single-file errors during backfill
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+  return out;
+}
+
 /**
  * Create a live BRA manager bound to the static baseline metadata.
  */
@@ -708,6 +904,8 @@ function createBraManager(baseMeta, opts = {}) {
     hydratePromise: null,
     hydrateSettled: false,
     gridRevisionTag: baseMeta.grid_patch_id || "",
+    dangerHistory: recordMassifHistory({}, baseMassifs, 14),
+    backfillInFlight: null,
   };
 
   let cachedToken = null;
@@ -742,11 +940,13 @@ function createBraManager(baseMeta, opts = {}) {
   }
 
   function buildCacheSnapshot() {
+    recordMassifHistory(state.dangerHistory, state.liveMassifs, 14);
     return {
       savedAtIso: new Date().toISOString(),
       source: state.source,
       lastMeteoMs: state.lastMeteoMs || 0,
       meteoUpdated: Boolean(state.meteoUpdated),
+      dangerHistory: state.dangerHistory,
       massifs: state.liveMassifs.map((m) => ({
         key: m.key,
         r1: m.r1,
@@ -895,6 +1095,7 @@ function createBraManager(baseMeta, opts = {}) {
       return merged;
     });
     state.liveCritSets = state.liveMassifs.map((m) => new Set(m.aspects));
+    recordMassifHistory(state.dangerHistory, state.liveMassifs, 14);
     state.latestBulletinDate = computeRepresentativeBulletinDate(state.liveMassifs);
     state.latestValidDate = computeRepresentativeValidDate(state.liveMassifs);
     if (sourceUsed) state.source = sourceUsed;
@@ -991,6 +1192,9 @@ function createBraManager(baseMeta, opts = {}) {
         }
         if (!snap || !Array.isArray(snap.massifs) || snap.massifs.length === 0) return false;
 
+        if (snap.dangerHistory && typeof snap.dangerHistory === "object") {
+          mergeDangerHistory(state.dangerHistory, snap.dangerHistory, 14);
+        }
         const byKey = {};
         const metByKey = {};
         for (const m of snap.massifs) {
@@ -1244,7 +1448,59 @@ function createBraManager(baseMeta, opts = {}) {
       allUpToDate: cov.allUpToDate,
       laggingMassifs: cov.laggingKeys,
       upToDate: cov.allUpToDate,
+      historyDaysStored: countHistoryDays(state.dangerHistory),
     };
+  }
+
+  function getHistorySnapshot() {
+    recordMassifHistory(state.dangerHistory, state.liveMassifs, 14);
+    const trends = {};
+    for (const m of state.liveMassifs) {
+      const vd = getMassifValidDate(m) || state.latestValidDate || "";
+      trends[m.key] = computeBeraTrendForMassif(state.dangerHistory[m.key], vd, m.rmax);
+    }
+    return {
+      latestValidDate: state.latestValidDate || "",
+      daysStored: countHistoryDays(state.dangerHistory),
+      persistedAtIso: state.persistedAtIso,
+      history: state.dangerHistory,
+      trends,
+    };
+  }
+
+  async function backfillHistoryIfNeeded({ force = false, days = 8 } = {}) {
+    if (state.backfillInFlight) return state.backfillInFlight;
+    const curDays = countHistoryDays(state.dangerHistory);
+    if (!force && curDays >= 6) {
+      return { backfilled: false, daysStored: curDays, addedEntries: 0 };
+    }
+    state.backfillInFlight = (async () => {
+      try {
+        const cycle = getExpectedBraCycle(new Date());
+        const keys = state.liveMassifs.map((m) => m.key).filter((k) => MASSIF_SPECS[k]);
+        const fetchedHist =
+          typeof opts.backfillFetchFn === "function"
+            ? await opts.backfillFetchFn(keys, cycle.parisDate, days)
+            : await fetchHistoryBackfillFromDataGouv(keys, cycle.parisDate, days);
+        let added = 0;
+        for (const entries of Object.values(fetchedHist || {})) {
+          added += Object.keys(entries || {}).length;
+        }
+        if (added > 0) {
+          mergeDangerHistory(state.dangerHistory, fetchedHist, 14);
+          recordMassifHistory(state.dangerHistory, state.liveMassifs, 14);
+          await saveSnapshotToFirestore();
+        }
+        return {
+          backfilled: added > 0,
+          daysStored: countHistoryDays(state.dangerHistory),
+          addedEntries: added,
+        };
+      } finally {
+        state.backfillInFlight = null;
+      }
+    })();
+    return state.backfillInFlight;
   }
 
   // Lightweight background timer while instance is warm (unref'd so Cloud Run scales to zero cleanly)
@@ -1262,6 +1518,8 @@ function createBraManager(baseMeta, opts = {}) {
     maybeTriggerBackgroundRefresh,
     updateBaselineMassifs,
     getSyncSummary,
+    getHistorySnapshot,
+    backfillHistoryIfNeeded,
   };
 }
 
@@ -1276,5 +1534,9 @@ module.exports = {
   computeRepresentativeBulletinDate,
   computeRepresentativeValidDate,
   computeCoverageStats,
+  mergeDangerHistory,
+  recordMassifHistory,
+  countHistoryDays,
+  computeBeraTrendForMassif,
   createBraManager,
 };

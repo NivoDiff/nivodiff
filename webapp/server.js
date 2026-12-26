@@ -843,6 +843,24 @@ app.post("/api/bra/refresh", async (req, res) => {
   });
 });
 
+app.get("/api/bra/history", async (_req, res) => {
+  await bra.hydrateFromFirestore().catch(() => {});
+  res.set("Cache-Control", "no-store");
+  res.json(bra.getHistorySnapshot());
+});
+
+app.post("/api/bra/history/backfill", async (req, res) => {
+  await bra.hydrateFromFirestore().catch(() => {});
+  const force = req.query.force === "1" || req.query.force === "true";
+  const days = Math.max(1, Math.min(14, Number(req.query.days) || 8));
+  const result = await bra.backfillHistoryIfNeeded({ force, days });
+  res.set("Cache-Control", "no-store");
+  res.json({
+    ...result,
+    snapshot: bra.getHistorySnapshot(),
+  });
+});
+
 app.post("/api/grids/refresh", async (_req, res) => {
   const result = await gridUpdater.checkAndApplyUpdate({ force: true });
   res.set("Cache-Control", "no-store");

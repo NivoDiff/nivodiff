@@ -337,6 +337,81 @@ def build_live_bera_text7_for_pixels(
     return out
 
 
+def compute_bera_trend_from_history_map(
+    hist_map: Optional[Dict[str, Any]],
+    current_valid_date: str,
+    current_rmax: float,
+) -> Tuple[float, float, float, float]:
+    """Compute strictly causal `(bera_trend_1d, bera_trend_3d, bera_max_3d, bera_days_ge3_7d)`.
+
+    Matches both `build_bera_enriched_table` (historical 9y) and `webapp/bra_updater.js`
+    `computeBeraTrendForMassif` (Firestore rolling history) to exact parity.
+    """
+    from datetime import date as _date
+
+    r_cur = float(current_rmax) if (current_rmax is not None and math.isfinite(float(current_rmax))) else 2.0
+    if not current_valid_date or len(current_valid_date) < 10 or not hist_map:
+        return (0.0, 0.0, r_cur, 1.0 if r_cur >= 3.0 else 0.0)
+    try:
+        d_cur = _date.fromisoformat(current_valid_date[:10])
+    except ValueError:
+        return (0.0, 0.0, r_cur, 1.0 if r_cur >= 3.0 else 0.0)
+
+    prev_1: Optional[float] = None
+    prev_3: List[float] = []
+    win_3: List[float] = [r_cur]
+    ge3_cnt = 1 if r_cur >= 3.0 else 0
+    tot_7 = 1
+
+    for d_str, raw_v in hist_map.items():
+        if not d_str or len(str(d_str)) < 10:
+            continue
+        try:
+            d_past = _date.fromisoformat(str(d_str)[:10])
+            rv = float(raw_v)
+        except (TypeError, ValueError):
+            continue
+        if not (1.0 <= rv <= 5.0):
+            continue
+        gap = (d_cur - d_past).days
+        if gap <= 0 or gap > 6:
+            continue
+        if gap == 1:
+            prev_1 = rv
+        if gap <= 3:
+            prev_3.append(rv)
+            win_3.append(rv)
+        tot_7 += 1
+        if rv >= 3.0:
+            ge3_cnt += 1
+
+    t1 = float(r_cur - prev_1) if prev_1 is not None else 0.0
+    t3 = float(r_cur - (sum(prev_3) / len(prev_3))) if prev_3 else 0.0
+    m3 = float(max(win_3))
+    g7 = float(ge3_cnt) / float(max(tot_7, 1))
+    return (t1, t3, m3, g7)
+
+
+def fetch_live_bera_history_from_api(
+    url: str = "https://nivodiff.cloud.run/api/bra/history",
+    timeout: float = 10.0,
+) -> Dict[str, Dict[str, int]]:
+    """Fetch rolling 14-day Firestore-backed BERA danger history from NivoDiff Cloud Run API."""
+    import requests
+
+    try:
+        resp = requests.get(url, timeout=timeout, headers={"User-Agent": "nivodiff-grid-builder/1.0"})
+        if resp.status_code != 200:
+            return {}
+        data = resp.json()
+        hist = data.get("history") if isinstance(data, dict) else None
+        if isinstance(hist, dict):
+            return hist
+    except Exception:
+        pass
+    return {}
+
+
 def extract_text_altitude_m(text_norm: str) -> float:
     """Extract representative altitude threshold [m] mentioned in forecaster warning text, or NaN."""
     if not text_norm:

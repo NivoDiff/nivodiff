@@ -491,17 +491,32 @@ def fetch_live_open_meteo_season(
         "timezone": "UTC",
     }
 
-    def _fetch_live_pair(pts: Sequence[Tuple[str, float, float, float]]) -> Dict[str, dict]:
+    def _fetch_live_pair(pts: Sequence[Tuple[str, float, float, float]], tag: str) -> Dict[str, dict]:
+        live_cache = Path(cache_dir) / f"live_{tag}_{today.isoformat()}.json"
+        if live_cache.exists() and live_cache.stat().st_size > 2000:
+            age_s = time.time() - live_cache.stat().st_mtime
+            if age_s < 7200:
+                return json.loads(live_cache.read_text(encoding="utf-8"))
         try:
             res = _fetch_open_meteo_batched(OPEN_METEO_MF_URL, pts, live_params)
             if len(res) == len(pts):
+                live_cache.write_text(json.dumps(res), encoding="utf-8")
                 return res
         except Exception as exc:
             print(f"  WARNING Open-Meteo meteofrance failed ({exc}); falling back to /v1/forecast", flush=True)
-        return _fetch_open_meteo_batched(OPEN_METEO_FORECAST_URL, pts, live_params)
+        try:
+            res = _fetch_open_meteo_batched(OPEN_METEO_FORECAST_URL, pts, live_params)
+            if res:
+                live_cache.write_text(json.dumps(res), encoding="utf-8")
+                return res
+        except Exception as exc:
+            print(f"  WARNING Open-Meteo forecast failed ({exc}); using cached live/archive feed", flush=True)
+        if live_cache.exists() and live_cache.stat().st_size > 2000:
+            return json.loads(live_cache.read_text(encoding="utf-8"))
+        return {}
 
-    live_massifs = _fetch_live_pair(massif_pts)
-    live_stations = _fetch_live_pair(station_pts)
+    live_massifs = _fetch_live_pair(massif_pts, "massifs")
+    live_stations = _fetch_live_pair(station_pts, "stations")
 
     stitch_cutoff = pd.Timestamp(f"{arch_end_iso}T23:00:00Z")
 
