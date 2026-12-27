@@ -50,25 +50,18 @@ jobs:
           cache: "npm"
           cache-dependency-path: webapp/package-lock.json
 
-      - name: Cache SLF SNOWPACK 3.7.0 & MeteoIO 2.11.0 binaries
+      - name: Cache patched SLF SNOWPACK 3.7.0 & MeteoIO 2.11.0 binaries
         id: snowpack_cache
         uses: actions/cache@v4
         with:
           path: tools/snowpack
-          key: slf-snowpack-3.7.0-meteoio-2.11.0-ubuntu24-v1
+          key: slf-snowpack-3.7.0-safety-v1-${{ hashFiles('patches/snowpack-3.7.0-safety.patch', 'scripts/build_patched_snowpack_370.sh') }}
 
-      - name: Install SLF SNOWPACK 3.7.0 & MeteoIO 2.11.0 (WSL official packages)
+      - name: Build patched SLF SNOWPACK 3.7.0 (MR 6/7 safety backport) & MeteoIO 2.11.0
         if: steps.snowpack_cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          mkdir -p tools/snowpack /tmp/wsl-pkgs
-          curl -fsSL "https://gitlabext.wsl.ch/api/v4/projects/30/packages/generic/meteoio/2.11.0/MeteoIO-2.11.0-x86_64.deb" \
-            -o /tmp/wsl-pkgs/meteoio.deb
-          curl -fsSL "https://gitlabext.wsl.ch/api/v4/projects/32/packages/generic/snowpack/3.7.0/Snowpack-3.7.0-x86_64.deb" \
-            -o /tmp/wsl-pkgs/snowpack.deb
-          dpkg-deb -x /tmp/wsl-pkgs/meteoio.deb tools/snowpack
-          dpkg-deb -x /tmp/wsl-pkgs/snowpack.deb tools/snowpack
-          rm -rf /tmp/wsl-pkgs
+          bash scripts/build_patched_snowpack_370.sh tools/snowpack
 
       - name: Verify SLF SNOWPACK binary & install Python/Node dependencies
         run: |

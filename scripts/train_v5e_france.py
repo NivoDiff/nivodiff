@@ -151,43 +151,62 @@ def _extract_or_load_sp_dynamics(
     use_fast_cache: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return `(Xd13_c2c, Xd13_st)` strictly causal 13-feature temporal SNOWPACK dynamics."""
-    dyn_cache = PROC_DIR / "_cache_sp_dynamics_9y.npz"
+    dyn_cache = (
+        PROC_DIR / "_cache_sp_dynamics_9y.npz"
+        if arch_dir == V5_4B_ARCHIVE_DIR
+        else arch_dir / "_cache_sp_dynamics_9y.npz"
+    )
     if use_fast_cache and dyn_cache.exists():
         d_npz = np.load(dyn_cache)
         xc, xs = d_npz["Xd_c"].astype(np.float32), d_npz["Xd_s"].astype(np.float32)
         if len(xc) == len(df_c2c) and len(xs) == len(df_st):
             return xc, xs
 
-    runs_dir = arch_dir / "runs"
-    asp_idx_map = {"N": 1, "E": 2, "S": 3, "W": 4}
     pro_index: dict[tuple[str, int, str, str], str] = {}
-    for p in runs_dir.glob("*_*m_*/*.pro"):
-        parts = p.parent.name.rsplit("_", 2)
-        if len(parts) != 3:
-            continue
-        mk, e_str, seas = parts[0], parts[1].rstrip("m"), parts[2]
-        if not e_str.isdigit():
-            continue
-        elev = int(e_str)
-        for a4, idx_s in asp_idx_map.items():
-            if f"{elev}{idx_s}_" in p.name or p.name.endswith(f"_{idx_s}.pro"):
-                pro_index[(mk, elev, seas, a4)] = str(p)
-                break
+    idx_pq = arch_dir / "index.parquet"
+    if idx_pq.exists():
+        idx_df = pd.read_parquet(idx_pq, columns=["massif", "elevation_m", "aspect", "season", "pro_path"]).drop_duplicates(
+            ["massif", "elevation_m", "aspect", "season"]
+        )
+        for mk, el, asp, seas, pp in zip(
+            idx_df["massif"].astype(str),
+            idx_df["elevation_m"].astype(int),
+            idx_df["aspect"].astype(str),
+            idx_df["season"].astype(str),
+            idx_df["pro_path"].astype(str),
+        ):
+            pro_index[(mk, el, seas, asp)] = pp
+    else:
+        runs_dir = arch_dir / "runs"
+        asp_idx_map = {"N": 1, "E": 2, "S": 3, "W": 4}
+        for pat in ("*_*m_*/output/*.pro", "*_*m_*/*.pro"):
+            for p in runs_dir.glob(pat):
+                run_name = p.parent.parent.name if p.parent.name == "output" else p.parent.name
+                parts = run_name.rsplit("_", 2)
+                if len(parts) != 3:
+                    continue
+                mk, e_str, seas = parts[0], parts[1].rstrip("m"), parts[2]
+                if not e_str.isdigit():
+                    continue
+                elev = int(e_str)
+                for a4, idx_s in asp_idx_map.items():
+                    if f"{elev}{idx_s}_" in p.name or p.name.endswith(f"_{idx_s}.pro"):
+                        pro_index[(mk, elev, seas, a4)] = str(p)
+                        break
 
     def _row_paths(df: pd.DataFrame) -> tuple[list[Optional[str]], list[str]]:
         dc = "date_start" if "date_start" in df.columns else "date"
         dates_iso = pd.to_datetime(df[dc]).dt.strftime("%Y-%m-%d").tolist()
         asps_deg = _aspect_deg_from_df(df)
         elevs_m = _elev_from_df(df)
+        sim_elevs = df["sim_elev"].astype(int).tolist() if "sim_elev" in df.columns else None
+        sim_asps = df["sim_aspect"].astype(str).tolist() if "sim_aspect" in df.columns else None
         paths: list[Optional[str]] = []
-        for mk, seas, z_v, a_deg in zip(
-            df["massif"].astype(str),
-            df["season"].astype(str),
-            elevs_m,
-            asps_deg,
+        for i, (mk, seas, z_v, a_deg) in enumerate(
+            zip(df["massif"].astype(str), df["season"].astype(str), elevs_m, asps_deg)
         ):
-            se = nearest_massif_elevation_m(mk, float(z_v), available=allowed_elevs)
-            a4 = ASPECT_TO_4[azimuth_to_aspect_8(float(a_deg))]
+            se = sim_elevs[i] if sim_elevs is not None else nearest_massif_elevation_m(mk, float(z_v), available=allowed_elevs)
+            a4 = sim_asps[i] if sim_asps is not None else ASPECT_TO_4[azimuth_to_aspect_8(float(a_deg))]
             pp = pro_index.get((mk, se, seas, a4)) or pro_index.get((mk, se, seas, "N"))
             paths.append(pp)
         return paths, dates_iso
@@ -317,22 +336,40 @@ def main() -> None:
         action="store_true",
         help="Reuse pre-aligned 3-band feature cache & 0%-BERA physics core if present (identical inputs)",
     )
+    ap.add_argument(
+        "--archive-dir",
+        type=Path,
+        default=None,
+        help="Optional override path for the SNOWPACK archive directory",
+    )
+    ap.add_argument(
+        "--out-ckpt",
+        type=Path,
+        default=None,
+        help="Optional override path for the saved calibrated PyTorch checkpoint",
+    )
+    ap.add_argument(
+        "--out-report",
+        type=Path,
+        default=None,
+        help="Optional override path for the saved empirical calibration JSON report",
+    )
     args = ap.parse_args()
     use_3band = args.bands == "3band"
     use_bera_text = not bool(args.no_bera_text)
     use_snowpack_dynamics = not bool(args.no_snowpack_dynamics)
     use_bera_trends = not bool(args.no_bera_trends)
     dyn_cols = SNOWPACK_DYNAMICS_PROD_COLS if use_snowpack_dynamics else ()
-    arch_dir = V5_4B_ARCHIVE_DIR if use_3band else V5C_ARCHIVE_DIR
-    ckpt_out = CKPT_V5E_3B_PATH if use_3band else CKPT_V5E_PATH
-    report_out = REPORT_V5E_3B_PATH if use_3band else REPORT_V5E_PATH
+    arch_dir = args.archive_dir.resolve() if args.archive_dir is not None else (V5_4B_ARCHIVE_DIR if use_3band else V5C_ARCHIVE_DIR)
+    ckpt_out = args.out_ckpt.resolve() if args.out_ckpt is not None else (CKPT_V5E_3B_PATH if use_3band else CKPT_V5E_PATH)
+    report_out = args.out_report.resolve() if args.out_report is not None else (REPORT_V5E_3B_PATH if use_3band else REPORT_V5E_PATH)
     allowed_elevs = (2100, 2500, 3000) if use_3band else (2100, 2500)
 
     t0 = time.perf_counter()
     print(
         f"=== Training & Calibrating NivoDiff v5e ({args.bands} {allowed_elevs}, "
-        f"SAFRAN-lite + 27 Nivôses, sp_dyn={list(dyn_cols)}, bera_text={use_bera_text}, "
-        f"bera_trends={use_bera_trends}, w_st={WEIGHT_SKITOUR:.2f}) ===",
+        f"archive={arch_dir.name}, SAFRAN-lite + 27 Nivôses, sp_dyn={list(dyn_cols)}, "
+        f"bera_text={use_bera_text}, bera_trends={use_bera_trends}, w_st={WEIGHT_SKITOUR:.2f}) ===",
         flush=True,
     )
 
@@ -343,6 +380,7 @@ def main() -> None:
     use_fast_cache = (
         bool(args.reuse_aligned_cache)
         and use_3band
+        and arch_dir == V5_4B_ARCHIVE_DIR
         and cache_npz.exists()
         and cache_c_meta.exists()
         and cache_s_meta.exists()
