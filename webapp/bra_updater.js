@@ -264,6 +264,7 @@ function parseBeraXml(xmlText) {
   const accidentel = parseXmlCdataOrText(xmlText, "ACCIDENTEL");
   const naturel = parseXmlCdataOrText(xmlText, "NATUREL");
   const titre = parseXmlCdataOrText(xmlText, "TITRE");
+  const commentaireJ2 = parseXmlCdataOrText(xmlText, "CommentaireRisqueJ2");
   const sat1 = toIntOrNull(parseXmlAttr(satTag, "SAT1"));
   const sat2 = toIntOrNull(parseXmlAttr(satTag, "SAT2"));
   const snowlineN = toIntOrNull(parseXmlAttr(ennTag, "LimiteNord"));
@@ -287,6 +288,7 @@ function parseBeraXml(xmlText) {
     commentaire,
     r_j2: rJ2,
     date_r_j2: dateRJ2,
+    commentaire_j2: commentaireJ2,
     aspects: aspects.length > 0 ? aspects : ASPECTS_8.slice(),
     accidentel,
     naturel,
@@ -1015,6 +1017,7 @@ function createBraManager(baseMeta, opts = {}) {
         commentaire: m.commentaire || "",
         r_j2: m.r_j2 ?? null,
         date_r_j2: m.date_r_j2 || "",
+        commentaire_j2: m.commentaire_j2 || "",
         fcst_danger: m.fcst_danger ?? m.r_j2 ?? m.rmax,
         date: m.date || "",
         date_bulletin: m.date_bulletin || "",
@@ -1134,6 +1137,7 @@ function createBraManager(baseMeta, opts = {}) {
               commentaire: b.commentaire || "",
               r_j2: nextRJ2,
               date_r_j2: b.date_r_j2 || prev.date_r_j2 || "",
+              commentaire_j2: b.commentaire_j2 || "",
               fcst_danger: nextRJ2 ?? nextRmax,
               date: b.date || prev.date,
               date_bulletin: b.date_bulletin || prev.date_bulletin || "",

@@ -180,18 +180,20 @@ def test_node_forecast_jplus_parsing_and_parity() -> None:
       renderTilePng,
     } = require("./tile_renderer");
 
-    // 1) XML parsing extracts RISQUEMAXIJ2 + DATE_RISQUE_J2
+    // 1) XML parsing extracts RISQUEMAXIJ2 + DATE_RISQUE_J2 + CommentaireRisqueJ2
     const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
       <BULLETINS_NEIGE_AVALANCHE MASSIF="ASPE-OSSAU" DATEBULLETIN="2026-12-26T16:00:00" DATEVALIDITE="2026-12-27T18:00:00">
         <CARTOUCHERISQUE>
           <RISQUE RISQUE1="3" LOC1="" RISQUE2="" LOC2="" ALTITUDE="" RISQUEMAXI="3" RISQUEMAXIJ2="2" DATE_RISQUE_J2="2026-12-28T00:00:00"/>
           <PENTE N="true" NE="true" E="true" SE="false" S="false" SW="false" W="false" NW="true"/>
         </CARTOUCHERISQUE>
+        <CommentaireRisqueJ2><![CDATA[Vent de Sud-Ouest doux et plus humide.]]></CommentaireRisqueJ2>
       </BULLETINS_NEIGE_AVALANCHE>`;
     const parsed = parseBeraXml(sampleXml);
     assert.strictEqual(parsed.rmax, 3);
     assert.strictEqual(parsed.r_j2, 2);
     assert.strictEqual(parsed.date_r_j2, "2026-12-28");
+    assert.strictEqual(parsed.commentaire_j2, "Vent de Sud-Ouest doux et plus humide.");
 
     // 2) Forecast snowline drop & aspect wind-loading blend
     assert.strictEqual(computeFcstSnowDrop(0, -5), 0);
@@ -267,10 +269,10 @@ def test_node_forecast_jplus_parsing_and_parity() -> None:
         }
       }
 
-      // 5) Frontend index.html uses Prévi J+1 (scen-fcst) and accepts legacy ?scen=d3
+      // 5) Frontend index.html uses Prévision J+1 (scen-fcst) and accepts legacy ?scen=d3
       const html = fs.readFileSync(path.join(__dirname, "public", "index.html"), "utf8");
       assert.ok(html.includes('id="scen-fcst"'), "Missing scen-fcst button in index.html");
-      assert.ok(html.includes("Prévi J+1"), "Missing Prévi J+1 default label in index.html");
+      assert.ok(html.includes("Prévision J+1"), "Missing Prévision J+1 default label in index.html");
 
       console.log("FORECAST_JPLUS_NODE_OK");
     })().catch((err) => {

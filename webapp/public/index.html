@@ -299,7 +299,7 @@
           <div class="muted has-tip" style="margin-bottom:4px;" data-tip="Choisis entre le BRA officiel Météo-France (mis à jour automatiquement vers 16h) et la prévision physique J+1 (manteau SNOWPACK + météo AROME/ARPEGE + tendance Météo-France).">Conditions météo / BRA<span class="tip-q">?</span></div>
           <div class="seg seg-2">
             <button id="scen-live" class="active" data-tip="Vrai BRA Météo-France + vent et neige des dernières 72 h (AROME), mis à jour automatiquement chaque jour vers 16h." onclick="setScenario('live')">BRA du jour</button>
-            <button id="scen-fcst" data-tip="Prévision physique J+1 : évolution du manteau neigeux SNOWPACK sous prévisions météo AROME/ARPEGE et tendance officielle Météo-France J+2." onclick="setScenario('fcst')">Prévi J+1</button>
+            <button id="scen-fcst" data-tip="Prévision physique J+1 : évolution du manteau neigeux SNOWPACK sous prévisions météo AROME/ARPEGE et tendance officielle Météo-France J+2." onclick="setScenario('fcst')">Prévision J+1</button>
           </div>
         </div>
 
@@ -732,7 +732,7 @@
         ? `Point critique de votre trace (${wpCount} jalons)`
         : state.scen === "fcst"
           ? (isRealFcstPt
-              ? `${info.massif} · Tendance ${info.danger}/5 (Prévi ${fcstDateLabel})`
+              ? `${info.massif} · Tendance ${info.danger}/5 (Prévision ${fcstDateLabel})`
               : `${info.massif} · BRA ${info.danger}/5 (Simu R3)`)
           : `${info.massif} · BRA ${info.danger}/5${braSplitTxt} (${ptDateLabel})`;
       document.getElementById("sel-title").textContent = `${info.massif} · ${info.z} m · ${info.slope}° ${info.aspect8}`;
@@ -816,8 +816,9 @@
           ? `neige prévue +${Math.round(sn24)} cm (24 h) / +${Math.round(sn72)} cm (72 h)`
           : "temps sec prévu (0 cm sur 72 h)";
         const j2Src = info.r_j2 != null ? `tendance Météo-France ${info.r_j2}/5` : `indice estimé ${info.danger}/5`;
+        const j2Note = info.bera_comment_j2 ? ` — ${info.bera_comment_j2}` : "";
         braSumEl.style.display = "block";
-        braSumEl.textContent = `Prévi ${fcstDateLabel} (${info.massif}) : ${j2Src} · ${snStr}, vent max ${vwKmh} km/h (${wComp}), T24h ${taStr} (2500 m).`;
+        braSumEl.textContent = `Prévision ${fcstDateLabel} (${info.massif}) : ${j2Src}${j2Note} · ${snStr}, vent max ${vwKmh} km/h (${wComp}), T24h ${taStr} (2500 m).`;
       } else {
         braSumEl.style.display = "none";
         braSumEl.textContent = "";
@@ -1930,7 +1931,7 @@
           fcstBtn.textContent = "Simu Risque 3";
         } else {
           const fcstShort = state.forecastDate ? formatShortFrDate(state.forecastDate) : "";
-          fcstBtn.textContent = fcstShort ? `Prévi ${fcstShort}` : "Prévi J+1";
+          fcstBtn.textContent = fcstShort ? `Prévision ${fcstShort}` : "Prévision J+1";
         }
       }
       const hdr = document.getElementById("header-date");
