@@ -275,6 +275,64 @@ def fetch_live_arome_all36(use_snapshot_fallback: bool = True) -> Dict[str, Dict
                 out_v.append(fv if math.isfinite(fv) else default)
         return np.asarray(out_v, dtype=np.float64)
 
+    def _opt_arr(vals: Optional[list], idxs: List[int]) -> List[Optional[float]]:
+        if not vals or not idxs:
+            return [None] * len(idxs)
+        out_v: List[Optional[float]] = []
+        for idx in idxs:
+            v = vals[idx] if idx < len(vals) else None
+            if v is None:
+                out_v.append(None)
+            else:
+                fv = float(v)
+                out_v.append(fv if math.isfinite(fv) else None)
+        return out_v
+
+    def _blend_deg(d1: Optional[float], w1: float, d2: Optional[float], w2: float) -> Optional[float]:
+        if d1 is None:
+            return d2
+        if d2 is None:
+            return d1
+        x = w1 * math.sin(math.radians(d1)) + w2 * math.sin(math.radians(d2))
+        y = w1 * math.cos(math.radians(d1)) + w2 * math.cos(math.radians(d2))
+        if abs(x) < 1e-9 and abs(y) < 1e-9:
+            return d1 % 360.0
+        return (math.degrees(math.atan2(x, y)) + 360.0) % 360.0
+
+    def _summarize_band(speeds: List[float], dirs: List[Optional[float]]) -> Tuple[float, float]:
+        if not speeds:
+            return 0.0, 270.0
+        top_k = sorted(speeds, reverse=True)[: min(3, len(speeds))]
+        vw_eff = float(sum(top_k) / len(top_k))
+        wx_s = wy_s = wx_a = wy_a = 0.0
+        for v, d in zip(speeds, dirs):
+            if d is None:
+                continue
+            r = math.radians(d)
+            s_r, c_r = math.sin(r), math.cos(r)
+            w3 = v ** 3
+            wx_a += w3 * s_r
+            wy_a += w3 * c_r
+            if v > 4.0:
+                ws = (v - 4.0) ** 3
+                wx_s += ws * s_r
+                wy_s += ws * c_r
+        if abs(wx_s) > 1e-6 or abs(wy_s) > 1e-6:
+            wdir = (math.degrees(math.atan2(wx_s, wy_s)) + 360.0) % 360.0
+        elif abs(wx_a) > 1e-6 or abs(wy_a) > 1e-6:
+            wdir = (math.degrees(math.atan2(wx_a, wy_a)) + 360.0) % 360.0
+        else:
+            wdir = 270.0
+        return round(vw_eff, 1), round(wdir, 0) % 360.0
+
+    hourly_vars = (
+        "temperature_2m,precipitation,snowfall,"
+        "wind_speed_10m,wind_direction_10m,wind_gusts_10m,"
+        "wind_speed_800hPa,wind_direction_800hPa,"
+        "wind_speed_750hPa,wind_direction_750hPa,"
+        "wind_speed_700hPa,wind_direction_700hPa"
+    )
+
     for s in range(0, len(ALL_MASSIF_KEYS), 18):
         chunk = ALL_MASSIF_KEYS[s : s + 18]
         lats = ",".join(f"{ALL_FRANCE_MASSIFS[k].lat_center:.4f}" for k in chunk)
@@ -290,7 +348,7 @@ def fetch_live_arome_all36(use_snapshot_fallback: bool = True) -> Dict[str, Dict
                         "latitude": lats,
                         "longitude": lons,
                         "elevation": elevs,
-                        "hourly": "temperature_2m,precipitation,snowfall,wind_speed_10m,wind_direction_10m",
+                        "hourly": hourly_vars,
                         "past_days": 3,
                         "forecast_days": 1,
                         "wind_speed_unit": "ms",
@@ -320,25 +378,85 @@ def fetch_live_arome_all36(use_snapshot_fallback: bool = True) -> Dict[str, Dict
             ta = _clean_arr(h.get("temperature_2m"), idxs, 0.0)
             pr = _clean_arr(h.get("precipitation"), idxs, 0.0)
             sf = _clean_arr(h.get("snowfall"), idxs, 0.0)
-            vw = _clean_arr(h.get("wind_speed_10m"), idxs, 0.0)
-            wd = _clean_arr(h.get("wind_direction_10m"), idxs, 270.0)
+            v10_arr = _clean_arr(h.get("wind_speed_10m"), idxs, 0.0)
+            d10_arr = _opt_arr(h.get("wind_direction_10m"), idxs)
+            g10_arr = _opt_arr(h.get("wind_gusts_10m"), idxs)
+            v800_arr = _opt_arr(h.get("wind_speed_800hPa"), idxs)
+            d800_arr = _opt_arr(h.get("wind_direction_800hPa"), idxs)
+            v750_arr = _opt_arr(h.get("wind_speed_750hPa"), idxs)
+            d750_arr = _opt_arr(h.get("wind_direction_750hPa"), idxs)
+            v700_arr = _opt_arr(h.get("wind_speed_700hPa"), idxs)
+            d700_arr = _opt_arr(h.get("wind_direction_700hPa"), idxs)
+            has_pl = any(v is not None for v in v750_arr) or any(v is not None for v in v700_arr)
+
+            v2000_l: List[float] = []
+            d2000_l: List[Optional[float]] = []
+            v2500_l: List[float] = []
+            d2500_l: List[Optional[float]] = []
+            v3000_l: List[float] = []
+            d3000_l: List[Optional[float]] = []
+            gust_max = 0.0
+            for j in range(len(idxs)):
+                v10 = max(0.0, float(v10_arr[j]))
+                g10 = max(v10, float(g10_arr[j])) if g10_arr[j] is not None else v10
+                if g10 > gust_max:
+                    gust_max = g10
+                d10 = d10_arr[j]
+                v800, d800 = v800_arr[j], d800_arr[j]
+                v750, d750 = v750_arr[j], d750_arr[j]
+                v700, d700 = v700_arr[j], d700_arr[j]
+                v3000 = max(v10, 0.82 * v700) if v700 is not None else max(v10, 0.68 * g10)
+                d3000 = d700 if d700 is not None else (d750 if d750 is not None else d10)
+                if v750 is not None:
+                    r750 = 0.78 * v750
+                    if v700 is not None and v700 > 3.0 and v750 < 0.55 * v700:
+                        v2500 = max(r750, max(v10, 0.58 * g10), 0.72 * v3000)
+                        d2500 = _blend_deg(d700, 0.7, d750, 0.3)
+                    else:
+                        v2500 = max(v10, r750)
+                        d2500 = d750 if d750 is not None else d3000
+                else:
+                    v2500 = max(max(v10, 0.58 * g10), 0.78 * v3000)
+                    d2500 = d3000
+                if v800 is not None:
+                    r800 = 0.72 * v800
+                    if v2500 > 3.0 and r800 < 0.55 * v2500:
+                        v2000 = max(r800, max(v10, 0.50 * g10), 0.58 * v2500)
+                        d2000 = _blend_deg(d2500, 0.75, d800 if d800 is not None else d10, 0.25)
+                    else:
+                        v2000 = max(v10, r800)
+                        d2000 = d800 if d800 is not None else d2500
+                else:
+                    v2000 = max(max(v10, 0.50 * g10), 0.65 * v2500)
+                    d2000 = _blend_deg(d2500, 0.7, d10, 0.3)
+                v2000_l.append(v2000); d2000_l.append(d2000)
+                v2500_l.append(v2500); d2500_l.append(d2500)
+                v3000_l.append(v3000); d3000_l.append(d3000)
+
+            vw2000, wd2000 = _summarize_band(v2000_l, d2000_l)
+            vw2500, wd2500 = _summarize_band(v2500_l, d2500_l)
+            vw3000, wd3000 = _summarize_band(v3000_l, d3000_l)
             # Open-Meteo snowfall is in cm (1 cm fresh snow ≈ 1 mm SWE)
             snow_h = np.where(sf > 0, sf, np.where(ta <= 1.0, pr, 0.0))
             snow24 = float(np.sum(snow_h[-24:]))
             snow72 = float(np.sum(snow_h))
-            vw_mean = float(np.mean(vw))
-            vw_max = float(np.max(vw))
-            w3 = np.power(np.clip(vw, 0.0, None), 3.0)
-            rad = np.deg2rad(wd)
-            wx, wy = float(np.sum(w3 * np.sin(rad))), float(np.sum(w3 * np.cos(rad)))
-            wdir = float((math.degrees(math.atan2(wx, wy)) + 360.0) % 360.0) if (wx or wy) else 270.0
+            vw_mean = float(np.mean(v2500_l)) if v2500_l else 0.0
             out[mk] = {
                 "snow24_mm": round(snow24, 1),
                 "snow72_mm": round(snow72, 1),
                 "vw72_mean": round(vw_mean, 1),
-                "vw72_max": round(vw_max, 1),
+                "vw72_max": vw2500,
+                "vw_10m": round(float(np.max(v10_arr)) if len(v10_arr) else 0.0, 1),
+                "vw_gust": round(gust_max, 1),
+                "vw_2000": vw2000,
+                "vw_2500": vw2500,
+                "vw_3000": vw3000,
+                "wind_dir_2000": wd2000,
+                "wind_dir_2500": wd2500,
+                "wind_dir_3000": wd3000,
+                "wind_source": "arome_multilevel" if has_pl else "arome_10m",
                 "wind_drift_idx": round(snow72 * vw_mean / 10.0, 2),
-                "wind72_dir_from_deg": round(wdir, 0),
+                "wind72_dir_from_deg": wd2500,
                 "ta24_mean": round(float(np.mean(ta[-24:])), 1),
             }
     if use_snapshot_fallback and len(out) < len(ALL_MASSIF_KEYS):
@@ -2197,6 +2315,15 @@ def main() -> None:
                 "aspects": m["aspects"],
                 "wind_dir": round(float(m["meteo"]["wind72_dir_from_deg"]), 0),
                 "vw": round(float(m["meteo"]["vw72_max"]), 1),
+                "vw_10m": round(float(m["meteo"].get("vw_10m", m["meteo"]["vw72_max"])), 1),
+                "vw_gust": round(float(m["meteo"].get("vw_gust", m["meteo"]["vw72_max"])), 1),
+                "vw_2000": round(float(m["meteo"].get("vw_2000", m["meteo"]["vw72_max"] * 0.72)), 1),
+                "vw_2500": round(float(m["meteo"].get("vw_2500", m["meteo"]["vw72_max"])), 1),
+                "vw_3000": round(float(m["meteo"].get("vw_3000", m["meteo"]["vw72_max"] * 1.18)), 1),
+                "wind_dir_2000": round(float(m["meteo"].get("wind_dir_2000", m["meteo"]["wind72_dir_from_deg"])), 0),
+                "wind_dir_2500": round(float(m["meteo"].get("wind_dir_2500", m["meteo"]["wind72_dir_from_deg"])), 0),
+                "wind_dir_3000": round(float(m["meteo"].get("wind_dir_3000", m["meteo"]["wind72_dir_from_deg"])), 0),
+                "wind_source": str(m["meteo"].get("wind_source", "arome_multilevel")),
                 "snow72": round(float(m["meteo"]["snow72_mm"]), 1),
                 "fcst_snow24": round(float(m["fcst_meteo"]["snow24_mm"]), 1),
                 "fcst_snow72": round(float(m["fcst_meteo"]["snow72_mm"]), 1),

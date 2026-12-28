@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-28T18:29:30Z",
+  "historical_9y": {
+    "period": "2016–2025 (9 hivers, 36 massifs)",
+    "model": "NivoDiff v5e (SNOWPACK 3 étages + 27 Nivôses + IGN ~8 m + Voellmy-Salm)",
+    "c2c": {
+      "n_outings": 6931,
+      "n_instability": 776,
+      "loso_auroc_bra": 0.6794,
+      "loso_auroc_0pct": 0.6726,
+      "spatial_auroc_bra": 0.69,
+      "spatial_auroc_0pct": 0.6852,
+      "fom80": 0.4562,
+      "ece": 0.005,
+      "brier": 0.095
+    },
+    "skitour": {
+      "n_outings": 14638,
+      "n_instability": 412,
+      "loso_auroc_bra": 0.6942,
+      "spatial_auroc_bra": 0.7003,
+      "fom80": 0.4596
+    },
+    "serac_unseen": {
+      "n_incidents": 25,
+      "n_neg_c2c": 6155,
+      "auroc_0pct": 0.6562,
+      "auroc_bra": 0.6259,
+      "bera_auroc": 0.5337,
+      "delta_vs_bera": 0.1225
+    },
+    "calibration_bins": [
+      {
+        "bin": 1,
+        "pred_pct": 4.0,
+        "obs_pct": 3.5,
+        "n": 1386
+      },
+      {
+        "bin": 2,
+        "pred_pct": 6.2,
+        "obs_pct": 6.6,
+        "n": 1386
+      },
+      {
+        "bin": 3,
+        "pred_pct": 9.2,
+        "obs_pct": 10.0,
+        "n": 1386
+      },
+      {
+        "bin": 4,
+        "pred_pct": 14.0,
+        "obs_pct": 13.7,
+        "n": 1386
+      },
+      {
+        "bin": 5,
+        "pred_pct": 22.7,
+        "obs_pct": 22.1,
+        "n": 1387
+      }
+    ]
+  },
+  "bera_j2_skill_history": {
+    "window_days": 14,
+    "n_pairs": 234,
+    "n_days": 9,
+    "exact_match_pct": 85.9,
+    "within_1_pct": 100.0,
+    "mae": 0.141,
+    "bias": -0.038,
+    "daily": [
+      {
+        "date": "2026-12-16",
+        "n": 26,
+        "exact_match_pct": 88.5,
+        "mae": 0.12
+      },
+      {
+        "date": "2026-12-17",
+        "n": 26,
+        "exact_match_pct": 100.0,
+        "mae": 0.0
+      },
+      {
+        "date": "2026-12-18",
+        "n": 26,
+        "exact_match_pct": 96.2,
+        "mae": 0.04
+      },
+      {
+        "date": "2026-12-19",
+        "n": 26,
+        "exact_match_pct": 76.9,
+        "mae": 0.23
+      },
+      {
+        "date": "2026-12-22",
+        "n": 26,
+        "exact_match_pct": 80.8,
+        "mae": 0.19
+      },
+      {
+        "date": "2026-12-23",
+        "n": 26,
+        "exact_match_pct": 69.2,
+        "mae": 0.31
+      },
+      {
+        "date": "2026-12-24",
+        "n": 26,
+        "exact_match_pct": 88.5,
+        "mae": 0.12
+      },
+      {
+        "date": "2026-12-27",
+        "n": 26,
+        "exact_match_pct": 73.1,
+        "mae": 0.27
+      },
+      {
+        "date": "2026-12-28",
+        "n": 26,
+        "exact_match_pct": 100.0,
+        "mae": 0.0
+      }
+    ]
+  },
+  "nivose_snowpack_check": {
+    "n_stations_active": 27,
+    "n_stations_compared": 15,
+    "latest_date": "2026-12-28T04:00Z",
+    "hs_mae_cm": 40.8,
+    "hs_rmse_cm": 47.5,
+    "hs_bias_cm": 25.6,
+    "per_station_worst": [
+      {
+        "station": "Les Rochilles",
+        "alt_m": 2444,
+        "obs_cm": 41.0,
+        "sim_cm": 129.3,
+        "err_cm": 88.3
+      },
+      {
+        "station": "Galibier",
+        "alt_m": 2559,
+        "obs_cm": 40.0,
+        "sim_cm": 125.2,
+        "err_cm": 85.2
+      },
+      {
+        "station": "Aiguilles Rouges",
+        "alt_m": 2365,
+        "obs_cm": 49.0,
+        "sim_cm": 109.4,
+        "err_cm": 60.4
+      }
+    ]
+  },
+  "live_season": {
+    "season": "2026-2027",
+    "window_start": "2026-11-01",
+    "window_end": "2026-12-28",
+    "sample_status": "early_season",
+    "c2c_outings": {
+      "n_france_36": 426,
+      "n_instability": 0,
+      "instability_rate_pct": 0.0,
+      "n_bera_matched": 105,
+      "auroc_bera": null
+    },
+    "serac_incidents": {
+      "n_france_36": 1,
+      "n_dry_or_unknown": 0,
+      "recent": [
+        {
+          "date": "2026-12-06",
+          "massif": "Vanoise",
+          "massif_key": "vanoise",
+          "elev_m": null,
+          "aspect": "",
+          "trigger": "unknown",
+          "regime": "wet"
+        }
+      ]
+    }
+  },
+  "daily_log": [
+    {
+      "date": "2026-12-28",
+      "nivose_active": 27,
+      "hs_mae_cm": 40.8,
+      "j2_exact_pct": 85.9,
+      "j2_mae": 0.141,
+      "c2c_season_n": 426,
+      "serac_season_n": 1
+    }
+  ]
+}

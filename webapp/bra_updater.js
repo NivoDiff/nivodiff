@@ -545,19 +545,224 @@ async function fetchLatestFromDataGouv(massifKeys, startYmd, maxLookbackDays = 6
   return found;
 }
 
+const DEG2RAD_WIND = Math.PI / 180;
+const RAD2DEG_WIND = 180 / Math.PI;
+
+function finiteNonNeg(v) {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function finiteAngle(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? ((n % 360) + 360) % 360 : null;
+}
+
+function blendWindDirections(d1, w1, d2, w2) {
+  const a1 = finiteAngle(d1);
+  const a2 = finiteAngle(d2);
+  if (a1 === null) return a2;
+  if (a2 === null) return a1;
+  const x = w1 * Math.sin(a1 * DEG2RAD_WIND) + w2 * Math.sin(a2 * DEG2RAD_WIND);
+  const y = w1 * Math.cos(a1 * DEG2RAD_WIND) + w2 * Math.cos(a2 * DEG2RAD_WIND);
+  if (Math.abs(x) < 1e-9 && Math.abs(y) < 1e-9) return a1;
+  return ((Math.atan2(x, y) * RAD2DEG_WIND) + 360) % 360;
+}
+
 /**
- * Fetch 72h Météo-France AROME/ARPEGE wind & snowfall summary for all massifs (chunked by 18),
- * covering both the past 72h live window and the forward J+1/J+2 forecast window (zero extra HTTP calls).
+ * Derive physically calibrated alpine ridge wind at 2000 / 2500 / 3000 m from
+ * AROME/ARPEGE 10 m surface wind, 10 m gusts, and 800 / 750 / 700 hPa pressure levels.
+ *
+ * Guards against underground / boundary-layer-damped pressure levels inside high-alpine
+ * AROME orography (e.g. 800 hPa in Belledonne/Mont-Blanc where model DEM > 2100 m) by
+ * smoothly referencing free-atmosphere ridge flow (750/700 hPa) with crest friction factors.
+ */
+function computeMultiLevelWindStep(v10Raw, d10Raw, g10Raw, v800Raw, d800Raw, v750Raw, d750Raw, v700Raw, d700Raw) {
+  const v10 = finiteNonNeg(v10Raw) ?? 0;
+  const g10 = finiteNonNeg(g10Raw) ?? v10;
+  const d10 = finiteAngle(d10Raw);
+  const v800 = finiteNonNeg(v800Raw);
+  const d800 = finiteAngle(d800Raw);
+  const v750 = finiteNonNeg(v750Raw);
+  const d750 = finiteAngle(d750Raw);
+  const v700 = finiteNonNeg(v700Raw);
+  const d700 = finiteAngle(d700Raw);
+
+  const gustFloor2500 = Math.max(v10, 0.58 * g10);
+  const gustFloor2000 = Math.max(v10, 0.50 * g10);
+
+  // 3000 m (~700 hPa): ~18% crest friction reduction vs free atmosphere
+  const v3000 = v700 !== null ? Math.max(v10, 0.82 * v700) : Math.max(v10, 0.68 * g10);
+  const d3000 = d700 !== null ? d700 : (d750 !== null ? d750 : d10);
+
+  // 2500 m (~750 hPa): detect when 750 hPa is damped near/inside model terrain
+  let v2500;
+  let d2500;
+  if (v750 !== null) {
+    const ridgeFrom750 = 0.78 * v750;
+    const is750Damped = v700 !== null && v700 > 3.0 && v750 < 0.55 * v700;
+    if (is750Damped) {
+      v2500 = Math.max(ridgeFrom750, gustFloor2500, 0.72 * v3000);
+      d2500 = blendWindDirections(d700, 0.7, d750, 0.3);
+    } else {
+      v2500 = Math.max(v10, ridgeFrom750);
+      d2500 = d750 !== null ? d750 : d3000;
+    }
+  } else {
+    v2500 = Math.max(gustFloor2500, 0.78 * v3000);
+    d2500 = d3000;
+  }
+
+  // 2000 m (~800 hPa): detect when 800 hPa is underground in alpine massifs
+  let v2000;
+  let d2000;
+  if (v800 !== null) {
+    const ridgeFrom800 = 0.72 * v800;
+    const is800Damped = v2500 > 3.0 && ridgeFrom800 < 0.55 * v2500;
+    if (is800Damped) {
+      v2000 = Math.max(ridgeFrom800, gustFloor2000, 0.58 * v2500);
+      d2000 = blendWindDirections(d2500, 0.75, d800 ?? d10, 0.25);
+    } else {
+      v2000 = Math.max(v10, ridgeFrom800);
+      d2000 = d800 !== null ? d800 : d2500;
+    }
+  } else {
+    v2000 = Math.max(gustFloor2000, 0.65 * v2500);
+    d2000 = blendWindDirections(d2500, 0.7, d10, 0.3);
+  }
+
+  return { v2000, d2000, v2500, d2500, v3000, d3000 };
+}
+
+/**
+ * Summarize an hourly wind band into sustained peak speed (top-3-hour mean, robust
+ * against 1-hour spikes) and saltation-weighted dominant direction (Liston & Sturm
+ * cubic flux above 4 m/s drift threshold, falling back to v^3 on calm periods).
+ */
+function summarizeWindBand(speeds, dirs) {
+  if (!speeds || speeds.length === 0) return { vw: 0, dir: null };
+  const sorted = speeds.slice().sort((a, b) => b - a);
+  const k = Math.min(3, sorted.length);
+  let topSum = 0;
+  for (let i = 0; i < k; i++) topSum += sorted[i];
+  const vw = topSum / k;
+
+  let wxSalt = 0, wySalt = 0;
+  let wxAll = 0, wyAll = 0;
+  for (let i = 0; i < speeds.length; i++) {
+    const v = speeds[i];
+    const d = dirs[i];
+    if (d === null || d === undefined || !Number.isFinite(d)) continue;
+    const rad = d * DEG2RAD_WIND;
+    const s = Math.sin(rad);
+    const c = Math.cos(rad);
+    const w3 = v * v * v;
+    wxAll += w3 * s;
+    wyAll += w3 * c;
+    if (v > 4.0) {
+      const ex = v - 4.0;
+      const ws = ex * ex * ex;
+      wxSalt += ws * s;
+      wySalt += ws * c;
+    }
+  }
+  let dir = null;
+  if (Math.abs(wxSalt) > 1e-6 || Math.abs(wySalt) > 1e-6) {
+    dir = ((Math.atan2(wxSalt, wySalt) * RAD2DEG_WIND) + 360) % 360;
+  } else if (Math.abs(wxAll) > 1e-6 || Math.abs(wyAll) > 1e-6) {
+    dir = ((Math.atan2(wxAll, wyAll) * RAD2DEG_WIND) + 360) % 360;
+  }
+  return {
+    vw: Number(vw.toFixed(1)),
+    dir: dir !== null ? Math.round(dir) % 360 : null,
+  };
+}
+
+/**
+ * Smoothly interpolate real ridge wind (speed m/s + circular direction deg) at any
+ * target elevation zElev across the 2000 / 2500 / 3000 m massif wind bands.
+ */
+function sampleWindAtElevation(mInfo, zElev, isFcst = false, fallbackInfo = null) {
+  const m = mInfo || fallbackInfo || {};
+  const fb = fallbackInfo || {};
+  const pick = (k, fk) => {
+    const key = isFcst ? fk : k;
+    const v = m[key];
+    if (v !== null && v !== undefined && Number.isFinite(Number(v))) return Number(v);
+    const v2 = fb[key];
+    if (v2 !== null && v2 !== undefined && Number.isFinite(Number(v2))) return Number(v2);
+    return null;
+  };
+  const vDef = pick("vw", "fcst_vw") ?? Number(m.vw ?? fb.vw ?? 0);
+  const dDef = pick("wind_dir", "fcst_wind_dir") ?? Number(m.wind_dir ?? fb.wind_dir ?? 270);
+  const v2000 = pick("vw_2000", "fcst_vw_2000") ?? Math.max(0, vDef * 0.72);
+  const v2500 = pick("vw_2500", "fcst_vw_2500") ?? vDef;
+  const v3000 = pick("vw_3000", "fcst_vw_3000") ?? Math.max(vDef, vDef * 1.18);
+  const d2000 = pick("wind_dir_2000", "fcst_wind_dir_2000") ?? dDef;
+  const d2500 = pick("wind_dir_2500", "fcst_wind_dir_2500") ?? dDef;
+  const d3000 = pick("wind_dir_3000", "fcst_wind_dir_3000") ?? dDef;
+  const gust = pick("vw_gust", "fcst_vw_gust") ?? Math.max(vDef, v2500 * 1.25);
+
+  const z = Number.isFinite(Number(zElev)) ? Number(zElev) : 2500;
+  let vw, dir, band;
+  if (z <= 2000) {
+    // Gentle linear attenuation below 2000 m (valley sheltering floor at 0.72x around 1400 m)
+    const scale = Math.max(0.72, Math.min(1.0, 1.0 - (2000 - z) / 2150));
+    vw = v2000 * scale;
+    dir = d2000;
+    band = 2000;
+  } else if (z <= 2500) {
+    const t = (z - 2000) / 500;
+    vw = v2000 + t * (v2500 - v2000);
+    dir = blendWindDirections(d2000, 1 - t, d2500, t) ?? dDef;
+    band = t < 0.5 ? 2000 : 2500;
+  } else if (z <= 3000) {
+    const t = (z - 2500) / 500;
+    vw = v2500 + t * (v3000 - v2500);
+    dir = blendWindDirections(d2500, 1 - t, d3000, t) ?? dDef;
+    band = t < 0.5 ? 2500 : 3000;
+  } else {
+    const scale = Math.min(1.12, 1.0 + (z - 3000) / 4500);
+    vw = v3000 * scale;
+    dir = d3000;
+    band = 3000;
+  }
+
+  return {
+    vw: Number(vw.toFixed(1)),
+    dir: Math.round(((dir % 360) + 360) % 360) % 360,
+    gust: Number(Math.max(vw, gust).toFixed(1)),
+    band,
+    source: m.wind_source || fb.wind_source || "arome_10m",
+    profile: {
+      z2000: { vw: Number(v2000.toFixed(1)), dir: Math.round(d2000) % 360 },
+      z2500: { vw: Number(v2500.toFixed(1)), dir: Math.round(d2500) % 360 },
+      z3000: { vw: Number(v3000.toFixed(1)), dir: Math.round(d3000) % 360 },
+    },
+  };
+}
+
+/**
+ * Fetch 72h Météo-France AROME/ARPEGE multi-level wind (10 m + gusts + 800/750/700 hPa)
+ * and snowfall summary for all massifs (chunked by 18), covering both the past 72h live
+ * window and the full-day forward J+1/J+2 forecast window (zero extra HTTP calls).
  */
 async function fetchLiveAromeSummary(massifKeys, forecastDateYmd = "") {
   const out = {};
   const nowMs = Date.now();
   const cutoffMs = nowMs - 72 * 3600 * 1000;
-  const parsedFcstEnd = forecastDateYmd ? Date.parse(`${forecastDateYmd.slice(0, 10)}T06:00:00Z`) : NaN;
-  const fcstEndMs = Number.isFinite(parsedFcstEnd) ? parsedFcstEnd : nowMs + 36 * 3600 * 1000;
+  // End of ski day (18:00 UTC) on target forecast date so daytime J+2 ridge winds are captured
+  const parsedFcstEnd = forecastDateYmd ? Date.parse(`${forecastDateYmd.slice(0, 10)}T18:00:00Z`) : NaN;
+  const fcstEndMs = Number.isFinite(parsedFcstEnd) ? parsedFcstEnd : nowMs + 48 * 3600 * 1000;
   const fcstCut72Ms = fcstEndMs - 72 * 3600 * 1000;
   const fcstCut24Ms = fcstEndMs - 24 * 3600 * 1000;
   const chunkSize = 18;
+  const hourlyVars =
+    "temperature_2m,precipitation,snowfall," +
+    "wind_speed_10m,wind_direction_10m,wind_gusts_10m," +
+    "wind_speed_800hPa,wind_direction_800hPa," +
+    "wind_speed_750hPa,wind_direction_750hPa," +
+    "wind_speed_700hPa,wind_direction_700hPa";
 
   for (let s = 0; s < massifKeys.length; s += chunkSize) {
     const chunk = massifKeys.slice(s, s + chunkSize).filter((k) => MASSIF_SPECS[k]);
@@ -567,11 +772,11 @@ async function fetchLiveAromeSummary(massifKeys, forecastDateYmd = "") {
     const elevs = chunk.map(() => 2500).join(",");
     const url =
       `${OPEN_METEO_MF_URL}?latitude=${lats}&longitude=${lons}&elevation=${elevs}` +
-      `&hourly=temperature_2m,precipitation,snowfall,wind_speed_10m,wind_direction_10m` +
+      `&hourly=${hourlyVars}` +
       `&past_days=3&forecast_days=3&wind_speed_unit=ms&timezone=UTC`;
 
     try {
-      const resp = await fetchWithTimeout(url, {}, 10000);
+      const resp = await fetchWithTimeout(url, {}, 12000);
       if (!resp.ok) continue;
       const raw = await resp.json();
       const list = Array.isArray(raw) ? raw : [raw];
@@ -580,18 +785,22 @@ async function fetchLiveAromeSummary(massifKeys, forecastDateYmd = "") {
         const item = list[idx];
         const h = item?.hourly;
         if (!h || !Array.isArray(h.time)) return;
+        const hasPressureLevels =
+          Array.isArray(h.wind_speed_750hPa) || Array.isArray(h.wind_speed_700hPa);
+
         let snow72 = 0;
-        let vwMax = 0;
-        let wx = 0;
-        let wy = 0;
+        let vw10Max = 0;
+        let gustMax = 0;
+        const lV2000 = [], lD2000 = [], lV2500 = [], lD2500 = [], lV3000 = [], lD3000 = [];
+
         let fSnow24 = 0;
         let fSnow72 = 0;
-        let fVwMax = 0;
-        let fWx = 0;
-        let fWy = 0;
+        let fGustMax = 0;
+        const fV2000 = [], fD2000 = [], fV2500 = [], fD2500 = [], fV3000 = [], fD3000 = [];
         let fTaSum = 0;
         let fTaCount = 0;
         let fCount = 0;
+
         for (let i = 0; i < h.time.length; i++) {
           const tMs = Date.parse(h.time[i] + "Z");
           if (!Number.isFinite(tMs)) continue;
@@ -600,23 +809,36 @@ async function fetchLiveAromeSummary(massifKeys, forecastDateYmd = "") {
           const ta = Number(h.temperature_2m?.[i] ?? 0);
           // Open-Meteo snowfall is in cm (1 cm fresh snow ≈ 1 mm SWE); fall back to cold precip (mm) if snowfall missing
           const snowCm = Math.max(0, sf > 0 ? sf : ta <= 1.0 ? pr : 0);
-          const vw = Math.max(0, Number(h.wind_speed_10m?.[i] || 0));
-          const wd = Number(h.wind_direction_10m?.[i] || 0);
-          const w3 = vw * vw * vw;
-          const rad = (wd * Math.PI) / 180;
+          const v10 = finiteNonNeg(h.wind_speed_10m?.[i]) ?? 0;
+          const d10 = finiteAngle(h.wind_direction_10m?.[i]);
+          const g10 = finiteNonNeg(h.wind_gusts_10m?.[i]) ?? v10;
+          const step = computeMultiLevelWindStep(
+            v10,
+            d10,
+            g10,
+            h.wind_speed_800hPa?.[i],
+            h.wind_direction_800hPa?.[i],
+            h.wind_speed_750hPa?.[i],
+            h.wind_direction_750hPa?.[i],
+            h.wind_speed_700hPa?.[i],
+            h.wind_direction_700hPa?.[i]
+          );
 
           if (tMs >= cutoffMs && tMs <= nowMs + 6 * 3600 * 1000) {
             snow72 += snowCm;
-            if (vw > vwMax) vwMax = vw;
-            wx += w3 * Math.sin(rad);
-            wy += w3 * Math.cos(rad);
+            if (v10 > vw10Max) vw10Max = v10;
+            if (g10 > gustMax) gustMax = g10;
+            lV2000.push(step.v2000); lD2000.push(step.d2000);
+            lV2500.push(step.v2500); lD2500.push(step.d2500);
+            lV3000.push(step.v3000); lD3000.push(step.d3000);
           }
           if (tMs >= fcstCut72Ms && tMs <= fcstEndMs) {
             fCount++;
             fSnow72 += snowCm;
-            if (vw > fVwMax) fVwMax = vw;
-            fWx += w3 * Math.sin(rad);
-            fWy += w3 * Math.cos(rad);
+            if (g10 > fGustMax) fGustMax = g10;
+            fV2000.push(step.v2000); fD2000.push(step.d2000);
+            fV2500.push(step.v2500); fD2500.push(step.d2500);
+            fV3000.push(step.v3000); fD3000.push(step.d3000);
             if (tMs >= fcstCut24Ms) {
               fSnow24 += snowCm;
               if (Number.isFinite(ta)) {
@@ -626,18 +848,39 @@ async function fetchLiveAromeSummary(massifKeys, forecastDateYmd = "") {
             }
           }
         }
-        const domDir = wx === 0 && wy === 0 ? null : ((Math.atan2(wx, wy) * 180) / Math.PI + 360) % 360;
-        const fDomDir = fWx === 0 && fWy === 0 ? null : ((Math.atan2(fWx, fWy) * 180) / Math.PI + 360) % 360;
+
+        const b2000 = summarizeWindBand(lV2000, lD2000);
+        const b2500 = summarizeWindBand(lV2500, lD2500);
+        const b3000 = summarizeWindBand(lV3000, lD3000);
         const entry = {
           snow72: Number(snow72.toFixed(1)),
-          vw: Number(vwMax.toFixed(1)),
-          wind_dir: domDir !== null ? Math.round(domDir) : null,
+          vw: b2500.vw,
+          vw_10m: Number(vw10Max.toFixed(1)),
+          vw_gust: Number(gustMax.toFixed(1)),
+          vw_2000: b2000.vw,
+          vw_2500: b2500.vw,
+          vw_3000: b3000.vw,
+          wind_dir: b2500.dir,
+          wind_dir_2000: b2000.dir,
+          wind_dir_2500: b2500.dir,
+          wind_dir_3000: b3000.dir,
+          wind_source: hasPressureLevels ? "arome_multilevel" : "arome_10m",
         };
         if (fCount >= 12) {
+          const fb2000 = summarizeWindBand(fV2000, fD2000);
+          const fb2500 = summarizeWindBand(fV2500, fD2500);
+          const fb3000 = summarizeWindBand(fV3000, fD3000);
           entry.fcst_snow24 = Number(fSnow24.toFixed(1));
           entry.fcst_snow72 = Number(fSnow72.toFixed(1));
-          entry.fcst_vw = Number(fVwMax.toFixed(1));
-          entry.fcst_wind_dir = fDomDir !== null ? Math.round(fDomDir) : entry.wind_dir;
+          entry.fcst_vw = fb2500.vw;
+          entry.fcst_vw_gust = Number(fGustMax.toFixed(1));
+          entry.fcst_vw_2000 = fb2000.vw;
+          entry.fcst_vw_2500 = fb2500.vw;
+          entry.fcst_vw_3000 = fb3000.vw;
+          entry.fcst_wind_dir = fb2500.dir !== null ? fb2500.dir : entry.wind_dir;
+          entry.fcst_wind_dir_2000 = fb2000.dir !== null ? fb2000.dir : entry.fcst_wind_dir;
+          entry.fcst_wind_dir_2500 = fb2500.dir !== null ? fb2500.dir : entry.fcst_wind_dir;
+          entry.fcst_wind_dir_3000 = fb3000.dir !== null ? fb3000.dir : entry.fcst_wind_dir;
           if (fTaCount > 0) entry.fcst_ta24 = Number((fTaSum / fTaCount).toFixed(1));
         }
         out[mk] = entry;
@@ -764,6 +1007,58 @@ function recordMassifHistory(history, massifs, maxDays = 14) {
     }
   }
   return mergeDangerHistory(history, incoming, maxDays);
+}
+
+function recordForecastHistory(fcstHistory, massifs, maxDays = 14) {
+  const incoming = {};
+  for (const m of massifs || []) {
+    if (!m || !m.key) continue;
+    const fd = m.date_r_j2 ? String(m.date_r_j2).slice(0, 10) : "";
+    const r = toDangerOrNull(m.r_j2);
+    if (fd && /^\d{4}-\d{2}-\d{2}$/.test(fd) && r !== null) {
+      incoming[m.key] = { [fd]: r };
+    }
+  }
+  return mergeDangerHistory(fcstHistory, incoming, maxDays);
+}
+
+/**
+ * Evaluate realized J+2 forecast skill against actual observed BERA danger levels
+ * stored in the rolling Firestore history.
+ */
+function computeForecastSkillSummary(fcstHistory, dangerHistory) {
+  let nPairs = 0;
+  let exact = 0;
+  let within1 = 0;
+  let absErrSum = 0;
+  let biasSum = 0;
+  const datesSet = new Set();
+
+  for (const [mk, fMap] of Object.entries(fcstHistory || {})) {
+    const oMap = dangerHistory && dangerHistory[mk];
+    if (!fMap || !oMap) continue;
+    for (const [d, rawPred] of Object.entries(fMap)) {
+      const pred = toDangerOrNull(rawPred);
+      const obs = toDangerOrNull(oMap[d]);
+      if (pred === null || obs === null) continue;
+      const err = pred - obs;
+      nPairs++;
+      if (err === 0) exact++;
+      if (Math.abs(err) <= 1) within1++;
+      absErrSum += Math.abs(err);
+      biasSum += err;
+      datesSet.add(d);
+    }
+  }
+
+  return {
+    n_pairs: nPairs,
+    n_days: datesSet.size,
+    exact_match_pct: nPairs > 0 ? Number(((100 * exact) / nPairs).toFixed(1)) : null,
+    within_1_pct: nPairs > 0 ? Number(((100 * within1) / nPairs).toFixed(1)) : null,
+    mae: nPairs > 0 ? Number((absErrSum / nPairs).toFixed(3)) : null,
+    bias: nPairs > 0 ? Number((biasSum / nPairs).toFixed(3)) : null,
+  };
 }
 
 function countHistoryDays(history) {
@@ -960,6 +1255,7 @@ function createBraManager(baseMeta, opts = {}) {
     hydrateSettled: false,
     gridRevisionTag: baseMeta.grid_patch_id || "",
     dangerHistory: recordMassifHistory({}, baseMassifs, 14),
+    forecastHistory: recordForecastHistory({}, baseMassifs, 14),
     backfillInFlight: null,
   };
 
@@ -996,12 +1292,14 @@ function createBraManager(baseMeta, opts = {}) {
 
   function buildCacheSnapshot() {
     recordMassifHistory(state.dangerHistory, state.liveMassifs, 14);
+    recordForecastHistory(state.forecastHistory, state.liveMassifs, 14);
     return {
       savedAtIso: new Date().toISOString(),
       source: state.source,
       lastMeteoMs: state.lastMeteoMs || 0,
       meteoUpdated: Boolean(state.meteoUpdated),
       dangerHistory: state.dangerHistory,
+      forecastHistory: state.forecastHistory,
       massifs: state.liveMassifs.map((m) => ({
         key: m.key,
         r1: m.r1,
@@ -1032,11 +1330,27 @@ function createBraManager(baseMeta, opts = {}) {
         snowline_s: m.snowline_s || 0,
         snow72: m.snow72,
         vw: m.vw,
+        vw_10m: m.vw_10m,
+        vw_gust: m.vw_gust,
+        vw_2000: m.vw_2000,
+        vw_2500: m.vw_2500,
+        vw_3000: m.vw_3000,
         wind_dir: m.wind_dir,
+        wind_dir_2000: m.wind_dir_2000,
+        wind_dir_2500: m.wind_dir_2500,
+        wind_dir_3000: m.wind_dir_3000,
+        wind_source: m.wind_source || "",
         fcst_snow24: m.fcst_snow24,
         fcst_snow72: m.fcst_snow72,
         fcst_vw: m.fcst_vw,
+        fcst_vw_gust: m.fcst_vw_gust,
+        fcst_vw_2000: m.fcst_vw_2000,
+        fcst_vw_2500: m.fcst_vw_2500,
+        fcst_vw_3000: m.fcst_vw_3000,
         fcst_wind_dir: m.fcst_wind_dir,
+        fcst_wind_dir_2000: m.fcst_wind_dir_2000,
+        fcst_wind_dir_2500: m.fcst_wind_dir_2500,
+        fcst_wind_dir_3000: m.fcst_wind_dir_3000,
         fcst_ta24: m.fcst_ta24,
       })),
     };
@@ -1156,13 +1470,29 @@ function createBraManager(baseMeta, opts = {}) {
           ? {
               snow72: met.snow72,
               vw: met.vw,
+              ...(Number.isFinite(met.vw_10m) ? { vw_10m: met.vw_10m } : {}),
+              ...(Number.isFinite(met.vw_gust) ? { vw_gust: met.vw_gust } : {}),
+              ...(Number.isFinite(met.vw_2000) ? { vw_2000: met.vw_2000 } : {}),
+              ...(Number.isFinite(met.vw_2500) ? { vw_2500: met.vw_2500 } : {}),
+              ...(Number.isFinite(met.vw_3000) ? { vw_3000: met.vw_3000 } : {}),
               wind_dir: met.wind_dir !== null && met.wind_dir !== undefined ? met.wind_dir : prev.wind_dir,
+              ...(met.wind_dir_2000 != null ? { wind_dir_2000: met.wind_dir_2000 } : {}),
+              ...(met.wind_dir_2500 != null ? { wind_dir_2500: met.wind_dir_2500 } : {}),
+              ...(met.wind_dir_3000 != null ? { wind_dir_3000: met.wind_dir_3000 } : {}),
+              ...(met.wind_source ? { wind_source: met.wind_source } : {}),
               ...(Number.isFinite(met.fcst_snow24) ? { fcst_snow24: met.fcst_snow24 } : {}),
               ...(Number.isFinite(met.fcst_snow72) ? { fcst_snow72: met.fcst_snow72 } : {}),
               ...(Number.isFinite(met.fcst_vw) ? { fcst_vw: met.fcst_vw } : {}),
+              ...(Number.isFinite(met.fcst_vw_gust) ? { fcst_vw_gust: met.fcst_vw_gust } : {}),
+              ...(Number.isFinite(met.fcst_vw_2000) ? { fcst_vw_2000: met.fcst_vw_2000 } : {}),
+              ...(Number.isFinite(met.fcst_vw_2500) ? { fcst_vw_2500: met.fcst_vw_2500 } : {}),
+              ...(Number.isFinite(met.fcst_vw_3000) ? { fcst_vw_3000: met.fcst_vw_3000 } : {}),
               ...(met.fcst_wind_dir !== null && met.fcst_wind_dir !== undefined
                 ? { fcst_wind_dir: met.fcst_wind_dir }
                 : {}),
+              ...(met.fcst_wind_dir_2000 != null ? { fcst_wind_dir_2000: met.fcst_wind_dir_2000 } : {}),
+              ...(met.fcst_wind_dir_2500 != null ? { fcst_wind_dir_2500: met.fcst_wind_dir_2500 } : {}),
+              ...(met.fcst_wind_dir_3000 != null ? { fcst_wind_dir_3000: met.fcst_wind_dir_3000 } : {}),
               ...(Number.isFinite(met.fcst_ta24) ? { fcst_ta24: met.fcst_ta24 } : {}),
             }
           : {}),
@@ -1173,6 +1503,7 @@ function createBraManager(baseMeta, opts = {}) {
     });
     state.liveCritSets = state.liveMassifs.map((m) => new Set(m.aspects));
     recordMassifHistory(state.dangerHistory, state.liveMassifs, 14);
+    recordForecastHistory(state.forecastHistory, state.liveMassifs, 14);
     state.latestBulletinDate = computeRepresentativeBulletinDate(state.liveMassifs);
     state.latestValidDate = computeRepresentativeValidDate(state.liveMassifs);
     state.latestForecastDate = computeRepresentativeForecastDate(state.liveMassifs, state.latestValidDate);
@@ -1294,6 +1625,9 @@ function createBraManager(baseMeta, opts = {}) {
         if (snap.dangerHistory && typeof snap.dangerHistory === "object") {
           mergeDangerHistory(state.dangerHistory, snap.dangerHistory, 14);
         }
+        if (snap.forecastHistory && typeof snap.forecastHistory === "object") {
+          mergeDangerHistory(state.forecastHistory, snap.forecastHistory, 14);
+        }
         const byKey = {};
         const metByKey = {};
         for (const m of snap.massifs) {
@@ -1303,13 +1637,29 @@ function createBraManager(baseMeta, opts = {}) {
               metByKey[m.key] = {
                 snow72: m.snow72,
                 vw: m.vw,
+                ...(Number.isFinite(m.vw_10m) ? { vw_10m: m.vw_10m } : {}),
+                ...(Number.isFinite(m.vw_gust) ? { vw_gust: m.vw_gust } : {}),
+                ...(Number.isFinite(m.vw_2000) ? { vw_2000: m.vw_2000 } : {}),
+                ...(Number.isFinite(m.vw_2500) ? { vw_2500: m.vw_2500 } : {}),
+                ...(Number.isFinite(m.vw_3000) ? { vw_3000: m.vw_3000 } : {}),
                 wind_dir: m.wind_dir ?? null,
+                ...(m.wind_dir_2000 != null ? { wind_dir_2000: m.wind_dir_2000 } : {}),
+                ...(m.wind_dir_2500 != null ? { wind_dir_2500: m.wind_dir_2500 } : {}),
+                ...(m.wind_dir_3000 != null ? { wind_dir_3000: m.wind_dir_3000 } : {}),
+                ...(m.wind_source ? { wind_source: m.wind_source } : {}),
                 ...(Number.isFinite(m.fcst_snow24) ? { fcst_snow24: m.fcst_snow24 } : {}),
                 ...(Number.isFinite(m.fcst_snow72) ? { fcst_snow72: m.fcst_snow72 } : {}),
                 ...(Number.isFinite(m.fcst_vw) ? { fcst_vw: m.fcst_vw } : {}),
+                ...(Number.isFinite(m.fcst_vw_gust) ? { fcst_vw_gust: m.fcst_vw_gust } : {}),
+                ...(Number.isFinite(m.fcst_vw_2000) ? { fcst_vw_2000: m.fcst_vw_2000 } : {}),
+                ...(Number.isFinite(m.fcst_vw_2500) ? { fcst_vw_2500: m.fcst_vw_2500 } : {}),
+                ...(Number.isFinite(m.fcst_vw_3000) ? { fcst_vw_3000: m.fcst_vw_3000 } : {}),
                 ...(m.fcst_wind_dir !== null && m.fcst_wind_dir !== undefined
                   ? { fcst_wind_dir: m.fcst_wind_dir }
                   : {}),
+                ...(m.fcst_wind_dir_2000 != null ? { fcst_wind_dir_2000: m.fcst_wind_dir_2000 } : {}),
+                ...(m.fcst_wind_dir_2500 != null ? { fcst_wind_dir_2500: m.fcst_wind_dir_2500 } : {}),
+                ...(m.fcst_wind_dir_3000 != null ? { fcst_wind_dir_3000: m.fcst_wind_dir_3000 } : {}),
                 ...(Number.isFinite(m.fcst_ta24) ? { fcst_ta24: m.fcst_ta24 } : {}),
               };
             }
@@ -1561,11 +1911,14 @@ function createBraManager(baseMeta, opts = {}) {
       laggingMassifs: cov.laggingKeys,
       upToDate: cov.allUpToDate,
       historyDaysStored: countHistoryDays(state.dangerHistory),
+      windMultilevelCount: state.liveMassifs.filter((m) => m && m.wind_source === "arome_multilevel").length,
+      forecastSkill: computeForecastSkillSummary(state.forecastHistory, state.dangerHistory),
     };
   }
 
   function getHistorySnapshot() {
     recordMassifHistory(state.dangerHistory, state.liveMassifs, 14);
+    recordForecastHistory(state.forecastHistory, state.liveMassifs, 14);
     const trends = {};
     for (const m of state.liveMassifs) {
       const vd = getMassifValidDate(m) || state.latestValidDate || "";
@@ -1576,6 +1929,8 @@ function createBraManager(baseMeta, opts = {}) {
       daysStored: countHistoryDays(state.dangerHistory),
       persistedAtIso: state.persistedAtIso,
       history: state.dangerHistory,
+      forecastHistory: state.forecastHistory,
+      forecastSkill: computeForecastSkillSummary(state.forecastHistory, state.dangerHistory),
       trends,
     };
   }
@@ -1641,6 +1996,9 @@ module.exports = {
   parseBeraXml,
   snowlineForAspect,
   dangerForElevation,
+  computeMultiLevelWindStep,
+  summarizeWindBand,
+  sampleWindAtElevation,
   getExpectedBraCycle,
   getMassifValidDate,
   computeRepresentativeBulletinDate,
@@ -1648,6 +2006,8 @@ module.exports = {
   computeCoverageStats,
   mergeDangerHistory,
   recordMassifHistory,
+  recordForecastHistory,
+  computeForecastSkillSummary,
   countHistoryDays,
   computeBeraTrendForMassif,
   createBraManager,

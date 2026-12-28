@@ -1,0 +1,197 @@
+"""Tests for multi-level real ridge wind and continuous performance monitoring."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+WEBAPP_DIR = ROOT / "webapp"
+
+
+def test_multilevel_wind_and_perf_monitor_node() -> None:
+    """Verify multi-level ridge wind physics, point/tile parity, forecast skill, and perfMonitor."""
+    js_test = r"""
+    const assert = require("assert");
+    const fs = require("fs");
+    const path = require("path");
+    const {
+      computeMultiLevelWindStep,
+      summarizeWindBand,
+      sampleWindAtElevation,
+      computeForecastSkillSummary,
+      recordForecastHistory,
+      createBraManager,
+    } = require("./bra_updater");
+    const { computeWindDriftFactor, compileMassifsList, renderTilePng } = require("./tile_renderer");
+    const { createPerfMonitor } = require("./perf_monitor");
+
+    // 1) Multi-level wind step guards underground 800/750 hPa in high-alpine massifs (e.g. Belledonne)
+    const belle = computeMultiLevelWindStep(
+      4.0, 219, 12.0,  // 10m + gust
+      3.8, 233,        // 800 hPa underground
+      5.5, 225,        // 750 hPa damped
+      18.7, 224        // 700 hPa free ridge flow (SW)
+    );
+    assert.ok(belle.v3000 > 14.5 && belle.v3000 < 16.0, `Expected ~15.3 m/s at 3000m, got ${belle.v3000}`);
+    assert.ok(belle.v2500 > 10.0 && belle.v2500 < 13.0, `Expected damped 750hPa guarded to ~11 m/s, got ${belle.v2500}`);
+    assert.ok(belle.v2000 > 5.5 && belle.v2000 < 8.5, `Expected 2000m > 10m surface, got ${belle.v2000}`);
+    assert.ok(belle.v3000 > belle.v2500 && belle.v2500 > belle.v2000, "Wind must increase monotonically with altitude");
+    assert.ok(Math.abs(belle.d2500 - 224) <= 5, `Expected SW (~224°) at 2500m, got ${belle.d2500}`);
+
+    // 2) Free-atmosphere Vercors (800 & 750 hPa above model DEM)
+    const vercors = computeMultiLevelWindStep(
+      4.0, 190, 11.0,
+      13.8, 197,
+      14.0, 222,
+      16.4, 246
+    );
+    assert.ok(vercors.v2000 > 9.5 && vercors.v2000 < 10.5, `Expected ~9.9 m/s at 2000m, got ${vercors.v2000}`);
+    assert.ok(vercors.v2500 > 10.5 && vercors.v2500 < 11.5, `Expected ~10.9 m/s at 2500m, got ${vercors.v2500}`);
+    assert.ok(Math.abs(vercors.d2500 - 222) <= 1, `Expected 222° SW at 2500m, got ${vercors.d2500}`);
+
+    // 3) Saltation-weighted summary ignores low-wind direction noise and resists 1h outlier
+    const band = summarizeWindBand(
+      [1.5, 1.5, 1.5, 1.5, 12.0, 11.0, 10.0, 2.0],
+      [90, 90, 90, 90, 225, 225, 225, 90]
+    );
+    assert.strictEqual(band.vw, 11.0);
+    assert.strictEqual(band.dir, 225);
+
+    // 4) Altitude interpolation smoothly transitions speed & circular direction across 350°/10° wrap
+    const mockM = {
+      vw: 10.0, wind_dir: 355, vw_gust: 16.0, wind_source: "arome_multilevel",
+      vw_2000: 7.0, vw_2500: 10.0, vw_3000: 15.0,
+      wind_dir_2000: 350, wind_dir_2500: 0, wind_dir_3000: 10,
+    };
+    const wLow = sampleWindAtElevation(mockM, 2000, false);
+    const wMid = sampleWindAtElevation(mockM, 2750, false);
+    const wHigh = sampleWindAtElevation(mockM, 3000, false);
+    assert.strictEqual(wLow.vw, 7.0);
+    assert.strictEqual(wMid.vw, 12.5);
+    assert.strictEqual(wHigh.vw, 15.0);
+    assert.ok(wMid.dir >= 3 && wMid.dir <= 7, `Circular wrap interp failed: ${wMid.dir}`);
+
+    // 5) computeWindDriftFactor is strictly zero-mean / symmetric across lee vs windward & bounded
+    const fCalm = computeWindDriftFactor(3.5, 20, 1.0, 15);
+    assert.strictEqual(fCalm, 1.0, "Below saltation threshold must be exact 1.0");
+    const fLee = computeWindDriftFactor(14.0, 25, 1.0, 15);
+    const fWindward = computeWindDriftFactor(14.0, 25, -1.0, -15);
+    assert.ok(fLee > 1.15 && fLee <= Math.exp(0.25), `Expected bounded lee load, got ${fLee}`);
+    assert.ok(Math.abs(fLee * fWindward - 1.0) < 1e-9, "Lee and windward factors must be exact inverses");
+    const fDryStrong = computeWindDriftFactor(14.0, 0, 1.0, 10);
+    assert.ok(fDryStrong > 1.02 && fDryStrong < 1.12, `Expected gentle dry transport load, got ${fDryStrong}`);
+
+    // 6) Forecast skill summary computes exact match, within ±1, MAE, and bias accurately
+    const fcstHist = {};
+    recordForecastHistory(fcstHist, [
+      { key: "vercors", date_r_j2: "2026-12-30", r_j2: 2 },
+      { key: "belledonne", date_r_j2: "2026-12-30", r_j2: 3 },
+      { key: "vanoise", date_r_j2: "2026-12-30", r_j2: 4 },
+    ]);
+    const obsHist = {
+      vercors: { "2026-12-30": 2 },
+      belledonne: { "2026-12-30": 2 },
+      vanoise: { "2026-12-30": 4 },
+    };
+    const skill = computeForecastSkillSummary(fcstHist, obsHist);
+    assert.strictEqual(skill.n_pairs, 3);
+    assert.strictEqual(skill.n_days, 1);
+    assert.strictEqual(skill.exact_match_pct, 66.7);
+    assert.strictEqual(skill.within_1_pct, 100.0);
+    assert.ok(Math.abs(skill.mae - 0.333) < 0.002);
+    assert.ok(Math.abs(skill.bias - 0.333) < 0.002);
+
+    // 7) perfMonitor tracks latency rings, cache hit rate, and health checks
+    const pm = createPerfMonitor({ reportPath: path.join(__dirname, "data", "perf_monitor.json") });
+    for (let i = 1; i <= 10; i++) {
+      pm.recordTile(i * 10, false);
+      pm.recordTile(0.5, true);
+      pm.recordInspect(2.5);
+    }
+    pm.recordRoute(18.0);
+    const snap = pm.getSnapshot({
+      braSync: {
+        activeMassifCount: 36,
+        upToDateCount: 36,
+        windMultilevelCount: 36,
+        meteoUpdated: true,
+        latestValidDate: "2026-12-29",
+        historyDaysStored: 10,
+        forecastSkill: skill,
+      },
+      gridSync: { appliedPatchId: "test-patch" },
+      ignStats: { cachedTiles: 12, hits: 45 },
+      snowpackDate: "2026-12-28",
+      nivoseDate: "2026-12-28",
+      nivoseStationsActive: 27,
+    });
+    assert.strictEqual(snap.health.level, "ok");
+    assert.strictEqual(snap.runtime.tile_cache_hit_pct, 50.0);
+    assert.strictEqual(snap.runtime.tile_render.n, 10);
+    assert.strictEqual(snap.runtime.inspect.n, 10);
+    assert.strictEqual(snap.runtime.route.n, 1);
+
+    // 8) Server samplePoint exposes altitude-stratified wind fields and /api/perf UI hooks exist
+    const srv = require("./server");
+    const ptLow = srv.samplePoint(45.16, 5.95, "live", "large_unspaced", false);
+    const ptFcst = srv.samplePoint(45.16, 5.95, "fcst", "large_unspaced", false);
+    assert.ok(ptLow && Number.isFinite(ptLow.wind_speed_kmh), "samplePoint must expose wind_speed_kmh");
+    assert.ok(ptLow.wind_profile && ptLow.wind_profile.z2000 && ptLow.wind_profile.z3000);
+    assert.ok(ptFcst && Number.isFinite(ptFcst.wind_dir_deg), "fcst samplePoint must expose wind_dir_deg");
+
+    const html = fs.readFileSync(path.join(__dirname, "public", "index.html"), "utf8");
+    assert.ok(html.includes('id="m-wind-sub"'), "Missing m-wind-sub in index.html");
+    assert.ok(html.includes('id="perf-modal"'), "Missing perf-modal in index.html");
+    assert.ok(html.includes('id="btn-perf-modal"'), "Missing btn-perf-modal in index.html");
+
+    // 9) Tile renders cleanly with 3-band compiled wind
+    const compiled = compileMassifsList(
+      srv.bra.state.baseMassifs,
+      srv.bra.state.baseCritSets,
+      srv.bra.state.liveMassifs,
+      srv.bra.state.liveCritSets
+    );
+    const png = renderTilePng(13, 4233, 2943, srv.REGIONS, compiled, false, 1.0, false, true, null);
+    assert.strictEqual(png[0], 0x89);
+    assert.strictEqual(png.toString("ascii", 1, 4), "PNG");
+
+    console.log("REAL_WIND_AND_PERF_OK");
+    """
+    proc = subprocess.run(
+        ["node", "-e", js_test],
+        cwd=str(WEBAPP_DIR),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "REAL_WIND_AND_PERF_OK" in proc.stdout
+
+
+def test_track_live_performance_offline(tmp_path: Path) -> None:
+    """Verify track_live_performance.py builds a valid schema offline."""
+    out_file = tmp_path / "perf_monitor.json"
+    proc = subprocess.run(
+        [
+            str(ROOT / ".venv" / "bin" / "python"),
+            str(ROOT / "scripts" / "track_live_performance.py"),
+            "--out",
+            str(out_file),
+            "--skip-network",
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["schema_version"] == 1
+    assert data["historical_9y"]["c2c"]["spatial_auroc_bra"] >= 0.68
+    assert data["historical_9y"]["skitour"]["spatial_auroc_bra"] >= 0.69
+    assert len(data["historical_9y"]["calibration_bins"]) == 5
+    assert len(data["daily_log"]) == 1

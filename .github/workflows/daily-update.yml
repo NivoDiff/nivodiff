@@ -89,13 +89,21 @@ jobs:
       - name: Run non-regression, 36-massif grid invariant & hot-reload tests
         run: |
           set -euo pipefail
-          PYTHONPATH=. pytest tests/test_audit_regressions.py tests/test_grid_invariants.py tests/test_live_grid_sync.py -q
+          PYTHONPATH=. pytest tests/test_audit_regressions.py tests/test_grid_invariants.py tests/test_live_grid_sync.py tests/test_real_wind_and_perf.py -q
+
+      - name: Update continuous performance & drift verification report
+        run: |
+          set -euo pipefail
+          PYTHONPATH=. python scripts/track_live_performance.py --out webapp/data/perf_monitor.json --bra-days 14 || true
 
       - name: Export compact 5-channel planar dynamic grid patch (~7.6 MB)
         id: export_patch
         run: |
           set -euo pipefail
           PYTHONPATH=. python scripts/export_live_grid_patch.py --out-dir dist/live_grids
+          if [ -f webapp/data/perf_monitor.json ]; then
+            cp webapp/data/perf_monitor.json dist/live_grids/perf_monitor.json
+          fi
           PATCH_ID=$(jq -r '.patch_id' dist/live_grids/live_patch_manifest.json)
           SP_DATE=$(jq -r '.snowpack_date' dist/live_grids/live_patch_manifest.json)
           NIV_N=$(jq -r '.nivose_stations_active' dist/live_grids/live_patch_manifest.json)
@@ -119,6 +127,9 @@ jobs:
           if gh release view live-grids >/dev/null 2>&1; then
             # Upload binary payloads BEFORE manifest so cold-starting Cloud Run instances never see a half-updated release
             gh release upload live-grids dist/live_grids/*_dyn.bin.gz --clobber
+            if [ -f dist/live_grids/perf_monitor.json ]; then
+              gh release upload live-grids dist/live_grids/perf_monitor.json --clobber
+            fi
             gh release upload live-grids dist/live_grids/live_patch_manifest.json --clobber
             gh release edit live-grids --title "Live SNOWPACK Grids (${SP_DATE})" --notes "${NOTES}"
           else

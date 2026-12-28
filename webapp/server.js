@@ -4,9 +4,10 @@ const express = require("express");
 const fs = require("fs");
 const path = require("path");
 const { Worker } = require("worker_threads");
-const { createBraManager, dangerForElevation, snowlineForAspect } = require("./bra_updater");
+const { createBraManager, dangerForElevation, snowlineForAspect, sampleWindAtElevation } = require("./bra_updater");
 const { createGridUpdater, applyPlanarChannelsInPlace } = require("./grid_updater");
 const { createStatsTracker } = require("./stats");
+const { createPerfMonitor } = require("./perf_monitor");
 const {
   createIgnDemCache,
   latLonToMetaKey,
@@ -28,6 +29,7 @@ const {
   computeFcstSnowDrop,
   computeFcstStormWeight,
   computeFcstCritWeight,
+  computeWindDriftFactor,
   compileMassifsList,
 } = require("./tile_renderer");
 
@@ -53,6 +55,7 @@ const app = express();
 app.use(express.json({ limit: "256kb" }));
 const stats = createStatsTracker();
 const ignDem = createIgnDemCache();
+const perfMonitor = createPerfMonitor();
 
 const DATA_DIR = path.join(__dirname, "data");
 const FRANCE_META_PATH = path.join(DATA_DIR, "france_meta.json");
@@ -603,7 +606,13 @@ function priorShiftProb(pSource) {
   return oddsT / (1 + oddsT);
 }
 
-function computePixelLiveRisk(pBase, pRefBaseIn, critWBase, dLive, critWLive, asp, sx, baseM, liveM) {
+function windDegToFrCompass(deg) {
+  const dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
+  const d = ((Number(deg || 0) % 360) + 360) % 360;
+  return dirs[Math.round(d / 45) % 8];
+}
+
+function computePixelLiveRisk(pBase, pRefBaseIn, critWBase, dLive, critWLive, asp, sx, baseM, liveM, zElev = 2500) {
   const lvlLive = Math.max(1, Math.min(5, Math.round(dLive)));
   const pRefBase = Math.max(0.015, Math.min(0.49, pRefBaseIn || 0.114));
   const pRefLive = BERA_REF_PROB[lvlLive] || 0.114;
@@ -618,19 +627,12 @@ function computePixelLiveRisk(pBase, pRefBaseIn, critWBase, dLive, critWLive, as
   const dCritCentered = (critWLive - critWBase) - (liveCritFrac - baseCritFrac);
   const mAspect = Math.abs(dCritCentered) < 1e-6 ? 1.0 : Math.pow(1.18, dCritCentered);
 
-  // Zero-mean live wind-drift redistribution: scours windward/exposed slopes (<1) and loads leeward/sheltered slopes (>1)
-  // without double-counting the massif-wide snowfall already embedded in Météo-France's BRA level.
-  let mMeteo = 1.0;
-  const vwLive = Number(liveM.vw || 0);
+  // Zero-mean altitude-stratified live wind-drift redistribution: scours windward/exposed slopes (<1)
+  // and loads leeward/sheltered slopes (>1) without shifting the massif-wide mean off Météo-France's BRA level.
+  const windHere = sampleWindAtElevation(liveM, zElev, false, baseM);
   const snowLive = Number(liveM.snow72 || 0);
-  if (vwLive > 4.0 && snowLive > 1.0) {
-    const lee = -Math.cos(((asp - (liveM.wind_dir ?? baseM.wind_dir ?? 270)) * Math.PI) / 180); // [-1, +1]
-    const sxNorm = Math.max(-1, Math.min(1, sx / 25.0)); // [-1, +1]
-    const windFactor = Math.max(0, Math.min(1, (vwLive - 4.0) / 10.0));
-    const snowFactor = Math.max(0, Math.min(1, snowLive / 30.0));
-    const deltaLog = Math.max(-0.25, Math.min(0.25, 0.22 * windFactor * snowFactor * (0.65 * lee + 0.35 * sxNorm)));
-    mMeteo = Math.exp(deltaLog);
-  }
+  const lee = -Math.cos(((asp - windHere.dir) * Math.PI) / 180); // [-1, +1]
+  const mMeteo = computeWindDriftFactor(windHere.vw, snowLive, lee, sx);
 
   let mLocal = mPhys * mAspect * mMeteo;
   if (mLocal < 0.45) mLocal = 0.45;
@@ -721,17 +723,12 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
 
   const baseM = bra.state.baseMassifs[rawMIdx];
   const liveM = bra.state.liveMassifs[rawMIdx];
-  const windDirLive = liveM.wind_dir ?? baseM.wind_dir ?? 270;
   const isFcst = scen === "fcst" || scen === "d3";
   const isRealFcst = isFcst && Boolean(reg.pFcstRefTable);
   const isLegacyD3 = isFcst && !isRealFcst;
-  const fcstWindDir =
-    liveM.fcst_wind_dir != null
-      ? Number(liveM.fcst_wind_dir)
-      : baseM.fcst_wind_dir != null
-        ? Number(baseM.fcst_wind_dir)
-        : windDirLive;
-  const windDirEff = isRealFcst ? fcstWindDir : windDirLive;
+
+  let windHere = sampleWindAtElevation(liveM, z, isRealFcst, baseM);
+  let windDirEff = windHere.dir;
 
   let sl = -1, asp = -1;
   let demSource = "copernicus_30m";
@@ -743,6 +740,13 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
       sl = ignMicro.slope;
       asp = ignMicro.aspect;
       demSource = "ign_8m";
+      // Re-sample altitude-stratified ridge wind at exact IGN ~8 m elevation
+      const windExact = sampleWindAtElevation(liveM, z, isRealFcst, baseM);
+      if (Math.abs(windExact.dir - windDirEff) >= 5) {
+        ignMicro = sampleMicroReliefAtLatLon(ignTile, lat, lon, windExact.dir) || ignMicro;
+      }
+      windHere = windExact;
+      windDirEff = windExact.dir;
     } else {
       const ignSample = sampleMetaTileAtLatLon(ignTile, lat, lon);
       if (ignSample) {
@@ -765,6 +769,7 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
   const asp8 = azToAsp8(asp);
   const sxGrid = bilerpU8(4) - 40;
   const sx = ignMicro ? ignMicro.sx8m : sxGrid;
+  const windLee = -Math.cos(((asp - windDirEff) * Math.PI) / 180);
 
   const p9 = sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, rawMIdx, isFcst ? 7 : 6, w00, w10, w01, w11, o00, o10, o01, o11, oNear) / 500.0;
   const ssk = bilerpModelU8(8) / 50.0;
@@ -779,7 +784,9 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
   const fcstDangerDelta = fcstDanger - liveRmax;
   const fcstSnow24 = Number(liveM.fcst_snow24 ?? baseM.fcst_snow24 ?? 0);
   const fcstSnow72 = Number(liveM.fcst_snow72 ?? baseM.fcst_snow72 ?? 0);
-  const fcstVw = Number(liveM.fcst_vw ?? baseM.fcst_vw ?? 0);
+  const fcstWind = sampleWindAtElevation(liveM, z, true, baseM);
+  const fcstVw = fcstWind.vw;
+  const fcstWindDir = fcstWind.dir;
   const fcstTa24 = Number(liveM.fcst_ta24 ?? baseM.fcst_ta24 ?? 0);
 
   let danger, critW, dLocal, dLocalRaw, mLocal, pLive;
@@ -799,7 +806,7 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     pLive = oddsLive / (1 + oddsLive);
   } else if (isLegacyD3) {
     danger = 3;
-    const lee = -Math.cos(((asp - windDirLive) * Math.PI) / 180);
+    const lee = -Math.cos(((asp - windHere.dir) * Math.PI) / 180);
     const leeW = Math.max(0, Math.min(1, (lee + 0.35) / 0.40));
     const northW = aspectCritWeight(asp, D3_NORTH_SET);
     critW = Math.max(leeW, northW);
@@ -816,7 +823,7 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     const critWBase = aspectCritWeight(asp, bra.state.baseCritSets[rawMIdx]);
     danger = dangerForElevation(liveM, z, lat, lon);
     critW = aspectCritWeight(asp, bra.state.liveCritSets[rawMIdx]);
-    const res = computePixelLiveRisk(p9, pRefBase, critWBase, danger, critW, asp, sxGrid, baseM, liveM);
+    const res = computePixelLiveRisk(p9, pRefBase, critWBase, danger, critW, asp, sxGrid, baseM, liveM, z);
     dLocal = res.dLocal;
     dLocalRaw = res.dLocalRaw;
     mLocal = res.mLocal;
@@ -881,6 +888,15 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     fcst_vw: Number(fcstVw.toFixed(1)),
     fcst_wind_dir: Math.round(fcstWindDir),
     fcst_ta24: Number(fcstTa24.toFixed(1)),
+    wind_speed_ms: windHere.vw,
+    wind_speed_kmh: Math.round(windHere.vw * 3.6),
+    wind_gust_kmh: Math.round(windHere.gust * 3.6),
+    wind_dir_deg: windHere.dir,
+    wind_dir_compass: windDegToFrCompass(windHere.dir),
+    wind_band_m: windHere.band,
+    wind_source: windHere.source,
+    wind_lee: Number(windLee.toFixed(2)),
+    wind_profile: windHere.profile,
     bera_accidentel: liveM.accidentel || "",
     bera_titre: liveM.titre || "",
     bera_comment: liveM.commentaire || "",
@@ -1008,14 +1024,46 @@ app.get("/api/bra/status", (_req, res) => {
       sat2: m.sat2 ?? null,
       snow72: m.snow72,
       vw: m.vw,
+      vw_10m: m.vw_10m ?? null,
+      vw_gust: m.vw_gust ?? null,
+      vw_2000: m.vw_2000 ?? null,
+      vw_2500: m.vw_2500 ?? null,
+      vw_3000: m.vw_3000 ?? null,
       wind_dir: m.wind_dir,
+      wind_dir_2000: m.wind_dir_2000 ?? null,
+      wind_dir_2500: m.wind_dir_2500 ?? null,
+      wind_dir_3000: m.wind_dir_3000 ?? null,
+      wind_source: m.wind_source || "arome_10m",
       fcst_snow24: m.fcst_snow24 ?? null,
       fcst_snow72: m.fcst_snow72 ?? null,
       fcst_vw: m.fcst_vw ?? null,
+      fcst_vw_gust: m.fcst_vw_gust ?? null,
+      fcst_vw_2000: m.fcst_vw_2000 ?? null,
+      fcst_vw_2500: m.fcst_vw_2500 ?? null,
+      fcst_vw_3000: m.fcst_vw_3000 ?? null,
       fcst_wind_dir: m.fcst_wind_dir ?? null,
+      fcst_wind_dir_2000: m.fcst_wind_dir_2000 ?? null,
+      fcst_wind_dir_2500: m.fcst_wind_dir_2500 ?? null,
+      fcst_wind_dir_3000: m.fcst_wind_dir_3000 ?? null,
       fcst_ta24: m.fcst_ta24 ?? null,
     })),
   });
+});
+
+app.get("/api/perf", async (_req, res) => {
+  await bra.hydrateFromFirestore().catch(() => {});
+  bra.maybeTriggerBackgroundRefresh();
+  res.set("Cache-Control", "no-store");
+  res.json(
+    perfMonitor.getSnapshot({
+      braSync: bra.getSyncSummary(),
+      gridSync: gridUpdater.getSyncSummary(),
+      ignStats: ignDem.stats(),
+      snowpackDate: META.snowpack_date || "",
+      nivoseDate: META.nivose_date || "",
+      nivoseStationsActive: Number(META.nivose_stations_active || 0),
+    })
+  );
 });
 
 app.post("/api/bra/refresh", async (req, res) => {
@@ -1220,6 +1268,7 @@ app.get("/api/search", async (req, res) => {
 });
 
 app.get("/api/inspect", async (req, res) => {
+  const t0 = performance.now();
   stats.record("inspect", req);
   bra.maybeTriggerBackgroundRefresh();
   const lat = parseFloat(req.query.lat);
@@ -1249,6 +1298,7 @@ app.get("/api/inspect", async (req, res) => {
   }
 
   const info = samplePoint(lat, lon, scen, group, tracked, ignTile);
+  perfMonitor.recordInspect(performance.now() - t0);
   if (!info) {
     return res.json({ outOfBounds: true, bounds: META.bounds });
   }
@@ -1267,6 +1317,7 @@ function haversineKm(lat1, lon1, lat2, lon2) {
 }
 
 app.post("/api/route", async (req, res) => {
+  const routeT0 = performance.now();
   stats.record("route", req);
   bra.maybeTriggerBackgroundRefresh();
   const rawPts = Array.isArray(req.body?.points) ? req.body.points : [];
@@ -1524,6 +1575,7 @@ app.post("/api/route", async (req, res) => {
     totalM: Math.round(distKm * 1000),
   };
 
+  perfMonitor.recordRoute(performance.now() - routeT0);
   return res.json({
     crux: chosen,
     waypointCount: pts.length,
@@ -1646,6 +1698,10 @@ function waitForTileWorkerIdle() {
 function finishActiveTileJob(outBuf, err) {
   const job = activeTileJob;
   activeTileJob = null;
+  if (job && job.startedAtMs != null) {
+    if (err) perfMonitor.recordError();
+    else perfMonitor.recordTile(performance.now() - job.startedAtMs, false);
+  }
   if (job && !job.cancelled && !job.res.destroyed && !job.res.writableEnded) {
     if (err) {
       job.res.status(500).end();
@@ -1903,8 +1959,10 @@ app.get("/api/tile/:z/:x/:y.png", async (req, res) => {
   const cacheKey = `${isD3 ? `fcst-${braVer}` : braVer}|${z}/${x}/${y}|${group}|${tracked ? 1 : 0}|${showRunout ? 1 : 0}|${demTag}`;
 
   // Fast path: serve cached tiles immediately on main thread
+  const tileT0 = performance.now();
   const cached = getCachedTile(cacheKey, braVer);
   if (cached) {
+    perfMonitor.recordTile(performance.now() - tileT0, true);
     res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${baseCacheMaxAge}` });
     return res.send(cached);
   }
@@ -1956,6 +2014,7 @@ app.get("/api/tile/:z/:x/:y.png", async (req, res) => {
 
   const job = {
     id: 0,
+    startedAtMs: tileT0,
     z,
     x,
     y,
@@ -2019,6 +2078,7 @@ module.exports = {
   gridUpdater,
   applyLiveGridPatch,
   stats,
+  perfMonitor,
   ignDem,
   REGIONS,
   samplePoint,
