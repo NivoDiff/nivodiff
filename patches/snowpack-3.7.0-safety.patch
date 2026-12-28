@@ -1,0 +1,127 @@
+diff --git a/snowpack/DataClasses.cc b/snowpack/DataClasses.cc
+index 725e4a5..e0467c4 100644
+--- a/snowpack/DataClasses.cc
++++ b/snowpack/DataClasses.cc
+@@ -1946,6 +1946,7 @@ SnowStation& SnowStation::operator=(const SnowStation& source) {
+ 		cos_sl = source.cos_sl;
+ 		sector = source.sector;
+ 		Cdata = source.Cdata;
++		delete Seaice;
+ 		if (source.Seaice != NULL) {
+ 			// Deep copy pointer to sea ice object
+ 			Seaice = new SeaIce(*source.Seaice);
+@@ -1964,7 +1965,7 @@ SnowStation& SnowStation::operator=(const SnowStation& source) {
+ 		mass_sum = source.mass_sum;
+ 		swe = source.swe;
+ 		lwc_sum = source.lwc_sum;
+-		lwc_sum_soil = source.lwc_sum;
++		lwc_sum_soil = source.lwc_sum_soil;
+ 		swc_sum_soil = source.swc_sum_soil;
+ 		hn = source.hn;
+ 		rho_hn = source.rho_hn;
+@@ -2325,7 +2326,7 @@ void SnowStation::reduceNumberOfElements(const size_t& rnE)
+ 	const double cH_old = cH;
+ 	cH = Ndata[nNodes-1].z + Ndata[nNodes-1].u;
+ 	if (mH!=Constants::undefined) mH -= (cH_old - cH);
+-	ErosionLevel = std::max(SoilNode, std::min(ErosionLevel, rnE-1));
++	ErosionLevel = (rnE > 0) ? std::max(SoilNode, std::min(ErosionLevel, rnE - 1)) : SoilNode;
+ }
+ 
+ /**
+diff --git a/snowpack/StabilityAlgorithms.cc b/snowpack/StabilityAlgorithms.cc
+index 6b5330e..c76ebe3 100644
+--- a/snowpack/StabilityAlgorithms.cc
++++ b/snowpack/StabilityAlgorithms.cc
+@@ -617,6 +617,10 @@ bool StabilityAlgorithms::getRelativeThresholdSum(SnowStation& Xdata)
+ 	vector<NodeData>& NDS = Xdata.Ndata;
+ 	vector<ElementData>& EMS = Xdata.Edata;
+ 	const size_t nE = EMS.size();
++	if (nE <= Xdata.SoilNode + 1) {
++		for (size_t ii = Xdata.SoilNode; ii <= nE; ii++) NDS[ii].ssi = 0.;
++		return true;
++	}
+ 	
+ 	const double cos_sl = Xdata.cos_sl;
+ 	const double hs_top = (NDS[nE].z+NDS[nE].u - NDS[Xdata.SoilNode].z) / cos_sl;
+@@ -631,7 +635,7 @@ bool StabilityAlgorithms::getRelativeThresholdSum(SnowStation& Xdata)
+ 		
+ 		vecRG.push_back( EMS[e].rg );
+         vecHard.push_back( EMS[e].hard );
+-        if (e > 0) {
++        if (e > Xdata.SoilNode) {
+             vecRG_diff.push_back(std::max(EMS[e+1].hard>EMS[e].hard ? fabs(EMS[e+1].rg - EMS[e].rg) : 0,
+                                           EMS[e-1].hard>EMS[e].hard ? fabs(EMS[e-1].rg - EMS[e].rg) : 0
+                                           ));
+diff --git a/snowpack/snowpackCore/Solver.cc b/snowpack/snowpackCore/Solver.cc
+index 987b3c9..3d68000 100644
+--- a/snowpack/snowpackCore/Solver.cc
++++ b/snowpack/snowpackCore/Solver.cc
+@@ -258,7 +258,7 @@ int ComputeBlockMatrix( SD_TMP_CON_MATRIX_DATA *pTmpMat, SD_BLOCK_MATRIX_DATA *p
+ }
+ 
+ #define ERROR_SOLVER(MSG)      { printf("++++Errror:%s:%d:%s\n", __FILE__, __LINE__, MSG); return(1); }
+-#define USER_ERROR(MSG) { printf("++++Errror:gs_SolveMatrix:%s\n", MSG); return 1; }
++#define USER_ERROR(MSG) { printf("++++Errror:gs_SolveMatrix:%s\n", MSG); return false; }
+ #define EXIT(MSG)  {  printf("++++Exit:%s:%d:%s\n", __FILE__, __LINE__, MSG);  exit(1);   }
+ 
+ #define BLOCK_INIT(BLOCK,pCOL0,pSIZE) { BLOCK.pC0 = pCOL0; BLOCK.pSize = pSIZE; }
+@@ -607,9 +607,11 @@ bool ds_Solve(const SD_MATRIX_WHAT& Code, SD_MATRIX_DATA *pMat, double *X)
+ 			ReleaseConMatrix(&pMat->Mat.Con);
+ 		} else if ( pMat->State == BlockMatrix  ){
+ 			ReleaseBlockMatrix(&pMat->Mat.Block);
+-		} else ERROR_SOLVER("Unknown matrix state");{
++		} else {
+ 			GD_FREE(pMat);
++			USER_ERROR("Unknown matrix state");
+ 		}
++		GD_FREE(pMat);
+ 	}
+ 
+ 	return success;
+diff --git a/snowpack/snowpackCore/VapourTransport.cc b/snowpack/snowpackCore/VapourTransport.cc
+index 1611786..cfe31e0 100644
+--- a/snowpack/snowpackCore/VapourTransport.cc
++++ b/snowpack/snowpackCore/VapourTransport.cc
+@@ -211,10 +211,22 @@ void VapourTransport::LayerToLayer(const CurrentMeteo& Mdata, SnowStation& Xdata
+ 	if (!enable_vapour_transport) {
+ 		// Only deal with the remaining ql (i.e., latent heat exchange at the surface)
+ 		const double topFlux = -ql / Constants::lh_sublimation;										//top layer flux (kg m-2 s-1)
+-		const double dM = std::max(-EMS[nE-1].theta[ICE] * (Constants::density_ice * EMS[nE-1].L), -(topFlux * sn_dt));
+-		// Correct latent heat flux, which should become 0. at this point. HACK: note that if we cannot satisfy the ql at this point, we overestimated the latent heat from soil.
+-		// We will not get mass from deeper layers, as to do that, one should work with enable_vapour_transport == true.
+-		ql -= dM / sn_dt * Constants::lh_sublimation;
++		double dM = -(topFlux * sn_dt);
++		if (dM < 0.) {
++			const double avail_water = std::max(0., EMS[nE-1].theta[WATER] - EMS[nE-1].VG.theta_r * (1. + Constants::eps)) * (Constants::density_water * EMS[nE-1].L);
++			const double min_ice = (EMS[nE-1].theta[SOIL] < Constants::eps) ? Snowpack::min_ice_content : 0.;
++			const double avail_ice = std::max(0., EMS[nE-1].theta[ICE] - min_ice) * (Constants::density_ice * EMS[nE-1].L);
++			if ((avail_water + avail_ice) < (topFlux * sn_dt)) {
++				dM = -(avail_water + avail_ice);
++				ql = 0.;
++			} else {
++				// Correct latent heat flux, which should become 0. at this point. HACK: note that if we cannot satisfy the ql at this point, we overestimated the latent heat from soil.
++				// We will not get mass from deeper layers, as to do that, one should work with enable_vapour_transport == true.
++				ql -= dM / sn_dt * Constants::lh_sublimation;
++			}
++		} else {
++			ql -= dM / sn_dt * Constants::lh_sublimation;
++		}
+ 		deltaM[nE-1] += dM;
+ 	} else {
+ 		ql=0;
+@@ -602,9 +614,12 @@ void VapourTransport::compSurfaceSublimation(const CurrentMeteo& Mdata, double&
+ 	}*/
+ 
+ 	Sdata.hoar += dHoar;
+-	NDS[nN-1].hoar += dHoar;
+-	if (NDS[nN-1].hoar < 0.) {
+-		NDS[nN-1].hoar = 0.;
++	const size_t nN_curr = Xdata.getNumberOfNodes();
++	if (nN_curr > 0) {
++		NDS[nN_curr-1].hoar += dHoar;
++		if (NDS[nN_curr-1].hoar < 0.) {
++			NDS[nN_curr-1].hoar = 0.;
++		}
+ 	}
+ 
+ 	// Surface hoar cannot exist when the top element is wet

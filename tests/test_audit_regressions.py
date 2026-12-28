@@ -969,5 +969,36 @@ def test_place_search_and_alphabetical_massifs() -> None:
     assert "SEARCH_TEST_OK" in proc.stdout
 
 
+def test_snowpack_370_safety_patch_and_ci_wiring() -> None:
+    """Verify the reproducible SNOWPACK 3.7.0 safety backport patch and CI wiring."""
+    patch_path = REPO_ROOT / "patches" / "snowpack-3.7.0-safety.patch"
+    build_script = REPO_ROOT / "scripts" / "build_patched_snowpack_370.sh"
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "daily-update.yml"
 
+    assert patch_path.is_file(), "Missing patches/snowpack-3.7.0-safety.patch"
+    assert build_script.is_file() and os.access(build_script, os.X_OK), "build_patched_snowpack_370.sh must be executable"
 
+    patch_txt = patch_path.read_text(encoding="utf-8")
+    touched = set()
+    for line in patch_txt.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split()
+            if len(parts) >= 4:
+                touched.add(parts[2].removeprefix("a/"))
+
+    # Safety-only scope: prevents crashes/leaks/OOB with 100% bit-exact 3.7.0 physics parity
+    assert touched == {
+        "snowpack/DataClasses.cc",
+        "snowpack/StabilityAlgorithms.cc",
+        "snowpack/snowpackCore/Solver.cc",
+        "snowpack/snowpackCore/VapourTransport.cc",
+    }, f"Unexpected files in 3.7.0 safety patch: {sorted(touched)}"
+    assert "delete Seaice;" in patch_txt
+    assert "lwc_sum_soil = source.lwc_sum_soil;" in patch_txt
+    assert "return false;" in patch_txt
+    assert "Snowpack::min_ice_content" in patch_txt
+    assert "Xdata.getNumberOfNodes()" in patch_txt
+
+    wf_txt = workflow_path.read_text(encoding="utf-8")
+    assert "patches/snowpack-3.7.0-safety.patch" in wf_txt
+    assert "scripts/build_patched_snowpack_370.sh" in wf_txt
