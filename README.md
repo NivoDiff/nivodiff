@@ -21,9 +21,9 @@ NivoDiff couples an open causal atmospheric assimilation pipeline (**Open-Meteo 
 
 ## Headline National Results (36 Massifs, 2016–2025)
 
-Evaluated across all 36 official Météo-France massifs (`n = 21,569` deduplicated dry-snow Task B outings), the deployed 3-band **NivoDiff** ensemble (`61` features at 0% BERA, `77` features with `+BERA`) outperforms Structured BERA across every temporal, spatial, and cross-range protocol ($p < 0.001$ everywhere):
+Evaluated across all 36 official Météo-France massifs (`n = 21,569` deduplicated dry-snow outings combining Camptocamp and Skitour), the deployed 3-band **NivoDiff** ensemble (`61` features at 0% BERA, `77` features with `+BERA`) outperforms the official Structured BERA bulletin across every temporal, spatial, and cross-range benchmark ($p < 0.001$ everywhere):
 
-| Protocol (Task B, 2016–2025) | $N$ | Structured BERA | **NivoDiff (0% BERA)** | **NivoDiff (+BERA, deployed)** | FoM@80% APR (BERA → NivoDiff) |
+| Protocol (2016–2025 dry-snow outings) | Outings ($N$) | Structured BERA (**AUROC**) | **NivoDiff 0% BERA (AUROC)** | **NivoDiff +BERA (AUROC)** | **FoM@80% APR** (BERA → NivoDiff) |
 |---|---:|---:|---:|---:|---:|
 | Exp 1b: 9-winter LOSO (Camptocamp) | 6,931 | 0.607 | **0.673** | **0.679** | 23.0% → **42.2%** |
 | Exp 2a: 7-region spatial CV (Camptocamp) | 6,931 | 0.598 | **0.685** | **0.690** | 25.1% → **45.6%** |
@@ -34,19 +34,27 @@ Evaluated across all 36 official Météo-France massifs (`n = 21,569` deduplicat
 
 *\*Disjoint-LOSO linear BERA FoM@80 (`21.2%`); raw integer BERA ties jump past 80% APR (`6.5%`).*
 
-- **Calibration**: Strictly nested 7-region spatial Platt scaling achieves **$\mathrm{ECE} = 0.50\%$** (`Brier = 0.0951`, `BSS = +4.40%`, strictly monotonic **6.3×** quintile contrast `3.5% → 22.1%`; `ECE = 0.58%` at 0% BERA) vs. `2.13%` for calibrated Structured BERA.
-- **Direct 8-winter 100%-France AERIS S2M (`v2024.1`) benchmark**: Official Météo-France MEPRA (`ACC_LEV = 0.548` C2C / `0.578` Skitour; `NAT_LEV = 0.603 / 0.568`) trails NivoDiff (`0.686` LOSO / `0.693` spatial / `0.664` cross-range on the same 8 winters) by 8–14 AUROC points, while our open ERA5/AROME + 27-Nivôse pipeline surpasses proprietary `SAFRAN + SNOWPACK + Crocus–MEPRA` (`0.680 / 0.684 / 0.652`) with zero train/live forcing domain shift.
+> **How to read this table (in plain language)**
+> - **AUROC (*Area Under the ROC Curve*, from `0.50` = random coin flip to `1.00` = perfect)**: Pick one random ski outing where snow instability was observed (avalanche, *whumpf*, or shooting cracks) and one random stable dry-snow outing. **AUROC is the probability that the model assigns a higher risk score to the unstable outing.** Moving from `~0.60–0.62` (BERA alone) to `~0.68–0.70` (NivoDiff) roughly **doubles predictive skill above chance** (`+0.10` → `+0.20`).
+> - **FoM@80% APR (*Freedom of Movement at 80% Avalanche Prevention Rate*)**: A practical ski-touring metric answering: *"If I set my go/no-go threshold strict enough to **avoid 80% of all unstable outings**, what share of the safe outings can I still ski?"* With BERA alone, avoiding 80% of instabilities forces canceling ~75–80% of safe trips (leaving only **~21–25%** freedom of movement); with NivoDiff, **~42–46%** of safe outings remain open — roughly **twice as much terrain skied for the exact same safety target**.
+> - **Validation protocols**:
+>   - **LOSO** (*Leave-One-Season-Out*): trained on 8 winters, tested blind on the 9th unseen winter.
+>   - **7-region spatial CV**: tested on unseen mountain regions.
+>   - **Cross-range LORO** (*Leave-One-Range-Out*): zero-shot test on a completely unseen mountain range (e.g., trained on the Alps, tested blind on the Pyrenees & Corsica).
+
+- **Probability calibration**: Strictly nested 7-region spatial Platt scaling achieves **$\mathrm{ECE} = 0.50\%$** (predicted risk probabilities match real-world instability rates within half a percentage point; `Brier = 0.0951`, `BSS = +4.40%`, vs. `2.13%` ECE for calibrated Structured BERA). The top 20% highest-risk outings record **6.3× more instabilities** than the safest 20% (`22.1%` vs. `3.5%`).
+- **Direct 8-winter 100%-France AERIS S2M (`v2024.1`) benchmark**: Official Météo-France MEPRA (`ACC_LEV = 0.548` C2C / `0.578` Skitour; `NAT_LEV = 0.603 / 0.568` AUROC) trails NivoDiff (`0.686` LOSO / `0.693` spatial / `0.664` cross-range on the same 8 winters) by 8–14 AUROC points, while our open ERA5/AROME + 27-Nivôse pipeline surpasses proprietary `SAFRAN + SNOWPACK + Crocus–MEPRA` (`0.680 / 0.684 / 0.652`) with zero train/live forcing domain shift.
 
 ## Repository Layout
 
 - `src/nivodiff/`: Python package (SAFRAN-lite Nivôse OI `safran_lite.py`, AERIS S2M `s2m.py`, differentiable physics, 2D Voellmy–Salm runout `voellmy_runout.py`, SNOWPACK 72 h dynamics `snowpack_dynamics.py`, BERA text & trends `bera_text.py`, hybrid two-head Bayes-factor models, calibration, live grid generation).
 - `patches/` & `scripts/build_patched_snowpack_370.sh`: Reproducible SLF SNOWPACK 3.7.0 build applying [`patches/snowpack-3.7.0-safety.patch`](patches/snowpack-3.7.0-safety.patch) (zero-regression anti-crash, memory-safety, solver, and OOB backports with 100% bit-exact 3.7.0 physics parity).
 - `scripts/`: Reproducible 9-winter national pipeline, SNOWPACK batch runner, training/evaluation (`train_v5e_france.py`, `eval_v5_era5_nivose.py`, `eval_s2m_benchmark.py`, `compute_final_paper_stats.py`), full-resolution ~143 m + ~30 m sparse `NDHR` + Voellmy–Salm runout grid builders (`build_webapp_france_grids.py`, `build_hr_topo.py`), compact live grid patch exporter (`export_live_grid_patch.py`), and anonymous traffic reader (`show_stats.py`).
-- `webapp/`: Node.js Express tile server and Leaflet frontend across all 36 massifs (full ~143 m NivoDiff grids + on-demand server-cached **~8 m IGN RGE ALTI** slope, aspect & multi-scale local topography — curvature, TPI, 8 m $S_x$, terrain traps — with seamless ~30 m Copernicus fallback and clamped 4×4 Catmull-Rom bicubic smoothing, 2D Voellmy–Salm 60 m physical runout with forest braking, IGN Plan IGN v2 / Ortho / 5 m mountain slopes toggle, alphabetical massif selector & IGN mountain place search bar, daily auto 16:00 BERA XML sync & Firestore trend history, live 2 h AROME + twice-daily SNOWPACK hot-reload, interactive GPX 1.1 route analysis, 4 SLF/Munter group options with neutral `FR ×1` default, and privacy-first Firestore stats).
+- `webapp/`: Node.js Express tile server and Leaflet frontend across all 36 massifs (full ~143 m NivoDiff grids + on-demand server-cached **~8 m IGN RGE ALTI** slope, aspect & multi-scale local topography — curvature, TPI, 8 m $S_x$, terrain traps — with seamless ~30 m Copernicus fallback and clamped 4×4 Catmull-Rom bicubic smoothing, 2D Voellmy–Salm 60 m physical runout with forest braking, IGN Plan IGN v2 / Ortho / 5 m mountain slopes toggle, alphabetical massif selector & IGN mountain place search bar, daily auto 16:00 BERA XML sync & Firestore trend history, live 2 h AROME + twice-daily SNOWPACK hot-reload, interactive GPX 1.1 route analysis with mobile docked profile, compact `?tr=` link sharing & A4 PDF briefing export, 4 SLF/Munter group options with neutral `FR ×1` default, continuous performance monitor, and privacy-first Firestore stats).
 - `.github/workflows/daily-update.yml`: Twice-daily (`05:30` and `17:30` Paris) automated patched SNOWPACK 3.7.0 rebuild, 36-massif grid refresh, compact ~7.6 MB patch publication to the rolling `live-grids` GitHub Release, and zero-downtime Cloud Run hot-reload (`POST /api/grids/refresh`).
 - `paper/`: LaTeX manuscript (`nivodiff_nhess.tex` / `nivodiff_nhess.pdf`), BibTeX references, and publication figures.
 - `assets/`: Project banner and icon assets (`nivodiff_banner.jpg`, `nivodiff_icon.png`).
-- `tests/`: 109-test Python, differentiable physics, SAFRAN-lite Nivôse OI, S2M/MEPRA, BERA text/trends, SNOWPACK dynamics, Voellmy–Salm runout, IGN 8 m topography, SNOWPACK 3.7.0 safety-patch & CI wiring, paper consistency, 36-massif grid invariants, Node.js API, and frontend non-regression suite (`pytest`).
+- `tests/`: 120-test Python, differentiable physics, SAFRAN-lite Nivôse OI, S2M/MEPRA, BERA text/trends, SNOWPACK dynamics, Voellmy–Salm runout, IGN 8 m topography, SNOWPACK 3.7.0 safety-patch & CI wiring, paper consistency, 36-massif grid invariants, Node.js API, PDF export, and frontend non-regression suite (`pytest`).
 
 ## Quick Start
 
