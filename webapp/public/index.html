@@ -50,6 +50,11 @@
       padding: 14px; display: flex; flex-direction: column; gap: 12px; z-index: 500;
     }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+    #analysis-cards { display: flex; flex-direction: column; gap: 12px; }
+    #route-summary-card { order: 1; }
+    #point-verdict-card { order: 2; }
+    #analysis-cards.point-first #point-verdict-card { order: 1; }
+    #analysis-cards.point-first #route-summary-card { order: 2; }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .seg { display: grid; gap: 4px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
     .seg-2 { grid-template-columns: 1fr 1fr; }
@@ -530,6 +535,8 @@
         </div>
       </div>
 
+      <!-- Analysis Cards (dynamically ordered: Trace/GPX first in trace mode, Point first in point-inspection mode) -->
+      <div id="analysis-cards">
       <!-- GPX / Route Summary Card -->
       <div id="route-summary-card" class="card" style="display:none;flex-direction:column;gap:8px;">
         <div class="row" style="align-items:flex-start;gap:8px;">
@@ -555,7 +562,7 @@
       </div>
 
       <!-- Selected Point / Route Verdict Card -->
-      <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+      <div id="point-verdict-card" class="card" style="display:flex;flex-direction:column;gap:10px;">
         <div class="row" style="align-items:flex-start;">
           <div style="min-width:0;">
             <div id="sel-tag" class="muted mono">Point inspecté</div>
@@ -611,6 +618,7 @@
             <div id="m-wind-sub" class="asp-sub">—</div>
           </div>
         </div>
+      </div>
       </div>
 
       <!-- Werner Munter Group Factors -->
@@ -2208,7 +2216,17 @@
       }
     }
 
-    window.toggleTrace = () => { state.traceMode = !state.traceMode; syncButtons(); };
+    function setAnalysisPriority(mode) {
+      const wrap = document.getElementById("analysis-cards");
+      if (!wrap) return;
+      wrap.classList.toggle("point-first", mode === "point");
+    }
+
+    window.toggleTrace = () => {
+      state.traceMode = !state.traceMode;
+      setAnalysisPriority(state.traceMode ? "route" : "point");
+      syncButtons();
+    };
     window.undoTrace = () => {
       if (traceUndoStack.length === 0) return;
       traceRedoStack.push(snapshotTrace());
@@ -2223,6 +2241,7 @@
       if (state.tracePts.length < 2 || isTraceClosedAtStart(state.tracePts)) return;
       pushTraceHistory();
       state.traceMode = false;
+      setAnalysisPriority("route");
       state.traceElevs = [];
       if (state.rawTracePts.length >= 2) {
         const nextRaw = buildRoundTripPoints(state.rawTracePts);
@@ -2251,6 +2270,7 @@
       state.traceElevs = [];
       state.traceName = "";
       state.traceMode = false;
+      setAnalysisPriority("point");
       if (traceLine) { map.removeLayer(traceLine); traceLine = null; }
       clearRouteOverlays();
       renderTraceWaypoints();
@@ -2287,6 +2307,7 @@
         traceUndoStack.length = 0;
         traceRedoStack.length = 0;
         state.traceMode = false;
+        setAnalysisPriority("route");
         state.traceName = name;
         state.rawTracePts = pts;
         state.traceElevs = [];
@@ -2340,6 +2361,7 @@
     map.on("click", (ev) => {
       const { lat, lng } = ev.latlng;
       if (state.traceMode) {
+        setAnalysisPriority("route");
         pushTraceHistory();
         state.rawTracePts = [];
         state.tracePts.push([lat, lng]);
@@ -2356,6 +2378,7 @@
           inspectPoint(lat, lng, false);
         }
       } else {
+        setAnalysisPriority("point");
         inspectPoint(lat, lng, true);
       }
     });

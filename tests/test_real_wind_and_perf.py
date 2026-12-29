@@ -236,6 +236,7 @@ def test_report_handler_and_map_trace_ux() -> None:
       assert.ok(html.includes("trace-start-pin") && html.includes("function renderTraceWaypoints()"), "Start pin and waypoint dot renderer missing");
       assert.ok(html.includes('id="btn-report-modal"') && html.includes('id="report-modal"'), "Report button or modal missing");
       assert.ok(html.includes('id="btn-share-trace"'), "Share trace button missing");
+      assert.ok(html.includes('id="analysis-cards"') && html.includes('id="point-verdict-card"') && html.includes("function setAnalysisPriority("), "Point vs GPX card priority swap missing");
       const runoutIdx = html.indexOf('id="chk-runout"');
       const munterIdx = html.indexOf('id="munter-factors-card"');
       assert.ok(runoutIdx > 0 && munterIdx > 0 && runoutIdx < munterIdx, "chk-runout must be outside and above #munter-factors-card");
