@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 WEBAPP_DIR = ROOT / "webapp"
@@ -145,14 +146,7 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     });
     assert.strictEqual(snapSlow.health.level, "degraded");
 
-    // 8) Server samplePoint exposes altitude-stratified wind fields and /api/perf UI hooks exist
-    const srv = require("./server");
-    const ptLow = srv.samplePoint(45.16, 5.95, "live", "large_unspaced", false);
-    const ptFcst = srv.samplePoint(45.16, 5.95, "fcst", "large_unspaced", false);
-    assert.ok(ptLow && Number.isFinite(ptLow.wind_speed_kmh), "samplePoint must expose wind_speed_kmh");
-    assert.ok(ptLow.wind_profile && ptLow.wind_profile.z2000 && ptLow.wind_profile.z3000);
-    assert.ok(ptFcst && Number.isFinite(ptFcst.wind_dir_deg), "fcst samplePoint must expose wind_dir_deg");
-
+    // 8) UI hooks always checked; server.js live-grid integration checked when binary grids exist locally
     const html = fs.readFileSync(path.join(__dirname, "public", "index.html"), "utf8");
     assert.ok(html.includes('id="m-wind-sub"'), "Missing m-wind-sub in index.html");
     assert.ok(html.includes('id="perf-modal"'), "Missing perf-modal in index.html");
@@ -162,16 +156,25 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     assert.ok(html.includes(".massif-bar .region-pill { display: none; }"), "Missing mobile region-pill hiding rule");
     assert.ok(html.includes("svg.onpointerdown") && html.includes("svg.onpointermove"), "Missing touch/pointer profile scrubbing");
 
-    // 9) Tile renders cleanly with 3-band compiled wind
-    const compiled = compileMassifsList(
-      srv.bra.state.baseMassifs,
-      srv.bra.state.baseCritSets,
-      srv.bra.state.liveMassifs,
-      srv.bra.state.liveCritSets
-    );
-    const png = renderTilePng(13, 4233, 2943, srv.REGIONS, compiled, false, 1.0, false, true, null);
-    assert.strictEqual(png[0], 0x89);
-    assert.strictEqual(png.toString("ascii", 1, 4), "PNG");
+    if (fs.existsSync(path.join(__dirname, "data", "alpes_grid.bin"))) {
+      const srv = require("./server");
+      const ptLow = srv.samplePoint(45.16, 5.95, "live", "large_unspaced", false);
+      const ptFcst = srv.samplePoint(45.16, 5.95, "fcst", "large_unspaced", false);
+      assert.ok(ptLow && Number.isFinite(ptLow.wind_speed_kmh), "samplePoint must expose wind_speed_kmh");
+      assert.ok(ptLow.wind_profile && ptLow.wind_profile.z2000 && ptLow.wind_profile.z3000);
+      assert.ok(ptFcst && Number.isFinite(ptFcst.wind_dir_deg), "fcst samplePoint must expose wind_dir_deg");
+
+      // 9) Tile renders cleanly with 3-band compiled wind
+      const compiled = compileMassifsList(
+        srv.bra.state.baseMassifs,
+        srv.bra.state.baseCritSets,
+        srv.bra.state.liveMassifs,
+        srv.bra.state.liveCritSets
+      );
+      const png = renderTilePng(13, 4233, 2943, srv.REGIONS, compiled, false, 1.0, false, true, null);
+      assert.strictEqual(png[0], 0x89);
+      assert.strictEqual(png.toString("ascii", 1, 4), "PNG");
+    }
 
     console.log("REAL_WIND_AND_PERF_OK");
     """
@@ -192,7 +195,7 @@ def test_track_live_performance_offline(tmp_path: Path) -> None:
     out_file = tmp_path / "perf_monitor.json"
     proc = subprocess.run(
         [
-            str(ROOT / ".venv" / "bin" / "python"),
+            sys.executable,
             str(ROOT / "scripts" / "track_live_performance.py"),
             "--out",
             str(out_file),
@@ -220,7 +223,6 @@ def test_report_handler_and_map_trace_ux() -> None:
     const fs = require("fs");
     const path = require("path");
     const { createReportHandler } = require("./report_handler");
-    const srv = require("./server");
 
     (async () => {
       // 1) Privacy invariant: recipient email must NEVER appear in client HTML/JS
@@ -240,7 +242,10 @@ def test_report_handler_and_map_trace_ux() -> None:
       const runoutIdx = html.indexOf('id="chk-runout"');
       const munterIdx = html.indexOf('id="munter-factors-card"');
       assert.ok(runoutIdx > 0 && munterIdx > 0 && runoutIdx < munterIdx, "chk-runout must be outside and above #munter-factors-card");
-      assert.ok(srv.reportHandler && typeof srv.reportHandler.submitReport === "function", "server.js must export reportHandler");
+      if (fs.existsSync(path.join(__dirname, "data", "alpes_grid.bin"))) {
+        const srv = require("./server");
+        assert.ok(srv.reportHandler && typeof srv.reportHandler.submitReport === "function", "server.js must export reportHandler");
+      }
 
       // 2b) Extract and round-trip test v2 encodeTraceParam / decodeTraceParam (settings + UTF-8 name + Alps/Pyrenees + large GPX)
       const codecStart = html.indexOf("function simplifyTraceDouglasPeucker(");

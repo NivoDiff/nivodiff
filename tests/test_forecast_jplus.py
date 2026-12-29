@@ -239,9 +239,10 @@ def test_node_forecast_jplus_parsing_and_parity() -> None:
       assert.strictEqual(lm.fcst_ta24, -4.2);
       assert.notStrictEqual(mgr.state.version, vBefore);
 
-      // 4) Live server integration check when grids exist
+      // 4) Live server integration check when binary grids exist locally (gitignored on CI runners)
       const metaPath = path.join(__dirname, "data", "france_meta.json");
-      if (fs.existsSync(metaPath)) {
+      const gridPath = path.join(__dirname, "data", "alpes_grid.bin");
+      if (fs.existsSync(metaPath) && fs.existsSync(gridPath)) {
         const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
         const srv = require("./server");
         if (meta.forecast_mode === "snowpack_arome_jplus") {
