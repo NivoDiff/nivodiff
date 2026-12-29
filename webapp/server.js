@@ -8,6 +8,7 @@ const { createBraManager, dangerForElevation, snowlineForAspect, sampleWindAtEle
 const { createGridUpdater, applyPlanarChannelsInPlace } = require("./grid_updater");
 const { createStatsTracker } = require("./stats");
 const { createPerfMonitor } = require("./perf_monitor");
+const { createReportHandler } = require("./report_handler");
 const {
   createIgnDemCache,
   latLonToMetaKey,
@@ -56,6 +57,7 @@ app.use(express.json({ limit: "256kb" }));
 const stats = createStatsTracker();
 const ignDem = createIgnDemCache();
 const perfMonitor = createPerfMonitor();
+const reportHandler = createReportHandler();
 
 const DATA_DIR = path.join(__dirname, "data");
 const FRANCE_META_PATH = path.join(DATA_DIR, "france_meta.json");
@@ -1066,6 +1068,12 @@ app.get("/api/perf", async (_req, res) => {
   );
 });
 
+app.post("/api/report", async (req, res) => {
+  const out = await reportHandler.submitReport(req.body, req);
+  res.set("Cache-Control", "no-store");
+  return res.status(out.status).json(out.payload);
+});
+
 app.post("/api/bra/refresh", async (req, res) => {
   await bra.hydrateFromFirestore().catch(() => {});
   const waitArome = req.query.waitArome === "1" || req.query.waitArome === "true";
@@ -1695,12 +1703,12 @@ function waitForTileWorkerIdle() {
   });
 }
 
-function finishActiveTileJob(outBuf, err) {
+function finishActiveTileJob(outBuf, err, cpuRenderMs = null) {
   const job = activeTileJob;
   activeTileJob = null;
   if (job && job.startedAtMs != null) {
     if (err) perfMonitor.recordError();
-    else perfMonitor.recordTile(performance.now() - job.startedAtMs, false);
+    else perfMonitor.recordTile(performance.now() - job.startedAtMs, false, cpuRenderMs);
   }
   if (job && !job.cancelled && !job.res.destroyed && !job.res.writableEnded) {
     if (err) {
@@ -1758,7 +1766,7 @@ function getTileWorker() {
     if (msg.error) {
       finishActiveTileJob(null, new Error(msg.error));
     } else {
-      finishActiveTileJob(Buffer.from(msg.ab), null);
+      finishActiveTileJob(Buffer.from(msg.ab), null, Number.isFinite(msg.renderMs) ? msg.renderMs : null);
     }
   });
   w.on("error", (err) => {
@@ -1789,6 +1797,7 @@ function dispatchNextTileJob() {
     if (!job.skipCache) {
       const hit = getCachedTile(job.cacheKey, braVer);
       if (hit) {
+        if (job.startedAtMs != null) perfMonitor.recordTile(performance.now() - job.startedAtMs, true);
         job.res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${job.cacheMaxAge}` });
         job.res.send(hit);
         continue;
@@ -2079,6 +2088,7 @@ module.exports = {
   applyLiveGridPatch,
   stats,
   perfMonitor,
+  reportHandler,
   ignDem,
   REGIONS,
   samplePoint,

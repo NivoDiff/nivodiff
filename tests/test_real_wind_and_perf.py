@@ -103,10 +103,11 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     assert.ok(Math.abs(skill.mae - 0.333) < 0.002);
     assert.ok(Math.abs(skill.bias - 0.333) < 0.002);
 
-    // 7) perfMonitor tracks latency rings, cache hit rate, and health checks
+    // 7) perfMonitor tracks pure CPU tile latency separately from end-to-end IGN/queue wait
     const pm = createPerfMonitor({ reportPath: path.join(__dirname, "data", "perf_monitor.json") });
     for (let i = 1; i <= 10; i++) {
-      pm.recordTile(i * 10, false);
+      // Simulate burst/IGN fetch wall time (up to 2500ms) while pure CPU render stays fast (~20-38ms)
+      pm.recordTile(i === 10 ? 2500 : i * 40, false, 18 + i * 2);
       pm.recordTile(0.5, true);
       pm.recordInspect(2.5);
     }
@@ -122,7 +123,7 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
         forecastSkill: skill,
       },
       gridSync: { appliedPatchId: "test-patch" },
-      ignStats: { cachedTiles: 12, hits: 45 },
+      ignStats: { cachedTiles: 12, hits: 45, misses: 12, errors: 0, lastFetchMs: 1120 },
       snowpackDate: "2026-12-28",
       nivoseDate: "2026-12-28",
       nivoseStationsActive: 27,
@@ -130,8 +131,19 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     assert.strictEqual(snap.health.level, "ok");
     assert.strictEqual(snap.runtime.tile_cache_hit_pct, 50.0);
     assert.strictEqual(snap.runtime.tile_render.n, 10);
+    assert.ok(snap.runtime.tile_render.p95_ms < 50, `Expected pure CPU p95 < 50ms, got ${snap.runtime.tile_render.p95_ms}`);
+    assert.ok(snap.runtime.tile_total.p95_ms >= 360, `Expected end-to-end total p95 to reflect burst/IGN wait, got ${snap.runtime.tile_total.p95_ms}`);
     assert.strictEqual(snap.runtime.inspect.n, 10);
     assert.strictEqual(snap.runtime.route.n, 1);
+
+    // Genuine CPU tile slowdown MUST still flag degraded
+    const pmSlow = createPerfMonitor({ reportPath: path.join(__dirname, "data", "perf_monitor.json") });
+    for (let i = 0; i < 10; i++) pmSlow.recordTile(650, false, 600);
+    const snapSlow = pmSlow.getSnapshot({
+      braSync: { activeMassifCount: 36, upToDateCount: 36, windMultilevelCount: 36, meteoUpdated: true, latestValidDate: "2026-12-29" },
+      snowpackDate: "2026-12-28",
+    });
+    assert.strictEqual(snapSlow.health.level, "degraded");
 
     // 8) Server samplePoint exposes altitude-stratified wind fields and /api/perf UI hooks exist
     const srv = require("./server");
@@ -145,6 +157,10 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     assert.ok(html.includes('id="m-wind-sub"'), "Missing m-wind-sub in index.html");
     assert.ok(html.includes('id="perf-modal"'), "Missing perf-modal in index.html");
     assert.ok(html.includes('id="btn-perf-modal"'), "Missing btn-perf-modal in index.html");
+    assert.ok(html.includes('id="mobile-profile-dock"'), "Missing mobile-profile-dock in index.html");
+    assert.ok(html.includes('id="mob-profile-svg"'), "Missing mob-profile-svg in index.html");
+    assert.ok(html.includes(".massif-bar .region-pill { display: none; }"), "Missing mobile region-pill hiding rule");
+    assert.ok(html.includes("svg.onpointerdown") && html.includes("svg.onpointermove"), "Missing touch/pointer profile scrubbing");
 
     // 9) Tile renders cleanly with 3-band compiled wind
     const compiled = compileMassifsList(
@@ -195,3 +211,190 @@ def test_track_live_performance_offline(tmp_path: Path) -> None:
     assert data["historical_9y"]["skitour"]["spatial_auroc_bra"] >= 0.69
     assert len(data["historical_9y"]["calibration_bins"]) == 5
     assert len(data["daily_log"]) == 1
+
+
+def test_report_handler_and_map_trace_ux() -> None:
+    """Verify problem report backend (anti-spam, hidden recipient, webhook/Resend/Firestore) and floating map trace UX."""
+    js_test = r"""
+    const assert = require("assert");
+    const fs = require("fs");
+    const path = require("path");
+    const { createReportHandler } = require("./report_handler");
+    const srv = require("./server");
+
+    (async () => {
+      // 1) Privacy invariant: recipient email must NEVER appear in client HTML/JS
+      const html = fs.readFileSync(path.join(__dirname, "public", "index.html"), "utf8");
+      assert.ok(!html.toLowerCase().includes("nivodiff@gmail.com"), "Recipient email must NOT be exposed in client HTML");
+
+      // 2) Floating map trace controls, enlarged undo/redo, start pin & waypoint dots, report modal
+      const mapStageIdx = html.indexOf('<div id="map-stage">');
+      const asideIdx = html.indexOf("<aside>");
+      const traceBarIdx = html.indexOf('id="trace-map-bar"');
+      assert.ok(mapStageIdx > 0 && traceBarIdx > mapStageIdx && traceBarIdx < asideIdx, "trace-map-bar must live inside #map-stage above <aside>");
+      assert.ok(html.includes('class="pill trace-hist-btn"'), "Undo/redo buttons must have enlarged trace-hist-btn class");
+      assert.ok(html.includes("trace-start-pin") && html.includes("function renderTraceWaypoints()"), "Start pin and waypoint dot renderer missing");
+      assert.ok(html.includes('id="btn-report-modal"') && html.includes('id="report-modal"'), "Report button or modal missing");
+      assert.ok(html.includes('id="btn-share-trace"'), "Share trace button missing");
+      assert.ok(html.includes('id="analysis-cards"') && html.includes('id="point-verdict-card"') && html.includes("function setAnalysisPriority("), "Point vs GPX card priority swap missing");
+      const runoutIdx = html.indexOf('id="chk-runout"');
+      const munterIdx = html.indexOf('id="munter-factors-card"');
+      assert.ok(runoutIdx > 0 && munterIdx > 0 && runoutIdx < munterIdx, "chk-runout must be outside and above #munter-factors-card");
+      assert.ok(srv.reportHandler && typeof srv.reportHandler.submitReport === "function", "server.js must export reportHandler");
+
+      // 2b) Extract and round-trip test v2 encodeTraceParam / decodeTraceParam (settings + UTF-8 name + Alps/Pyrenees + large GPX)
+      const codecStart = html.indexOf("function simplifyTraceDouglasPeucker(");
+      const codecEnd = html.indexOf("const sharedTrace = decodeTraceParam(");
+      assert.ok(codecStart > 0 && codecEnd > codecStart, "Trace URL codec functions missing");
+      const codecFn = new Function(html.slice(codecStart, codecEnd) + "\nreturn { encodeTraceParam, decodeTraceParam };");
+      const { encodeTraceParam, decodeTraceParam } = codecFn();
+
+      const samplePts = [
+        [45.19234, 6.01234],
+        [45.20111, 6.02876],
+        [42.87451, -0.43219],
+        [42.88102, -0.44987],
+      ];
+      const enc = encodeTraceParam(samplePts, {
+        scen: "fcst",
+        group: "small_spaced",
+        tracked: true,
+        showRunout: false,
+        overlay: "slopes",
+        basemap: "ortho",
+        dem: "30m",
+        name: "Col de la Pra — Belledonne",
+      });
+      assert.ok(enc.length > 0 && /^[A-Za-z0-9_-]+$/.test(enc), `Encoded trace must be URL-safe base64url: ${enc}`);
+      const dec = decodeTraceParam(enc);
+      assert.strictEqual(dec.pts.length, samplePts.length);
+      assert.strictEqual(dec.name, "Col de la Pra — Belledonne");
+      assert.deepStrictEqual(dec.settings, {
+        scen: "fcst",
+        group: "small_spaced",
+        tracked: true,
+        showRunout: false,
+        overlay: "slopes",
+        basemap: "ortho",
+        dem: "30m",
+      });
+      for (let i = 0; i < samplePts.length; i++) {
+        assert.ok(Math.abs(dec.pts[i][0] - samplePts[i][0]) < 2e-5, "Lat precision mismatch");
+        assert.ok(Math.abs(dec.pts[i][1] - samplePts[i][1]) < 2e-5, "Lon precision mismatch");
+      }
+
+      // Large 360-point synthetic GPX simplifies cleanly to compact URL (< 1400 chars)
+      const bigGpx = [];
+      for (let i = 0; i < 360; i++) {
+        bigGpx.push([45.15 + i * 0.00025 + Math.sin(i * 0.12) * 0.001, 5.95 + i * 0.0003]);
+      }
+      const encBig = encodeTraceParam(bigGpx, { group: "large_spaced", showRunout: true });
+      assert.ok(encBig.length < 1400, `Big GPX encoded length too long: ${encBig.length}`);
+      const decBig = decodeTraceParam(encBig);
+      assert.ok(decBig.pts.length >= 2 && decBig.pts.length <= 180, `Unexpected decoded count: ${decBig.pts.length}`);
+      assert.strictEqual(decBig.settings.group, "large_spaced");
+      assert.strictEqual(decBig.settings.showRunout, true);
+
+      // Backward compatibility with v1 tokens (no embedded settings)
+      const decV1 = decodeTraceParam("AcyPqQSc6UitPNSrAbE81KsB");
+      assert.strictEqual(decV1.pts.length, 3);
+      assert.strictEqual(decV1.settings, null);
+
+      // Corrupt strings return empty safely without throwing
+      assert.deepStrictEqual(decodeTraceParam("").pts, []);
+      assert.deepStrictEqual(decodeTraceParam("!!!invalid!!!").pts, []);
+      assert.deepStrictEqual(decodeTraceParam("AAAA").pts, []);
+
+      // 3) Validation, honeypot, webhook forwarding, Firestore persist callback, and rate limiting
+      const persisted = [];
+      const fetched = [];
+      const rh = createReportHandler({
+        webhookUrl: "https://script.google.com/macros/s/fake-test/exec",
+        webhookSecret: "s3cr3t",
+        emailTo: "nivodiff@gmail.com",
+        persistFn: async (rec) => { persisted.push(rec); },
+        fetchFn: async (url, init) => {
+          fetched.push({ url, body: JSON.parse(init.body) });
+          return { ok: true, status: 200 };
+        },
+      });
+
+      const fakeReq = { headers: { "x-forwarded-for": "203.0.113.10", "user-agent": "PytestUA/1.0" } };
+
+      // Too short message -> 400
+      const rShort = await rh.submitReport({ category: "bug", message: "hi" }, fakeReq);
+      assert.strictEqual(rShort.status, 400);
+      assert.strictEqual(rShort.payload.ok, false);
+
+      // Invalid email contact -> 400
+      const rBadMail = await rh.submitReport({ category: "bug", message: "Problème de tracé", contact: "pas-un-mail" }, fakeReq);
+      assert.strictEqual(rBadMail.status, 400);
+
+      // Honeypot filled -> silent 200, nothing persisted or emailed
+      const rBot = await rh.submitReport({ category: "bug", message: "Spam message here", website: "http://spam.example" }, fakeReq);
+      assert.strictEqual(rBot.status, 200);
+      assert.strictEqual(rBot.payload.id, "ignored");
+      assert.strictEqual(persisted.length, 0);
+      assert.strictEqual(fetched.length, 0);
+
+      // Valid submission -> persisted + forwarded via webhook to nivodiff@gmail.com
+      const rOk = await rh.submitReport({
+        category: "gpx",
+        message: "Le bouton annuler est super sur mobile !",
+        contact: "skieur@example.fr",
+        context: { massif: "Belledonne", scen: "live", viewport: "390x844", lat: 45.2, lon: 6.02 },
+      }, fakeReq);
+      assert.strictEqual(rOk.status, 200);
+      assert.strictEqual(rOk.payload.ok, true);
+      assert.strictEqual(rOk.payload.emailed, true);
+      assert.strictEqual(rOk.payload.stored, true);
+      assert.strictEqual(persisted.length, 1);
+      assert.strictEqual(fetched.length, 1);
+      assert.strictEqual(fetched[0].body.to, "nivodiff@gmail.com");
+      assert.strictEqual(fetched[0].body.secret, "s3cr3t");
+      assert.strictEqual(fetched[0].body.replyTo, "skieur@example.fr");
+      assert.ok(fetched[0].body.subject.includes("gpx") && fetched[0].body.subject.includes("Belledonne"));
+
+      // Rate limit: 5 total accepted per IP/hour -> 6th returns 429
+      for (let i = 0; i < 4; i++) {
+        const rr = await rh.submitReport({ category: "bug", message: `Report number ${i + 2}` }, fakeReq);
+        assert.strictEqual(rr.status, 200);
+      }
+      const rLimited = await rh.submitReport({ category: "bug", message: "Sixth report should be limited" }, fakeReq);
+      assert.strictEqual(rLimited.status, 429);
+
+      // Resend API fallback test
+      const resendCalls = [];
+      const rhResend = createReportHandler({
+        resendApiKey: "re_test_123",
+        emailTo: "nivodiff@gmail.com",
+        firestoreEnabled: false,
+        fetchFn: async (url, init) => {
+          resendCalls.push({ url, auth: init.headers.Authorization, body: JSON.parse(init.body) });
+          return { ok: true, status: 200 };
+        },
+      });
+      const rResend = await rhResend.submitReport({ category: "bra", message: "BRA Vercors absent" }, { headers: { "x-forwarded-for": "198.51.100.7" } });
+      assert.strictEqual(rResend.status, 200);
+      assert.strictEqual(rResend.payload.emailed, true);
+      assert.strictEqual(resendCalls.length, 1);
+      assert.strictEqual(resendCalls[0].url, "https://api.resend.com/emails");
+      assert.deepStrictEqual(resendCalls[0].body.to, ["nivodiff@gmail.com"]);
+
+      console.log("REPORT_AND_TRACE_UX_OK");
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+    """
+    proc = subprocess.run(
+        ["node", "-e", js_test],
+        cwd=str(WEBAPP_DIR),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "REPORT_AND_TRACE_UX_OK" in proc.stdout
+

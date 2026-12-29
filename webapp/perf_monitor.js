@@ -80,13 +80,14 @@ function createPerfMonitor(opts = {}) {
     }
   }
 
-  function recordTile(durationMs, cacheHit) {
+  function recordTile(durationMs, cacheHit, cpuRenderMs = null) {
     rings.tileTotal.push(durationMs);
     if (cacheHit) {
       counters.tileCacheHits++;
     } else {
       counters.tileCacheMisses++;
-      rings.tileRender.push(durationMs);
+      const cpuMs = Number.isFinite(cpuRenderMs) ? cpuRenderMs : durationMs;
+      rings.tileRender.push(cpuMs);
     }
   }
 
@@ -168,16 +169,18 @@ function createPerfMonitor(opts = {}) {
       });
     }
 
-    // 5) Tile rendering latency check
+    // 5) Pure CPU tile rendering latency check (isolated from external IGN HTTP fetches and burst queue wait)
     const renderStats = rings.tileRender.stats();
+    const totalStats = rings.tileTotal.stats();
     if (renderStats.n >= 5 && renderStats.p95_ms !== null) {
-      const latLevel = renderStats.p95_ms <= 250 ? "ok" : renderStats.p95_ms <= 600 ? "warn" : "degraded";
+      const latLevel = renderStats.p95_ms <= 200 ? "ok" : renderStats.p95_ms <= 450 ? "warn" : "degraded";
       bump(latLevel);
+      const totBit = totalStats.p50_ms !== null ? ` · bout-en-bout p50 ${totalStats.p50_ms} ms` : "";
       checks.push({
         id: "tile_latency",
-        label: "Latence rendu des tuiles",
+        label: "Latence rendu des tuiles (CPU)",
         status: latLevel,
-        detail: `p50 ${renderStats.p50_ms} ms · p95 ${renderStats.p95_ms} ms (${renderStats.n} tuiles)`,
+        detail: `CPU p50 ${renderStats.p50_ms} ms · p95 ${renderStats.p95_ms} ms${totBit} (${renderStats.n} tuiles)`,
       });
     }
 
@@ -197,11 +200,20 @@ function createPerfMonitor(opts = {}) {
 
     // 7) IGN 8m cache status
     if (ignStats && typeof ignStats === "object") {
+      const ignErrs = Number(ignStats.errors || 0);
+      const ignHits = Number(ignStats.hits || 0);
+      const ignMisses = Number(ignStats.misses || 0);
+      const ignLevel = ignErrs >= 5 && ignErrs > ignMisses * 0.5 ? "warn" : "ok";
+      bump(ignLevel);
+      const fetchBit = Number.isFinite(ignStats.lastFetchMs) && ignStats.lastFetchMs > 0
+        ? ` · fetch IGN ${ignStats.lastFetchMs} ms`
+        : "";
+      const errBit = ignErrs > 0 ? ` · ${ignErrs} err.` : "";
       checks.push({
         id: "ign_dem_8m",
         label: "Cache MNT IGN ~8 m",
-        status: "ok",
-        detail: `${ignStats.cachedTiles || 0} dalles en RAM · ${ignStats.hits || 0} hits`,
+        status: ignLevel,
+        detail: `${ignStats.cachedTiles || 0} dalles en RAM · ${ignHits} hits${fetchBit}${errBit}`,
       });
     }
 
