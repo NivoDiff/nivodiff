@@ -241,9 +241,9 @@ def test_report_handler_and_map_trace_ux() -> None:
       assert.ok(runoutIdx > 0 && munterIdx > 0 && runoutIdx < munterIdx, "chk-runout must be outside and above #munter-factors-card");
       assert.ok(srv.reportHandler && typeof srv.reportHandler.submitReport === "function", "server.js must export reportHandler");
 
-      // 2b) Extract and round-trip test encodeTraceParam / decodeTraceParam (Alps + negative-lon Pyrenees + large GPX)
+      // 2b) Extract and round-trip test v2 encodeTraceParam / decodeTraceParam (settings + UTF-8 name + Alps/Pyrenees + large GPX)
       const codecStart = html.indexOf("function simplifyTraceDouglasPeucker(");
-      const codecEnd = html.indexOf("const sharedTracePts = decodeTraceParam(");
+      const codecEnd = html.indexOf("const sharedTrace = decodeTraceParam(");
       assert.ok(codecStart > 0 && codecEnd > codecStart, "Trace URL codec functions missing");
       const codecFn = new Function(html.slice(codecStart, codecEnd) + "\nreturn { encodeTraceParam, decodeTraceParam };");
       const { encodeTraceParam, decodeTraceParam } = codecFn();
@@ -254,13 +254,32 @@ def test_report_handler_and_map_trace_ux() -> None:
         [42.87451, -0.43219],
         [42.88102, -0.44987],
       ];
-      const enc = encodeTraceParam(samplePts);
+      const enc = encodeTraceParam(samplePts, {
+        scen: "fcst",
+        group: "small_spaced",
+        tracked: true,
+        showRunout: false,
+        overlay: "slopes",
+        basemap: "ortho",
+        dem: "30m",
+        name: "Col de la Pra — Belledonne",
+      });
       assert.ok(enc.length > 0 && /^[A-Za-z0-9_-]+$/.test(enc), `Encoded trace must be URL-safe base64url: ${enc}`);
       const dec = decodeTraceParam(enc);
-      assert.strictEqual(dec.length, samplePts.length);
+      assert.strictEqual(dec.pts.length, samplePts.length);
+      assert.strictEqual(dec.name, "Col de la Pra — Belledonne");
+      assert.deepStrictEqual(dec.settings, {
+        scen: "fcst",
+        group: "small_spaced",
+        tracked: true,
+        showRunout: false,
+        overlay: "slopes",
+        basemap: "ortho",
+        dem: "30m",
+      });
       for (let i = 0; i < samplePts.length; i++) {
-        assert.ok(Math.abs(dec[i][0] - samplePts[i][0]) < 2e-5, "Lat precision mismatch");
-        assert.ok(Math.abs(dec[i][1] - samplePts[i][1]) < 2e-5, "Lon precision mismatch");
+        assert.ok(Math.abs(dec.pts[i][0] - samplePts[i][0]) < 2e-5, "Lat precision mismatch");
+        assert.ok(Math.abs(dec.pts[i][1] - samplePts[i][1]) < 2e-5, "Lon precision mismatch");
       }
 
       // Large 360-point synthetic GPX simplifies cleanly to compact URL (< 1400 chars)
@@ -268,15 +287,22 @@ def test_report_handler_and_map_trace_ux() -> None:
       for (let i = 0; i < 360; i++) {
         bigGpx.push([45.15 + i * 0.00025 + Math.sin(i * 0.12) * 0.001, 5.95 + i * 0.0003]);
       }
-      const encBig = encodeTraceParam(bigGpx);
+      const encBig = encodeTraceParam(bigGpx, { group: "large_spaced", showRunout: true });
       assert.ok(encBig.length < 1400, `Big GPX encoded length too long: ${encBig.length}`);
       const decBig = decodeTraceParam(encBig);
-      assert.ok(decBig.length >= 2 && decBig.length <= 180, `Unexpected decoded count: ${decBig.length}`);
+      assert.ok(decBig.pts.length >= 2 && decBig.pts.length <= 180, `Unexpected decoded count: ${decBig.pts.length}`);
+      assert.strictEqual(decBig.settings.group, "large_spaced");
+      assert.strictEqual(decBig.settings.showRunout, true);
 
-      // Corrupt strings return [] safely without throwing
-      assert.deepStrictEqual(decodeTraceParam(""), []);
-      assert.deepStrictEqual(decodeTraceParam("!!!invalid!!!"), []);
-      assert.deepStrictEqual(decodeTraceParam("AAAA"), []);
+      // Backward compatibility with v1 tokens (no embedded settings)
+      const decV1 = decodeTraceParam("AcyPqQSc6UitPNSrAbE81KsB");
+      assert.strictEqual(decV1.pts.length, 3);
+      assert.strictEqual(decV1.settings, null);
+
+      // Corrupt strings return empty safely without throwing
+      assert.deepStrictEqual(decodeTraceParam("").pts, []);
+      assert.deepStrictEqual(decodeTraceParam("!!!invalid!!!").pts, []);
+      assert.deepStrictEqual(decodeTraceParam("AAAA").pts, []);
 
       // 3) Validation, honeypot, webhook forwarding, Firestore persist callback, and rate limiting
       const persisted = [];
