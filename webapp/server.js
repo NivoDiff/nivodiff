@@ -4,9 +4,10 @@ const express = require("express");
 const fs = require("fs");
 const path = require("path");
 const { Worker } = require("worker_threads");
-const { createBraManager, dangerForElevation, snowlineForAspect } = require("./bra_updater");
+const { createBraManager, dangerForElevation, snowlineForAspect, sampleWindAtElevation } = require("./bra_updater");
 const { createGridUpdater, applyPlanarChannelsInPlace } = require("./grid_updater");
 const { createStatsTracker } = require("./stats");
+const { createPerfMonitor } = require("./perf_monitor");
 const {
   createIgnDemCache,
   latLonToMetaKey,
@@ -21,8 +22,14 @@ const {
   sampleHrAspect,
   sampleModelBicubicU8,
   bilerpAspect,
+  critSetToMask,
   d3CurveAt,
   d3RefProb,
+  fcstRefProbFast,
+  computeFcstSnowDrop,
+  computeFcstStormWeight,
+  computeFcstCritWeight,
+  computeWindDriftFactor,
   compileMassifsList,
 } = require("./tile_renderer");
 
@@ -48,6 +55,7 @@ const app = express();
 app.use(express.json({ limit: "256kb" }));
 const stats = createStatsTracker();
 const ignDem = createIgnDemCache();
+const perfMonitor = createPerfMonitor();
 
 const DATA_DIR = path.join(__dirname, "data");
 const FRANCE_META_PATH = path.join(DATA_DIR, "france_meta.json");
@@ -307,8 +315,96 @@ function liveBaseRefProb(reg, mIdx, baseM, zElev, lat = null, lon = null) {
   return BERA_REF_PROB[Math.max(1, Math.min(5, Math.round(dBase)))] || 0.114;
 }
 
+function computeFcstRefTable(buf, ny, nx, stride, nMassifs) {
+  const nSlots = nMassifs * LIVE_Z_BINS;
+  const binHists = new Array(nSlots);
+  const binCounts = new Int32Array(nSlots);
+  const mHists = new Array(nMassifs);
+  const mCounts = new Int32Array(nMassifs);
+  const total = ny * nx;
+
+  for (let i = 0; i < total; i++) {
+    const o = i * stride;
+    const mIdx = buf[o + 5];
+    if (mIdx === 255 || mIdx >= nMassifs) continue;
+    const sl = buf[o + 2];
+    if (sl < 30) continue;
+    const z = buf[o] | (buf[o + 1] << 8);
+    if (z < 900) continue;
+    const pByte = buf[o + 7];
+    let zb = Math.floor((z - LIVE_Z_MIN) / LIVE_Z_STEP);
+    if (zb < 0) zb = 0;
+    else if (zb >= LIVE_Z_BINS) zb = LIVE_Z_BINS - 1;
+    const sKey = mIdx * LIVE_Z_BINS + zb;
+    let h = binHists[sKey];
+    if (!h) {
+      h = new Uint32Array(256);
+      binHists[sKey] = h;
+    }
+    h[pByte]++;
+    binCounts[sKey]++;
+    let mh = mHists[mIdx];
+    if (!mh) {
+      mh = new Uint32Array(256);
+      mHists[mIdx] = mh;
+    }
+    mh[pByte]++;
+    mCounts[mIdx]++;
+  }
+
+  const histMedian = (h, count) => {
+    const half = count >> 1;
+    let acc = 0;
+    for (let v = 0; v < 256; v++) {
+      acc += h[v];
+      if (acc >= half) return Math.max(0.015, Math.min(0.49, v / 500.0));
+    }
+    return 0;
+  };
+
+  const table = new Float64Array(nSlots);
+  for (let mi = 0; mi < nMassifs; mi++) {
+    const baseOff = mi * LIVE_Z_BINS;
+    let anyPopulated = false;
+    for (let zb = 0; zb < LIVE_Z_BINS; zb++) {
+      const sKey = baseOff + zb;
+      if (binHists[sKey] && binCounts[sKey] >= 40) {
+        table[sKey] = histMedian(binHists[sKey], binCounts[sKey]);
+        anyPopulated = true;
+      }
+    }
+    if (anyPopulated) {
+      let first = -1, last = -1;
+      for (let zb = 0; zb < LIVE_Z_BINS; zb++) {
+        if (table[baseOff + zb] > 0) {
+          if (first < 0) first = zb;
+          last = zb;
+        }
+      }
+      for (let zb = 0; zb < first; zb++) table[baseOff + zb] = table[baseOff + first];
+      for (let zb = last + 1; zb < LIVE_Z_BINS; zb++) table[baseOff + zb] = table[baseOff + last];
+      let prev = first;
+      for (let zb = first + 1; zb <= last; zb++) {
+        if (table[baseOff + zb] > 0) {
+          for (let k = prev + 1; k < zb; k++) {
+            const t = (k - prev) / (zb - prev);
+            table[baseOff + k] = table[baseOff + prev] + (table[baseOff + zb] - table[baseOff + prev]) * t;
+          }
+          prev = zb;
+        }
+      }
+    } else if (mHists[mi] && mCounts[mi] >= 5) {
+      const med = histMedian(mHists[mi], mCounts[mi]);
+      for (let zb = 0; zb < LIVE_Z_BINS; zb++) table[baseOff + zb] = med;
+    }
+  }
+  return table;
+}
+
 // Load all regional binary terrain+NivoDiff grids (+ optional ~30 m sparse NDHR slope/aspect grids) into SharedArrayBuffers
 // so the background tile worker thread shares the exact same memory pages with zero extra RAM copy.
+const isRealFcstMeta = () => META.forecast_mode === "snowpack_arome_jplus";
+
 const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
   ? []
   : Array.isArray(META.regions)
@@ -333,6 +429,7 @@ const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
       }
 
       const pD3Curve = computeD3RefCurve(buf, r.ny, r.nx, stride);
+      const nMassifsInit = (META.massifs || []).length;
       return {
         key: r.key,
         ny: r.ny,
@@ -348,10 +445,11 @@ const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
         cOff,
         buf,
         pD3Curve,
-        pD3MassifScale: computeD3MassifOddsScale(buf, r.ny, r.nx, stride, pD3Curve, (META.massifs || []).length),
+        pD3MassifScale: computeD3MassifOddsScale(buf, r.ny, r.nx, stride, pD3Curve, nMassifsInit),
         pLiveRefTable: computeLiveBaseRefTable(
           buf, r.ny, r.nx, stride, META.massifs || [], latMax, lonMin, rScale, cScale, rOff, cOff
         ),
+        pFcstRefTable: isRealFcstMeta() ? computeFcstRefTable(buf, r.ny, r.nx, stride, nMassifsInit) : null,
         hr,
         hrRScale,
         hrCScale,
@@ -366,6 +464,7 @@ const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
         const rScale = (META.ny - 1) / (META.bounds[1] - META.bounds[0]);
         const cScale = (META.nx - 1) / (META.bounds[3] - META.bounds[2]);
         const pD3Curve = computeD3RefCurve(buf, META.ny, META.nx, stride);
+        const nMassifsInit = (META.massifs || []).length;
         return {
           key: "alpes_nord",
           ny: META.ny,
@@ -381,10 +480,11 @@ const REGIONS = process.env.NIVODIFF_SKIP_GRIDS === "1"
           cOff: 0,
           buf,
           pD3Curve,
-          pD3MassifScale: computeD3MassifOddsScale(buf, META.ny, META.nx, stride, pD3Curve, (META.massifs || []).length),
+          pD3MassifScale: computeD3MassifOddsScale(buf, META.ny, META.nx, stride, pD3Curve, nMassifsInit),
           pLiveRefTable: computeLiveBaseRefTable(
             buf, META.ny, META.nx, stride, META.massifs || [], META.bounds[1], META.bounds[2], rScale, cScale, 0, 0
           ),
+          pFcstRefTable: isRealFcstMeta() ? computeFcstRefTable(buf, META.ny, META.nx, stride, nMassifsInit) : null,
           hr: null,
           hrRScale: 0,
           hrCScale: 0,
@@ -506,7 +606,13 @@ function priorShiftProb(pSource) {
   return oddsT / (1 + oddsT);
 }
 
-function computePixelLiveRisk(pBase, pRefBaseIn, critWBase, dLive, critWLive, asp, sx, baseM, liveM) {
+function windDegToFrCompass(deg) {
+  const dirs = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"];
+  const d = ((Number(deg || 0) % 360) + 360) % 360;
+  return dirs[Math.round(d / 45) % 8];
+}
+
+function computePixelLiveRisk(pBase, pRefBaseIn, critWBase, dLive, critWLive, asp, sx, baseM, liveM, zElev = 2500) {
   const lvlLive = Math.max(1, Math.min(5, Math.round(dLive)));
   const pRefBase = Math.max(0.015, Math.min(0.49, pRefBaseIn || 0.114));
   const pRefLive = BERA_REF_PROB[lvlLive] || 0.114;
@@ -521,19 +627,12 @@ function computePixelLiveRisk(pBase, pRefBaseIn, critWBase, dLive, critWLive, as
   const dCritCentered = (critWLive - critWBase) - (liveCritFrac - baseCritFrac);
   const mAspect = Math.abs(dCritCentered) < 1e-6 ? 1.0 : Math.pow(1.18, dCritCentered);
 
-  // Zero-mean live wind-drift redistribution: scours windward/exposed slopes (<1) and loads leeward/sheltered slopes (>1)
-  // without double-counting the massif-wide snowfall already embedded in Météo-France's BRA level.
-  let mMeteo = 1.0;
-  const vwLive = Number(liveM.vw || 0);
+  // Zero-mean altitude-stratified live wind-drift redistribution: scours windward/exposed slopes (<1)
+  // and loads leeward/sheltered slopes (>1) without shifting the massif-wide mean off Météo-France's BRA level.
+  const windHere = sampleWindAtElevation(liveM, zElev, false, baseM);
   const snowLive = Number(liveM.snow72 || 0);
-  if (vwLive > 4.0 && snowLive > 1.0) {
-    const lee = -Math.cos(((asp - (liveM.wind_dir ?? baseM.wind_dir ?? 270)) * Math.PI) / 180); // [-1, +1]
-    const sxNorm = Math.max(-1, Math.min(1, sx / 25.0)); // [-1, +1]
-    const windFactor = Math.max(0, Math.min(1, (vwLive - 4.0) / 10.0));
-    const snowFactor = Math.max(0, Math.min(1, snowLive / 30.0));
-    const deltaLog = Math.max(-0.25, Math.min(0.25, 0.22 * windFactor * snowFactor * (0.65 * lee + 0.35 * sxNorm)));
-    mMeteo = Math.exp(deltaLog);
-  }
+  const lee = -Math.cos(((asp - windHere.dir) * Math.PI) / 180); // [-1, +1]
+  const mMeteo = computeWindDriftFactor(windHere.vw, snowLive, lee, sx);
 
   let mLocal = mPhys * mAspect * mMeteo;
   if (mLocal < 0.45) mLocal = 0.45;
@@ -624,18 +723,30 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
 
   const baseM = bra.state.baseMassifs[rawMIdx];
   const liveM = bra.state.liveMassifs[rawMIdx];
-  const windDirLive = liveM.wind_dir ?? baseM.wind_dir ?? 270;
+  const isFcst = scen === "fcst" || scen === "d3";
+  const isRealFcst = isFcst && Boolean(reg.pFcstRefTable);
+  const isLegacyD3 = isFcst && !isRealFcst;
+
+  let windHere = sampleWindAtElevation(liveM, z, isRealFcst, baseM);
+  let windDirEff = windHere.dir;
 
   let sl = -1, asp = -1;
   let demSource = "copernicus_30m";
   let ignMicro = null;
   if (ignTile) {
-    ignMicro = sampleMicroReliefAtLatLon(ignTile, lat, lon, windDirLive);
+    ignMicro = sampleMicroReliefAtLatLon(ignTile, lat, lon, windDirEff);
     if (ignMicro) {
       z = ignMicro.elev;
       sl = ignMicro.slope;
       asp = ignMicro.aspect;
       demSource = "ign_8m";
+      // Re-sample altitude-stratified ridge wind at exact IGN ~8 m elevation
+      const windExact = sampleWindAtElevation(liveM, z, isRealFcst, baseM);
+      if (Math.abs(windExact.dir - windDirEff) >= 5) {
+        ignMicro = sampleMicroReliefAtLatLon(ignTile, lat, lon, windExact.dir) || ignMicro;
+      }
+      windHere = windExact;
+      windDirEff = windExact.dir;
     } else {
       const ignSample = sampleMetaTileAtLatLon(ignTile, lat, lon);
       if (ignSample) {
@@ -658,18 +769,44 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
   const asp8 = azToAsp8(asp);
   const sxGrid = bilerpU8(4) - 40;
   const sx = ignMicro ? ignMicro.sx8m : sxGrid;
+  const windLee = -Math.cos(((asp - windDirEff) * Math.PI) / 180);
 
-  const isD3 = scen === "d3";
-  const p9 = sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, rawMIdx, isD3 ? 7 : 6, w00, w10, w01, w11, o00, o10, o01, o11, oNear) / 500.0;
+  const p9 = sampleModelBicubicU8(buf, ny, nx, stride, r0, c0, fr, fc, rawMIdx, isFcst ? 7 : 6, w00, w10, w01, w11, o00, o10, o01, o11, oNear) / 500.0;
   const ssk = bilerpModelU8(8) / 50.0;
   const ac = bilerpModelU8(9) / 100.0;
   const forestPct = stride >= 12 ? bilerpU8(10) : 0;
   const runoutAlpha = stride >= 12 ? bilerpU8(11) : 0;
 
+  const fcstDangerRaw = Number(liveM.r_j2 ?? liveM.fcst_danger ?? liveM.rmax ?? baseM.r_j2 ?? baseM.fcst_danger ?? baseM.rmax ?? 2);
+  const fcstDanger = Math.max(1, Math.min(5, Math.round(Number.isFinite(fcstDangerRaw) ? fcstDangerRaw : 2)));
+  const liveRmaxRaw = Number(liveM.rmax ?? liveM.r1 ?? baseM.rmax ?? 2);
+  const liveRmax = Math.max(1, Math.min(5, Math.round(Number.isFinite(liveRmaxRaw) ? liveRmaxRaw : 2)));
+  const fcstDangerDelta = fcstDanger - liveRmax;
+  const fcstSnow24 = Number(liveM.fcst_snow24 ?? baseM.fcst_snow24 ?? 0);
+  const fcstSnow72 = Number(liveM.fcst_snow72 ?? baseM.fcst_snow72 ?? 0);
+  const fcstWind = sampleWindAtElevation(liveM, z, true, baseM);
+  const fcstVw = fcstWind.vw;
+  const fcstWindDir = fcstWind.dir;
+  const fcstTa24 = Number(liveM.fcst_ta24 ?? baseM.fcst_ta24 ?? 0);
+
   let danger, critW, dLocal, dLocalRaw, mLocal, pLive;
-  if (isD3) {
+  if (isRealFcst) {
+    const dLiveHere = dangerForElevation(liveM, z, lat, lon);
+    danger = Math.max(1, Math.min(5, dLiveHere + fcstDangerDelta));
+    const liveCritMask = critSetToMask(bra.state.liveCritSets[rawMIdx]);
+    const fcstStormW = computeFcstStormWeight(fcstSnow72, fcstVw);
+    critW = computeFcstCritWeight(asp, liveCritMask, fcstWindDir, fcstStormW);
+    const pRef = fcstRefProbFast(reg, rawMIdx, z);
+    const pc = Math.max(1e-4, Math.min(1 - 1e-4, p9));
+    mLocal = Math.max(0.45, Math.min(2.50, (pc / (1 - pc)) / (pRef / (1 - pRef))));
+    dLocalRaw = danger + Math.log2(mLocal);
+    dLocal = Math.max(1.0, Math.min(5.0, dLocalRaw));
+    const pRefLive = BERA_REF_PROB[danger] || 0.114;
+    const oddsLive = (pRefLive / (1 - pRefLive)) * mLocal;
+    pLive = oddsLive / (1 + oddsLive);
+  } else if (isLegacyD3) {
     danger = 3;
-    const lee = -Math.cos(((asp - windDirLive) * Math.PI) / 180);
+    const lee = -Math.cos(((asp - windHere.dir) * Math.PI) / 180);
     const leeW = Math.max(0, Math.min(1, (lee + 0.35) / 0.40));
     const northW = aspectCritWeight(asp, D3_NORTH_SET);
     critW = Math.max(leeW, northW);
@@ -686,7 +823,7 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     const critWBase = aspectCritWeight(asp, bra.state.baseCritSets[rawMIdx]);
     danger = dangerForElevation(liveM, z, lat, lon);
     critW = aspectCritWeight(asp, bra.state.liveCritSets[rawMIdx]);
-    const res = computePixelLiveRisk(p9, pRefBase, critWBase, danger, critW, asp, sxGrid, baseM, liveM);
+    const res = computePixelLiveRisk(p9, pRefBase, critWBase, danger, critW, asp, sxGrid, baseM, liveM, z);
     dLocal = res.dLocal;
     dLocalRaw = res.dLocalRaw;
     mLocal = res.mLocal;
@@ -695,7 +832,8 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
   const inCrit = critW >= 0.5;
 
   const snowlineRaw = snowlineForAspect(liveM, asp);
-  const snowlineEff = snowlineRaw > 0 ? (isD3 ? Math.max(900, snowlineRaw - 250) : snowlineRaw) : 0;
+  const fcstSnowDrop = isRealFcst ? computeFcstSnowDrop(fcstSnow24, fcstTa24) : 250;
+  const snowlineEff = snowlineRaw > 0 ? (isFcst ? Math.max(900, snowlineRaw - fcstSnowDrop) : snowlineRaw) : 0;
   const isSnowFree = snowlineEff > 0 && z < snowlineEff;
   const runoutThresh = runoutThresholdForDanger(danger);
   const isRunoutExposed = !isSnowFree && sl < 30 && runoutAlpha >= runoutThresh && danger >= 2;
@@ -727,6 +865,9 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
       }
     : null;
 
+  const forecastDateEff = liveM.date_r_j2 || META.forecast_date || bra.state.latestForecastDate || "";
+  const forecastModeEff = isRealFcst ? "snowpack_arome_jplus" : (META.forecast_mode || "legacy_d3");
+
   return {
     lat: Number(lat.toFixed(5)),
     lon: Number(lon.toFixed(5)),
@@ -738,19 +879,38 @@ function samplePoint(lat, lon, scen, group, tracked, ignTile = null) {
     bera_validite: liveM.date_validite || "",
     bera_valid_date: liveM.valid_date || (liveM.date_validite ? String(liveM.date_validite).slice(0, 10) : liveM.date),
     bra_expected_valid_date: bra.getSyncSummary().expectedValidDate || "",
+    forecast_mode: forecastModeEff,
+    forecast_date: forecastDateEff,
+    r_j2: liveM.r_j2 ?? null,
+    fcst_danger: fcstDanger,
+    fcst_snow24: Number(fcstSnow24.toFixed(1)),
+    fcst_snow72: Number(fcstSnow72.toFixed(1)),
+    fcst_vw: Number(fcstVw.toFixed(1)),
+    fcst_wind_dir: Math.round(fcstWindDir),
+    fcst_ta24: Number(fcstTa24.toFixed(1)),
+    wind_speed_ms: windHere.vw,
+    wind_speed_kmh: Math.round(windHere.vw * 3.6),
+    wind_gust_kmh: Math.round(windHere.gust * 3.6),
+    wind_dir_deg: windHere.dir,
+    wind_dir_compass: windDegToFrCompass(windHere.dir),
+    wind_band_m: windHere.band,
+    wind_source: windHere.source,
+    wind_lee: Number(windLee.toFixed(2)),
+    wind_profile: windHere.profile,
     bera_accidentel: liveM.accidentel || "",
     bera_titre: liveM.titre || "",
     bera_comment: liveM.commentaire || "",
-    bera_sat1: isD3 ? 2 : (liveM.sat1 ?? null),
-    bera_sat2: isD3 ? 1 : (liveM.sat2 ?? null),
-    bera_alt: isD3 ? null : liveM.alt,
-    bera_loc1: isD3 ? "" : (liveM.loc1 || ""),
-    bera_loc2: isD3 ? "" : (liveM.loc2 || ""),
-    bera_r1: isD3 ? 3 : liveM.r1,
-    bera_r2: isD3 ? 3 : liveM.r2,
-    bera_r1_init: isD3 ? null : (liveM.r1_init ?? null),
-    bera_evol1: isD3 ? null : (liveM.evol1 ?? null),
-    bera_aspects: isD3 ? null : liveM.aspects,
+    bera_comment_j2: liveM.commentaire_j2 || "",
+    bera_sat1: isLegacyD3 ? 2 : (liveM.sat1 ?? null),
+    bera_sat2: isLegacyD3 ? 1 : (liveM.sat2 ?? null),
+    bera_alt: isFcst ? null : liveM.alt,
+    bera_loc1: isFcst ? "" : (liveM.loc1 || ""),
+    bera_loc2: isFcst ? "" : (liveM.loc2 || ""),
+    bera_r1: isFcst ? danger : liveM.r1,
+    bera_r2: isFcst ? danger : liveM.r2,
+    bera_r1_init: isFcst ? null : (liveM.r1_init ?? null),
+    bera_evol1: isFcst ? null : (liveM.evol1 ?? null),
+    bera_aspects: isLegacyD3 ? null : liveM.aspects,
     snowline_n: liveM.snowline_n || 0,
     snowline_s: liveM.snowline_s || 0,
     snowline_m: Math.round(snowlineEff),
@@ -817,6 +977,8 @@ app.get("/api/meta", async (req, res) => {
   res.json({
     ...META,
     target_date: braSync.latestValidDate || braSync.latestBulletinDate || META.target_date,
+    forecast_mode: META.forecast_mode || "legacy_d3",
+    forecast_date: braSync.latestForecastDate || META.forecast_date || "",
     massifs: bra.state.liveMassifs,
     braSync,
     gridSync: gridUpdater.getSyncSummary(),
@@ -828,6 +990,8 @@ app.get("/api/bra/status", (_req, res) => {
   res.set("Cache-Control", "no-store");
   res.json({
     snowpack_date: META.snowpack_date || "",
+    forecast_mode: META.forecast_mode || "legacy_d3",
+    forecast_date: bra.state.latestForecastDate || META.forecast_date || "",
     nivose_date: META.nivose_date || "",
     nivose_stations_active: Number(META.nivose_stations_active || 0),
     braSync: bra.getSyncSummary(),
@@ -843,6 +1007,10 @@ app.get("/api/bra/status", (_req, res) => {
       r1: m.r1,
       r2: m.r2,
       rmax: m.rmax,
+      r_j2: m.r_j2 ?? null,
+      date_r_j2: m.date_r_j2 || "",
+      commentaire_j2: m.commentaire_j2 || "",
+      fcst_danger: m.fcst_danger ?? m.r_j2 ?? m.rmax,
       r1_init: m.r1_init ?? null,
       evol1: m.evol1 ?? null,
       alt: m.alt,
@@ -856,9 +1024,46 @@ app.get("/api/bra/status", (_req, res) => {
       sat2: m.sat2 ?? null,
       snow72: m.snow72,
       vw: m.vw,
+      vw_10m: m.vw_10m ?? null,
+      vw_gust: m.vw_gust ?? null,
+      vw_2000: m.vw_2000 ?? null,
+      vw_2500: m.vw_2500 ?? null,
+      vw_3000: m.vw_3000 ?? null,
       wind_dir: m.wind_dir,
+      wind_dir_2000: m.wind_dir_2000 ?? null,
+      wind_dir_2500: m.wind_dir_2500 ?? null,
+      wind_dir_3000: m.wind_dir_3000 ?? null,
+      wind_source: m.wind_source || "arome_10m",
+      fcst_snow24: m.fcst_snow24 ?? null,
+      fcst_snow72: m.fcst_snow72 ?? null,
+      fcst_vw: m.fcst_vw ?? null,
+      fcst_vw_gust: m.fcst_vw_gust ?? null,
+      fcst_vw_2000: m.fcst_vw_2000 ?? null,
+      fcst_vw_2500: m.fcst_vw_2500 ?? null,
+      fcst_vw_3000: m.fcst_vw_3000 ?? null,
+      fcst_wind_dir: m.fcst_wind_dir ?? null,
+      fcst_wind_dir_2000: m.fcst_wind_dir_2000 ?? null,
+      fcst_wind_dir_2500: m.fcst_wind_dir_2500 ?? null,
+      fcst_wind_dir_3000: m.fcst_wind_dir_3000 ?? null,
+      fcst_ta24: m.fcst_ta24 ?? null,
     })),
   });
+});
+
+app.get("/api/perf", async (_req, res) => {
+  await bra.hydrateFromFirestore().catch(() => {});
+  bra.maybeTriggerBackgroundRefresh();
+  res.set("Cache-Control", "no-store");
+  res.json(
+    perfMonitor.getSnapshot({
+      braSync: bra.getSyncSummary(),
+      gridSync: gridUpdater.getSyncSummary(),
+      ignStats: ignDem.stats(),
+      snowpackDate: META.snowpack_date || "",
+      nivoseDate: META.nivose_date || "",
+      nivoseStationsActive: Number(META.nivose_stations_active || 0),
+    })
+  );
 });
 
 app.post("/api/bra/refresh", async (req, res) => {
@@ -1063,6 +1268,7 @@ app.get("/api/search", async (req, res) => {
 });
 
 app.get("/api/inspect", async (req, res) => {
+  const t0 = performance.now();
   stats.record("inspect", req);
   bra.maybeTriggerBackgroundRefresh();
   const lat = parseFloat(req.query.lat);
@@ -1070,7 +1276,7 @@ app.get("/api/inspect", async (req, res) => {
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
     return res.status(400).json({ error: "lat and lon required" });
   }
-  const scen = req.query.scen === "d3" ? "d3" : "live";
+  const scen = req.query.scen === "fcst" || req.query.scen === "d3" ? "fcst" : "live";
   const group = normalizeGroup(req.query.group);
   const tracked = req.query.tracked === "1" || req.query.tracked === "true";
   const useIgn = req.query.dem !== "30m";
@@ -1092,6 +1298,7 @@ app.get("/api/inspect", async (req, res) => {
   }
 
   const info = samplePoint(lat, lon, scen, group, tracked, ignTile);
+  perfMonitor.recordInspect(performance.now() - t0);
   if (!info) {
     return res.json({ outOfBounds: true, bounds: META.bounds });
   }
@@ -1110,6 +1317,7 @@ function haversineKm(lat1, lon1, lat2, lon2) {
 }
 
 app.post("/api/route", async (req, res) => {
+  const routeT0 = performance.now();
   stats.record("route", req);
   bra.maybeTriggerBackgroundRefresh();
   const rawPts = Array.isArray(req.body?.points) ? req.body.points : [];
@@ -1129,7 +1337,7 @@ app.post("/api/route", async (req, res) => {
     }
     pts.push([la, lo]);
   }
-  const scen = req.body.scen === "d3" ? "d3" : "live";
+  const scen = req.body.scen === "fcst" || req.body.scen === "d3" ? "fcst" : "live";
   const group = normalizeGroup(req.body.group);
   const tracked = Boolean(req.body.tracked);
   const useIgn = req.body.dem !== "30m";
@@ -1367,6 +1575,7 @@ app.post("/api/route", async (req, res) => {
     totalM: Math.round(distKm * 1000),
   };
 
+  perfMonitor.recordRoute(performance.now() - routeT0);
   return res.json({
     crux: chosen,
     waypointCount: pts.length,
@@ -1489,6 +1698,10 @@ function waitForTileWorkerIdle() {
 function finishActiveTileJob(outBuf, err) {
   const job = activeTileJob;
   activeTileJob = null;
+  if (job && job.startedAtMs != null) {
+    if (err) perfMonitor.recordError();
+    else perfMonitor.recordTile(performance.now() - job.startedAtMs, false);
+  }
   if (job && !job.cancelled && !job.res.destroyed && !job.res.writableEnded) {
     if (err) {
       job.res.status(500).end();
@@ -1524,6 +1737,7 @@ function getTileWorker() {
     pD3Curve: reg.pD3Curve,
     pD3MassifScale: reg.pD3MassifScale,
     pLiveRefTable: reg.pLiveRefTable,
+    pFcstRefTable: reg.pFcstRefTable || null,
     hrSab: reg.hr ? reg.hr.buf.buffer : null,
     hrNy: reg.hr ? reg.hr.ny : 0,
     hrNx: reg.hr ? reg.hr.nx : 0,
@@ -1635,6 +1849,8 @@ async function applyLiveGridPatch({ manifest, staged }) {
 
     META.snowpack_date = manifest.snowpack_date;
     if (manifest.built_at_utc) META.built_at_utc = manifest.built_at_utc;
+    if (manifest.forecast_mode) META.forecast_mode = manifest.forecast_mode;
+    if (manifest.forecast_date) META.forecast_date = manifest.forecast_date;
     if (manifest.nivose_date) META.nivose_date = manifest.nivose_date;
     if (Number.isFinite(manifest.nivose_stations_active)) {
       META.nivose_stations_active = Number(manifest.nivose_stations_active);
@@ -1670,6 +1886,7 @@ async function applyLiveGridPatch({ manifest, staged }) {
         reg.rOff,
         reg.cOff
       );
+      reg.pFcstRefTable = isRealFcstMeta() ? computeFcstRefTable(reg.buf, reg.ny, reg.nx, reg.stride, nMassifs) : null;
     }
 
     compiledMassifsVer = null;
@@ -1686,6 +1903,7 @@ async function applyLiveGridPatch({ manifest, staged }) {
           pD3Curve: reg.pD3Curve,
           pD3MassifScale: reg.pD3MassifScale,
           pLiveRefTable: reg.pLiveRefTable,
+          pFcstRefTable: reg.pFcstRefTable || null,
         })),
       });
     }
@@ -1729,7 +1947,7 @@ app.get("/api/tile/:z/:x/:y.png", async (req, res) => {
     return res.send(EMPTY_TILE_PNG);
   }
 
-  const isD3 = req.query.scen === "d3";
+  const isD3 = req.query.scen === "fcst" || req.query.scen === "d3";
   const group = normalizeGroup(req.query.group);
   const tracked = req.query.tracked === "1" || req.query.tracked === "true";
   const showRunout = req.query.runout !== "0";
@@ -1738,11 +1956,13 @@ app.get("/api/tile/:z/:x/:y.png", async (req, res) => {
   const baseCacheMaxAge = req.query.v ? 3600 : 300;
   const braVer = bra.state.version;
   const demTag = useIgn ? "ign" : "30m";
-  const cacheKey = `${isD3 ? "d3" : braVer}|${z}/${x}/${y}|${group}|${tracked ? 1 : 0}|${showRunout ? 1 : 0}|${demTag}`;
+  const cacheKey = `${isD3 ? `fcst-${braVer}` : braVer}|${z}/${x}/${y}|${group}|${tracked ? 1 : 0}|${showRunout ? 1 : 0}|${demTag}`;
 
   // Fast path: serve cached tiles immediately on main thread
+  const tileT0 = performance.now();
   const cached = getCachedTile(cacheKey, braVer);
   if (cached) {
+    perfMonitor.recordTile(performance.now() - tileT0, true);
     res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${baseCacheMaxAge}` });
     return res.send(cached);
   }
@@ -1794,6 +2014,7 @@ app.get("/api/tile/:z/:x/:y.png", async (req, res) => {
 
   const job = {
     id: 0,
+    startedAtMs: tileT0,
     z,
     x,
     y,
@@ -1857,6 +2078,7 @@ module.exports = {
   gridUpdater,
   applyLiveGridPatch,
   stats,
+  perfMonitor,
   ignDem,
   REGIONS,
   samplePoint,
@@ -1869,7 +2091,9 @@ module.exports = {
   formatSubLevel,
   computePixelLiveRisk,
   computeLiveBaseRefTable,
+  computeFcstRefTable,
   liveBaseRefProb,
+  fcstRefProbFast,
   parseHrGrid,
   sampleHrSlope,
   sampleHrAspect,

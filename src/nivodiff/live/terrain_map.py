@@ -249,8 +249,9 @@ def _load_latest_live_profiles(
     live_snowpack_dir: Path,
     massif_key: str,
     elevations: Tuple[int, ...] = (2100, 2500, 3000),
+    max_date: Optional[str] = None,
 ) -> Dict[Tuple[int, str], SnowProfile]:
-    """Load latest SNOWPACK 3.7.0 .pro virtual slope profiles from live_snowpack directory."""
+    """Load latest SNOWPACK 3.7.0 .pro virtual slope profiles (optionally capped at ``max_date``)."""
     profs: Dict[Tuple[int, str], SnowProfile] = {}
     for elev in elevations:
         # Match season directory e.g. oisans_2500m_2026-2027_live
@@ -264,7 +265,7 @@ def _load_latest_live_profiles(
                 pro_files = sorted(out_dir.glob(f"*_{idx_s}.pro"))
             if not pro_files:
                 continue
-            parsed_latest = parse_latest_snowpack_profile(pro_files[0])
+            parsed_latest = parse_latest_snowpack_profile(pro_files[0], max_date=max_date)
             if parsed_latest is not None:
                 profs[(elev, asp4)] = parsed_latest
     return profs

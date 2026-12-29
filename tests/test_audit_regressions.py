@@ -296,24 +296,34 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
         assert(Math.abs(wEdge - 0.5) < 1e-6);
         assert(Math.abs(srv.continuousAspectFR(0.5) - Math.SQRT2) < 1e-6);
 
-        // 4. Pic Saint-Michel non-regression: uniform BRA 3 in Simu R3, ~15° 60m mean slope (no cliff bleed),
+        // 4. Pic Saint-Michel non-regression: uniform J+ forecast danger (or BRA 3 in legacy D3), ~15° 60m mean slope,
         //    and finite outputs even if wind_dir is temporarily null!
         const ptD3 = srv.samplePoint(45.09273, 5.61470, "d3", "small_spaced", false);
+        const ptFcst = srv.samplePoint(45.09273, 5.61470, "fcst", "small_spaced", false);
         assert(ptD3 && ptD3.massif === "Vercors");
-        assert.strictEqual(ptD3.danger, 3);
+        assert.strictEqual(ptD3.danger, ptFcst.danger);
+        assert.strictEqual(ptD3.dLocal, ptFcst.dLocal);
+        const expFcstD = ptD3.forecast_mode === "snowpack_arome_jplus" ? ptD3.fcst_danger : 3;
+        assert.strictEqual(ptD3.danger, expFcstD);
         assert.strictEqual(ptD3.bera_alt, null);
         assert(ptD3.slope >= 12 && ptD3.slope <= 21, `Unexpected Pic St-Michel slope: ${ptD3.slope}`);
         assert(Number.isFinite(ptD3.rrNivo) && Number.isFinite(ptD3.dLocal));
 
-        // Temporarily null out Vercors wind_dir to ensure no NaN propagation in Simu R3
+        // Temporarily null out Vercors wind_dir to ensure no NaN propagation in forecast mode
         const vIdx = srv.bra.state.liveMassifs.findIndex((m) => m.key === "vercors");
         const savedLiveWd = srv.bra.state.liveMassifs[vIdx].wind_dir;
         const savedBaseWd = srv.bra.state.baseMassifs[vIdx].wind_dir;
+        const savedLiveFwd = srv.bra.state.liveMassifs[vIdx].fcst_wind_dir;
+        const savedBaseFwd = srv.bra.state.baseMassifs[vIdx].fcst_wind_dir;
         srv.bra.state.liveMassifs[vIdx].wind_dir = null;
         srv.bra.state.baseMassifs[vIdx].wind_dir = null;
-        const ptNullWd = srv.samplePoint(45.09273, 5.61470, "d3", "small_spaced", false);
+        srv.bra.state.liveMassifs[vIdx].fcst_wind_dir = null;
+        srv.bra.state.baseMassifs[vIdx].fcst_wind_dir = null;
+        const ptNullWd = srv.samplePoint(45.09273, 5.61470, "fcst", "small_spaced", false);
         srv.bra.state.liveMassifs[vIdx].wind_dir = savedLiveWd;
         srv.bra.state.baseMassifs[vIdx].wind_dir = savedBaseWd;
+        srv.bra.state.liveMassifs[vIdx].fcst_wind_dir = savedLiveFwd;
+        srv.bra.state.baseMassifs[vIdx].fcst_wind_dir = savedBaseFwd;
         assert(Number.isFinite(ptNullWd.rrNivo) && Number.isFinite(ptNullWd.critWeight), "NaN when wind_dir is null!");
       }
 
@@ -626,14 +636,15 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
         assert.ok(html.includes("function formatBraLocLabel("), "Missing formatBraLocLabel in index.html");
         assert.ok(html.includes("downsamplePoints(pts, 360)"), "Expected 360-point GPX sampling in index.html");
 
-        // 11. Simu Risque 3 centering across Haute-Ariège & Orlu (must center near 3.0, never collapse to 1.85 floor)
+        // 11. J+ forecast centering across Haute-Ariège & Orlu (must center near massif forecast danger, never collapse)
         if (srv) {
-          const ptHaD3 = srv.samplePoint(42.68, 1.72, "d3", "large_spaced", false);
-          const ptOrluD3 = srv.samplePoint(42.73, 1.86, "d3", "large_spaced", false);
+          const ptHaD3 = srv.samplePoint(42.68, 1.72, "fcst", "large_spaced", false);
+          const ptOrluD3 = srv.samplePoint(42.73, 1.86, "fcst", "large_spaced", false);
           for (const [lbl, pt] of [["Haute-Ariege", ptHaD3], ["Orlu", ptOrluD3]]) {
             assert.ok(pt && !pt.outOfBounds, `${lbl} test point should be inside BRA massif`);
             if (!pt.isSnowFree) {
-              assert.ok(pt.dLocal >= 2.3 && pt.dLocal <= 3.7, `${lbl} Simu R3 dLocal out of centered range: ${pt.dLocal}`);
+              const delta = pt.dLocalRaw - pt.danger;
+              assert.ok(delta >= -0.85 && delta <= 0.85, `${lbl} forecast delta out of centered range: ${delta} (dLocal=${pt.dLocal}, danger=${pt.danger})`);
             }
           }
         }

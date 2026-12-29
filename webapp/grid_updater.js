@@ -155,6 +155,10 @@ function createGridUpdater({ meta, regions, onApplyPatch, opts = {} }) {
     if (state.appliedPatchId && manifest.patch_id === state.appliedPatchId) {
       return { apply: false, reason: "up_to_date" };
     }
+    const localFcstMode = String(meta.forecast_mode || "");
+    if (localFcstMode === "snowpack_arome_jplus" && manifest.forecast_mode !== "snowpack_arome_jplus") {
+      return { apply: false, reason: "incompatible_forecast_mode" };
+    }
     const localSp = String(meta.snowpack_date || "");
     if (localSp && manifest.snowpack_date < localSp) {
       return { apply: false, reason: "stale_remote_date" };

@@ -418,12 +418,13 @@ def fetch_live_open_meteo_season(
     target_day: dt.date,
     season_start: dt.date,
     cache_dir: Path = DEFAULT_LIVE_V5E_CACHE_DIR / "open_meteo",
+    forecast_days: int = 3,
 ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], pd.Timestamp]:
-    """Fetch Oct 1..target_day 12:00 UTC hourly forcing for all 36 massifs (@2100m) + 27 Nivôse stations.
+    """Fetch Oct 1..(target_day + forecast_days - 1) 12:00 UTC hourly forcing for all 36 massifs + 27 Nivôses.
 
     Stitches Open-Meteo `era5_seamless` archive (`season_start .. target_day - 5d`) with live
-    `meteofrance` (AROME 2.5 km + ARPEGE, fallback `/v1/forecast`) for the recent 7-day window.
-    Returns ``(massif_dfs, station_dfs, stitch_cutoff_utc)``.
+    `meteofrance` (AROME 2.5 km + ARPEGE, fallback `/v1/forecast`) covering recent days AND real
+    +24h/+48h forecast horizons. Returns ``(massif_dfs, station_dfs, stitch_cutoff_utc)``.
     """
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -432,7 +433,9 @@ def fetch_live_open_meteo_season(
     today = min(target_day, dt.date.today())
     arch_end = min(target_day, today - dt.timedelta(days=5))
     arch_end_iso = arch_end.isoformat()
-    max_ts = pd.Timestamp(f"{target_day.isoformat()}T12:00:00Z")
+    fcst_days_clamped = max(1, min(5, int(forecast_days)))
+    end_horizon_day = target_day + dt.timedelta(days=fcst_days_clamped - 1)
+    max_ts = pd.Timestamp(f"{end_horizon_day.isoformat()}T12:00:00Z")
 
     massif_pts = [
         (mk, cfg.lat_center, cfg.lon_center, 2100.0) for mk, cfg in sorted(ALL_FRANCE_MASSIFS.items())
@@ -481,18 +484,18 @@ def fetch_live_open_meteo_season(
             )
             arch_cache_s.write_text(json.dumps(arch_stations), encoding="utf-8")
 
-    # 2) Recent live Météo-France AROME/ARPEGE stitch (past 7 days .. today)
+    # 2) Recent live + forward Météo-France AROME/ARPEGE stitch (past 7 days .. today + forecast_days - 1)
     past_days = min(14, max(7, (today - arch_end).days + 2))
     live_params = {
         "hourly": hourly_vars,
         "past_days": past_days,
-        "forecast_days": 1,
+        "forecast_days": fcst_days_clamped,
         "wind_speed_unit": "ms",
         "timezone": "UTC",
     }
 
     def _fetch_live_pair(pts: Sequence[Tuple[str, float, float, float]], tag: str) -> Dict[str, dict]:
-        live_cache = Path(cache_dir) / f"live_{tag}_{today.isoformat()}.json"
+        live_cache = Path(cache_dir) / f"live_{tag}_{today.isoformat()}_f{fcst_days_clamped}.json"
         if live_cache.exists() and live_cache.stat().st_size > 2000:
             age_s = time.time() - live_cache.stat().st_mtime
             if age_s < 7200:
@@ -513,6 +516,12 @@ def fetch_live_open_meteo_season(
             print(f"  WARNING Open-Meteo forecast failed ({exc}); using cached live/archive feed", flush=True)
         if live_cache.exists() and live_cache.stat().st_size > 2000:
             return json.loads(live_cache.read_text(encoding="utf-8"))
+        prev_live = sorted(
+            (p for p in Path(cache_dir).glob(f"live_{tag}_*.json") if p.stat().st_size > 2000),
+            key=lambda p: p.stat().st_mtime,
+        )
+        if prev_live:
+            return json.loads(prev_live[-1].read_text(encoding="utf-8"))
         return {}
 
     live_massifs = _fetch_live_pair(massif_pts, "massifs")
@@ -617,11 +626,38 @@ class SafranLiteOI:
 
             edf = era_station_dfs.get(sid)
             if edf is not None and len(edf) > 0:
-                edf_i = edf.drop_duplicates("timestamp").set_index("timestamp").reindex(base_idx).ffill().bfill()
+                edf_i = self._reindex_synoptic_diurnal(edf, base_idx)
                 self.T_era_st[:, j] = edf_i["temperature_c"].to_numpy(dtype=np.float64)
                 self.RH_era_st[:, j] = edf_i["rh_pct"].to_numpy(dtype=np.float64)
                 self.has_era_st[j] = True
                 self.era_st_dfs[j] = edf_i
+
+    @staticmethod
+    def _reindex_synoptic_diurnal(edf: pd.DataFrame, base_idx: pd.Index) -> pd.DataFrame:
+        """Reindex hourly synoptic forcing onto base_idx; if trailing hours are missing (e.g. API 429),
+        extend via the last 24h diurnal cycle (zero precip) instead of freezing noon shortwave radiation."""
+        dedup = edf.drop_duplicates("timestamp").set_index("timestamp").sort_index()
+        last_valid = dedup.index.max()
+        out = dedup.reindex(base_idx)
+        if last_valid is not None and pd.notna(last_valid) and base_idx[-1] > last_valid:
+            tail_mask = base_idx > last_valid
+            tail_pos = np.flatnonzero(tail_mask)
+            if len(tail_pos) > 0 and tail_pos[0] >= 24:
+                first_miss = int(tail_pos[0])
+                # Fill interior gaps before last_valid normally first
+                out.iloc[:first_miss] = out.iloc[:first_miss].ffill().bfill()
+                src_vals = out.iloc[first_miss - 24 : first_miss]
+                for idx_col in out.columns:
+                    col_arr = out[idx_col].to_numpy(copy=True)
+                    if idx_col == "precip_mm":
+                        col_arr[first_miss:] = 0.0
+                    else:
+                        cyc = src_vals[idx_col].to_numpy()
+                        for k, pos in enumerate(tail_pos):
+                            col_arr[pos] = cyc[k % 24]
+                    out[idx_col] = col_arr
+                return out.ffill().bfill()
+        return out.ffill().bfill()
 
     @classmethod
     def from_historical_cache(
@@ -653,7 +689,7 @@ class SafranLiteOI:
         base_idx = pd.Index(self.grid_ts)
         edf = self.era_massif_dfs.get(massif_key)
         if edf is not None and len(edf) > 0:
-            return edf.drop_duplicates("timestamp").set_index("timestamp").reindex(base_idx).ffill().bfill()
+            return self._reindex_synoptic_diurnal(edf, base_idx)
 
         avail = [j for j in range(len(self.sids)) if self.has_era_st[j] and dists[j] <= 180.0]
         if not avail:
@@ -1104,3 +1140,125 @@ def eval_nivose_ri_pixels(
     out[:, 6] = f_dt24
     out[:, 7] = f_t06
     return out
+
+
+def build_forecast_morning_state(
+    massif_key: str,
+    forecast_day: dt.date,
+    oi_hourly_by_elev: Dict[int, pd.DataFrame],
+    sp_daily_hs_by_elev: Optional[Dict[int, Dict[str, float]]] = None,
+) -> MassifNivoseMorningState:
+    """Build a forecast-horizon ``MassifNivoseMorningState`` at ``forecast_day 06:00 UTC``.
+
+    Uses each elevation band (2100/2500/3000 m) as a virtual forecast station driven by real
+    AROME/ARPEGE hourly forcing + simulated SNOWPACK snow depth, so ``eval_nivose_ri_pixels``
+    computes elevation-dependent forecasted slab loading, settlement, wind saltation, and
+    temperature with zero synthetic storm constants.
+    """
+    ref_ts = pd.Timestamp(f"{forecast_day.isoformat()}T06:00:00Z")
+    elevs = sorted(oi_hourly_by_elev.keys())
+    if not elevs:
+        return MassifNivoseMorningState(
+            massif_key=massif_key,
+            ref_timestamp=ref_ts.isoformat(),
+            st_z_km=np.empty(0, dtype=np.float64),
+            w_dist=np.empty(0, dtype=np.float64),
+            dhs24_pos=np.empty(0, dtype=np.float64),
+            dhs72_storm=np.empty(0, dtype=np.float64),
+            rel_load72=np.empty(0, dtype=np.float64),
+            settle24=np.empty(0, dtype=np.float64),
+            salt72=np.empty(0, dtype=np.float64),
+            dt24=np.empty(0, dtype=np.float64),
+            t_ref=np.empty(0, dtype=np.float64),
+            gamma_t=-5.6,
+            n_active_stations=0,
+        )
+
+    n_e = len(elevs)
+    st_z_km = np.array([e / 1000.0 for e in elevs], dtype=np.float64)
+    w_dist = np.ones(n_e, dtype=np.float64)
+    dhs24_pos = np.zeros(n_e, dtype=np.float64)
+    dhs72_storm = np.zeros(n_e, dtype=np.float64)
+    rel_load72 = np.zeros(n_e, dtype=np.float64)
+    settle24 = np.zeros(n_e, dtype=np.float64)
+    salt72 = np.zeros(n_e, dtype=np.float64)
+    dt24 = np.zeros(n_e, dtype=np.float64)
+    t_ref = np.full(n_e, np.nan, dtype=np.float64)
+
+    d0_iso = forecast_day.isoformat()
+    d1_iso = (forecast_day - dt.timedelta(days=1)).isoformat()
+    d2_iso = (forecast_day - dt.timedelta(days=2)).isoformat()
+    d3_iso = (forecast_day - dt.timedelta(days=3)).isoformat()
+
+    for j, elev in enumerate(elevs):
+        df = oi_hourly_by_elev[elev]
+        if df is None or len(df) == 0:
+            continue
+        ts_col = pd.to_datetime(df["timestamp"], utc=True)
+        sub = df.loc[ts_col <= ref_ts]
+        if len(sub) == 0:
+            sub = df
+        w72 = sub.tail(72)
+        ta = pd.to_numeric(w72["temperature_c"], errors="coerce").to_numpy(dtype=np.float64)
+        pr = np.clip(pd.to_numeric(w72["precip_mm"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64), 0.0, None)
+        vw = np.clip(pd.to_numeric(w72["wind_ms"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64), 0.0, None)
+
+        if len(ta) >= 1 and math.isfinite(float(ta[-1])):
+            t_ref[j] = float(ta[-1])
+        if len(ta) >= 25 and math.isfinite(float(ta[-1])) and math.isfinite(float(ta[-25])):
+            dt24[j] = float(np.clip(ta[-1] - ta[-25], -20.0, 20.0))
+
+        # Wind saltation flux sum(max(0, v - 4)^3) over trailing 72h (matching _compute_saltation_72h_hourly)
+        salt72[j] = float(np.sum(np.power(np.maximum(0.0, vw - 4.0), 3.0)))
+
+        # Prefer simulated SNOWPACK HS trajectory (captures settlement + fresh snow); fallback to solid precip / 100
+        hs_map = (sp_daily_hs_by_elev or {}).get(elev) or {}
+        if d0_iso in hs_map and d1_iso in hs_map:
+            hs0 = float(hs_map[d0_iso])
+            hs1 = float(hs_map[d1_iso])
+            hs2 = float(hs_map.get(d2_iso, hs1))
+            hs3 = float(hs_map.get(d3_iso, hs2))
+            d24 = max(0.0, hs0 - hs1)
+            set24 = max(0.0, hs1 - hs0)
+            hs_base = min(hs1, hs2, hs3)
+            d72 = max(0.0, hs0 - hs_base)
+            rel72 = min(3.0, d72 / (max(hs_base, 0.0) + 0.35))
+        else:
+            sn = np.where(np.isfinite(ta) & (ta <= 1.2), pr, 0.0)
+            d24 = float(np.sum(sn[-24:])) / 100.0  # ~100 kg/m^3 fresh snow density
+            d72 = float(np.sum(sn)) / 100.0
+            set24 = 0.0
+            rel72 = min(3.0, d72 / 0.85)
+
+        dhs24_pos[j] = float(np.clip(d24, 0.0, 2.0))
+        dhs72_storm[j] = float(np.clip(d72, 0.0, 3.0))
+        rel_load72[j] = float(np.clip(rel72, 0.0, 3.0))
+        settle24[j] = float(np.clip(set24, 0.0, 1.0))
+
+    # Estimate vertical lapse rate from forecasted elevation bands
+    gamma = -5.6
+    ok_t = np.isfinite(t_ref)
+    if int(ok_t.sum()) >= 2:
+        zb = float(st_z_km[ok_t].mean())
+        tb = float(t_ref[ok_t].mean())
+        dz = st_z_km[ok_t] - zb
+        szz = float(np.dot(dz, dz))
+        if szz > 1e-4:
+            gamma = float(np.clip((float(np.dot(dz, t_ref[ok_t] - tb)) + 0.30 * (-5.6)) / (szz + 0.30), -8.5, 2.5))
+
+    return MassifNivoseMorningState(
+        massif_key=massif_key,
+        ref_timestamp=ref_ts.isoformat(),
+        st_z_km=st_z_km,
+        w_dist=w_dist,
+        dhs24_pos=dhs24_pos,
+        dhs72_storm=dhs72_storm,
+        rel_load72=rel_load72,
+        settle24=settle24,
+        salt72=salt72,
+        dt24=dt24,
+        t_ref=t_ref,
+        gamma_t=gamma,
+        n_active_stations=int(ok_t.sum()),
+    )
+

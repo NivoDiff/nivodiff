@@ -419,8 +419,9 @@ def load_latest_live_dynamics(
     live_snowpack_dir: Path,
     massif_key: str,
     elevations: Tuple[int, ...] = (2100, 2500, 3000),
+    max_date: Optional[str] = None,
 ) -> Dict[Tuple[int, str], np.ndarray]:
-    """Load latest 13-feature causal temporal dynamics for all live station `.pro` files of a massif."""
+    """Load latest 13-feature causal temporal dynamics (optionally capped at ``max_date``)."""
     out: Dict[Tuple[int, str], np.ndarray] = {}
     for elev in elevations:
         matches = sorted(live_snowpack_dir.glob(f"{massif_key}_{elev}m_*_live"))
@@ -436,6 +437,12 @@ def load_latest_live_dynamics(
             daily = parse_pro_daily_summaries(pro_files[0])
             if not daily:
                 continue
-            latest_ds = max(daily.keys())
-            out[(elev, asp4)] = compute_dynamics_for_date(daily, latest_ds)
+            if max_date is not None:
+                cands = [k for k in daily.keys() if k <= max_date]
+                if not cands:
+                    continue
+                target_ds = max(cands)
+            else:
+                target_ds = max(daily.keys())
+            out[(elev, asp4)] = compute_dynamics_for_date(daily, target_ds)
     return out

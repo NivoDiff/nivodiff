@@ -115,13 +115,13 @@ def test_all36_massifs_binary_grid_statistical_invariants() -> None:
 
           if (z >= 1200) {
             stats[midx].allLive.push(pL.dLocalRaw - pL.danger);
-            stats[midx].allD3.push(pD.dLocalRaw - 3);
+            stats[midx].allD3.push(pD.dLocalRaw - pD.danger);
           }
           if (!pL.isSnowFree) {
             stats[midx].snowLive.push(pL.dLocalRaw - pL.danger);
           }
           if (!pD.isSnowFree) {
-            stats[midx].snowD3.push(pD.dLocalRaw - 3);
+            stats[midx].snowD3.push(pD.dLocalRaw - pD.danger);
           }
 
           // Border-bleed invariant: pixel inside massif directly adjacent to outside-France (midx === 255)
