@@ -235,7 +235,48 @@ def test_report_handler_and_map_trace_ux() -> None:
       assert.ok(html.includes('class="pill trace-hist-btn"'), "Undo/redo buttons must have enlarged trace-hist-btn class");
       assert.ok(html.includes("trace-start-pin") && html.includes("function renderTraceWaypoints()"), "Start pin and waypoint dot renderer missing");
       assert.ok(html.includes('id="btn-report-modal"') && html.includes('id="report-modal"'), "Report button or modal missing");
+      assert.ok(html.includes('id="btn-share-trace"'), "Share trace button missing");
+      const runoutIdx = html.indexOf('id="chk-runout"');
+      const munterIdx = html.indexOf('id="munter-factors-card"');
+      assert.ok(runoutIdx > 0 && munterIdx > 0 && runoutIdx < munterIdx, "chk-runout must be outside and above #munter-factors-card");
       assert.ok(srv.reportHandler && typeof srv.reportHandler.submitReport === "function", "server.js must export reportHandler");
+
+      // 2b) Extract and round-trip test encodeTraceParam / decodeTraceParam (Alps + negative-lon Pyrenees + large GPX)
+      const codecStart = html.indexOf("function simplifyTraceDouglasPeucker(");
+      const codecEnd = html.indexOf("const sharedTracePts = decodeTraceParam(");
+      assert.ok(codecStart > 0 && codecEnd > codecStart, "Trace URL codec functions missing");
+      const codecFn = new Function(html.slice(codecStart, codecEnd) + "\nreturn { encodeTraceParam, decodeTraceParam };");
+      const { encodeTraceParam, decodeTraceParam } = codecFn();
+
+      const samplePts = [
+        [45.19234, 6.01234],
+        [45.20111, 6.02876],
+        [42.87451, -0.43219],
+        [42.88102, -0.44987],
+      ];
+      const enc = encodeTraceParam(samplePts);
+      assert.ok(enc.length > 0 && /^[A-Za-z0-9_-]+$/.test(enc), `Encoded trace must be URL-safe base64url: ${enc}`);
+      const dec = decodeTraceParam(enc);
+      assert.strictEqual(dec.length, samplePts.length);
+      for (let i = 0; i < samplePts.length; i++) {
+        assert.ok(Math.abs(dec[i][0] - samplePts[i][0]) < 2e-5, "Lat precision mismatch");
+        assert.ok(Math.abs(dec[i][1] - samplePts[i][1]) < 2e-5, "Lon precision mismatch");
+      }
+
+      // Large 360-point synthetic GPX simplifies cleanly to compact URL (< 1400 chars)
+      const bigGpx = [];
+      for (let i = 0; i < 360; i++) {
+        bigGpx.push([45.15 + i * 0.00025 + Math.sin(i * 0.12) * 0.001, 5.95 + i * 0.0003]);
+      }
+      const encBig = encodeTraceParam(bigGpx);
+      assert.ok(encBig.length < 1400, `Big GPX encoded length too long: ${encBig.length}`);
+      const decBig = decodeTraceParam(encBig);
+      assert.ok(decBig.length >= 2 && decBig.length <= 180, `Unexpected decoded count: ${decBig.length}`);
+
+      // Corrupt strings return [] safely without throwing
+      assert.deepStrictEqual(decodeTraceParam(""), []);
+      assert.deepStrictEqual(decodeTraceParam("!!!invalid!!!"), []);
+      assert.deepStrictEqual(decodeTraceParam("AAAA"), []);
 
       // 3) Validation, honeypot, webhook forwarding, Firestore persist callback, and rate limiting
       const persisted = [];

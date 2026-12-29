@@ -450,6 +450,7 @@
             <button id="btn-roundtrip" class="pill" style="display:none;color:#a7f3d0;border-color:#047857;" data-tip="Revenir au point de départ par le même itinéraire (aller-retour), sans tout recliquer." onclick="makeRoundTrip()">⇄ Boucler A/R</button>
             <button id="btn-gpx" class="pill" data-tip="Importe un fichier .gpx (Skitour, Camptocamp, Garmin, Strava…) pour repérer son passage le plus exposé." onclick="document.getElementById('inp-gpx').click()">Importer GPX</button>
             <button id="btn-export-gpx" class="pill" style="display:none;color:#93c5fd;border-color:#1d4ed8;" data-tip="Télécharge ta trace au format .gpx (compatible Garmin, Suunto, Skitour, Iphigénie…)." onclick="exportGpx()">Exporter GPX</button>
+            <button id="btn-share-trace" class="pill" style="display:none;color:#fde68a;border-color:#b45309;" data-tip="Copie un lien direct vers cette trace avec tes réglages actuels (facteurs Munter, scénario, affichage)." onclick="shareTraceLink()">Partager</button>
             <input id="inp-gpx" type="file" accept=".gpx,application/gpx+xml,text/xml" style="display:none;" />
             <button id="btn-clear-trace" class="pill" style="display:none;color:#fca5a5;border-color:#7f1d1d;" aria-label="Effacer la trace" onclick="clearTrace()">Effacer</button>
             <span id="trace-count" class="trace-count-pill mono" style="display:none;"></span>
@@ -522,6 +523,10 @@
               <input id="inp-opacity" type="range" min="15" max="90" value="68" style="width:62px;" />
             </label>
           </div>
+          <label class="row has-tip" style="font-size:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:7px 10px;cursor:pointer;" data-tip="Simulation physique d'écoulement d'avalanche (Voellmy-Salm 60 m) : affiche en hachures bleues les zones peu raides (< 30°) atteignables selon le niveau BRA actuel, en tenant compte des couloirs, de l'élan sur replat et du freinage par la forêt.">
+            <span>Zones de coulée amont <span class="muted">(hachures bleues)</span></span>
+            <input id="chk-runout" type="checkbox" checked style="width:15px;height:15px;accent-color:#38bdf8;" />
+          </label>
         </div>
       </div>
 
@@ -624,10 +629,6 @@
           <span>Itinéraire déjà très tracé <span class="muted">(×1.5 en R2–3)</span></span>
           <input id="chk-tracked" type="checkbox" style="width:15px;height:15px;accent-color:var(--primary);" />
         </label>
-        <label class="row has-tip" style="font-size:12px;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:8px 10px;cursor:pointer;" data-tip="Simulation physique d'écoulement d'avalanche (Voellmy-Salm 60 m) : affiche en hachures bleues les zones peu raides (< 30°) atteignables selon le niveau BRA actuel, en tenant compte des couloirs, de l'élan sur replat et du freinage par la forêt.">
-          <span>Zones de coulée amont <span class="muted">(hachures bleues)</span></span>
-          <input id="chk-runout" type="checkbox" checked style="width:15px;height:15px;accent-color:#38bdf8;" />
-        </label>
       </div>
 
       <div class="muted" style="font-size:10.5px;line-height:1.45;padding:2px 2px 6px;">
@@ -709,8 +710,140 @@
     const qZoom = parseInt(qs.get("z"), 10);
     const hasSharedPt = Number.isFinite(qLat) && Number.isFinite(qLon);
     const VALID_GROUPS = ["small_spaced", "small_unspaced", "large_spaced", "large_unspaced"];
+    const VALID_BASEMAPS = ["ign", "ortho", "otm"];
     const qGroupRaw = qs.get("group") === "unspaced" ? "large_unspaced" : qs.get("group");
     const qDem = qs.get("dem") === "30m" ? "30m" : "";
+    const qBase = VALID_BASEMAPS.includes(qs.get("base")) ? qs.get("base") : "ign";
+    const qOverlay = qs.get("overlay") === "slopes" ? "slopes" : "risk";
+    const qShowRunout = qs.get("runout") !== "0";
+
+    function simplifyTraceDouglasPeucker(pts, tolM) {
+      if (pts.length <= 2) return pts;
+      const cosLat = Math.cos(((pts[0][0] + pts[pts.length - 1][0]) * 0.5) * Math.PI / 180);
+      const toXY = (p) => [p[1] * 111320 * cosLat, p[0] * 111320];
+      const keep = new Uint8Array(pts.length);
+      keep[0] = 1;
+      keep[pts.length - 1] = 1;
+      const stack = [[0, pts.length - 1]];
+      const tolSq = tolM * tolM;
+      while (stack.length > 0) {
+        const [i0, i1] = stack.pop();
+        if (i1 - i0 <= 1) continue;
+        const [ax, ay] = toXY(pts[i0]);
+        const [bx, by] = toXY(pts[i1]);
+        const dx = bx - ax, dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        let maxDistSq = -1;
+        let maxIdx = -1;
+        for (let i = i0 + 1; i < i1; i++) {
+          const [px, py] = toXY(pts[i]);
+          let dSq;
+          if (lenSq < 1e-9) {
+            dSq = (px - ax) * (px - ax) + (py - ay) * (py - ay);
+          } else {
+            const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+            const cx = ax + t * dx, cy = ay + t * dy;
+            dSq = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+          }
+          if (dSq > maxDistSq) { maxDistSq = dSq; maxIdx = i; }
+        }
+        if (maxDistSq > tolSq && maxIdx !== -1) {
+          keep[maxIdx] = 1;
+          stack.push([i0, maxIdx], [maxIdx, i1]);
+        }
+      }
+      const out = [];
+      for (let i = 0; i < pts.length; i++) if (keep[i]) out.push(pts[i]);
+      return out;
+    }
+
+    function encodeTraceParam(rawPts, maxPts = 180) {
+      if (!Array.isArray(rawPts) || rawPts.length < 2) return "";
+      let pts = rawPts
+        .filter((p) => Array.isArray(p) && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+        .map((p) => [Number(p[0]), Number(p[1])]);
+      if (pts.length < 2) return "";
+      if (pts.length > maxPts) {
+        let tolM = 12;
+        while (pts.length > maxPts && tolM <= 200) {
+          pts = simplifyTraceDouglasPeucker(pts, tolM);
+          tolM *= 1.6;
+        }
+        if (pts.length > maxPts) {
+          const out = [];
+          const step = (pts.length - 1) / (maxPts - 1);
+          for (let i = 0; i < maxPts; i++) out.push(pts[Math.round(i * step)]);
+          pts = out;
+        }
+      }
+      const bytes = [1]; // format version 1
+      const pushVarint = (signedInt) => {
+        let u = signedInt >= 0 ? signedInt * 2 : (-signedInt) * 2 - 1;
+        while (u >= 0x80) {
+          bytes.push((u % 128) | 0x80);
+          u = Math.floor(u / 128);
+        }
+        bytes.push(u);
+      };
+      let prevLat = 0, prevLon = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const la = Math.round(pts[i][0] * 1e5);
+        const lo = Math.round(pts[i][1] * 1e5);
+        pushVarint(la - prevLat);
+        pushVarint(lo - prevLon);
+        prevLat = la;
+        prevLon = lo;
+      }
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function decodeTraceParam(str) {
+      if (!str || typeof str !== "string" || str.length < 4 || str.length > 4096) return [];
+      try {
+        let b64 = str.replace(/-/g, "+").replace(/_/g, "/");
+        while (b64.length % 4) b64 += "=";
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        if (bytes.length < 3 || bytes[0] !== 1) return [];
+        let idx = 1;
+        const readVarint = () => {
+          let u = 0, mult = 1, nBytes = 0;
+          while (idx < bytes.length) {
+            const b = bytes[idx++];
+            u += (b & 0x7f) * mult;
+            if ((b & 0x80) === 0) return (u % 2 === 0) ? (u / 2) : -((u + 1) / 2);
+            mult *= 128;
+            if (++nBytes > 6) return null;
+          }
+          return null;
+        };
+        const pts = [];
+        let latI = 0, lonI = 0;
+        while (idx < bytes.length && pts.length < 400) {
+          const dLat = readVarint();
+          const dLon = readVarint();
+          if (dLat === null || dLon === null) return [];
+          latI += dLat;
+          lonI += dLon;
+          const lat = latI / 1e5;
+          const lon = lonI / 1e5;
+          if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+            return [];
+          }
+          pts.push([lat, lon]);
+        }
+        return pts.length >= 2 ? pts : [];
+      } catch {
+        return [];
+      }
+    }
+
+    const sharedTracePts = decodeTraceParam(qs.get("tr"));
+    const hasSharedTrace = sharedTracePts.length >= 2;
+    const sharedTraceName = hasSharedTrace ? String(qs.get("tn") || "").trim().slice(0, 60) : "";
 
     const state = {
       layer: "nivodiff",
@@ -718,21 +851,24 @@
       group: VALID_GROUPS.includes(qGroupRaw) ? qGroupRaw : "large_unspaced",
       tracked: qs.get("tracked") === "1",
       dem: qDem,
-      showRunout: true,
-      overlay: "risk",
-      basemap: "ign",
+      showRunout: qShowRunout,
+      overlay: qOverlay,
+      basemap: qBase,
       opacity: 0.68,
       traceMode: false,
-      tracePts: [],
+      tracePts: hasSharedTrace ? sharedTracePts.map((p) => p.slice()) : [],
       rawTracePts: [],
       traceElevs: [],
-      traceName: "",
+      traceName: sharedTraceName,
       braVersion: "init",
       snowpackDate: "",
       forecastDate: "",
       forecastMode: "",
       hasSharedPt,
-      lastPt: hasSharedPt ? { lat: qLat, lon: qLon } : { lat: 45.145, lon: 5.955 },
+      hasSharedTrace,
+      lastPt: hasSharedTrace
+        ? { lat: sharedTracePts[0][0], lon: sharedTracePts[0][1] }
+        : (hasSharedPt ? { lat: qLat, lon: qLon } : { lat: 45.145, lon: 5.955 }),
     };
 
     const MASSIF_VIEWS = {
@@ -749,10 +885,13 @@
     };
     let MASSIF_CATALOG = {};
 
-    const initCenter = hasSharedPt ? [qLat, qLon] : [45.22, 6.02];
+    const initCenter = hasSharedTrace
+      ? [sharedTracePts[0][0], sharedTracePts[0][1]]
+      : (hasSharedPt ? [qLat, qLon] : [45.22, 6.02]);
     const initZoom = Number.isFinite(qZoom) ? Math.max(6, Math.min(16, qZoom)) : (hasSharedPt ? 14 : 9);
     const map = L.map("map", { zoomControl: true, minZoom: 6, maxZoom: 16 }).setView(initCenter, initZoom);
     document.getElementById("chk-tracked").checked = state.tracked;
+    document.getElementById("chk-runout").checked = state.showRunout;
 
     const ignWmts = (layer, fmt = "image/png", extra = {}) =>
       L.tileLayer(
@@ -1178,29 +1317,42 @@
       document.getElementById("fr-sum").textContent = `PD ${info.pd} / FR ${info.frTotal} = ${info.rrMunter}`;
     }
 
-    function buildShareUrl(lat, lon) {
+    function buildShareUrl(lat, lon, opts = {}) {
+      const includeTrace = opts.includeTrace !== false;
       const u = new URL(window.location.href);
       u.search = "";
-      u.searchParams.set("lat", lat.toFixed(5));
-      u.searchParams.set("lon", lon.toFixed(5));
-      u.searchParams.set("z", String(map.getZoom()));
+      const traceSource = state.rawTracePts.length >= 2 ? state.rawTracePts : state.tracePts;
+      if (includeTrace && traceSource.length >= 2) {
+        const encoded = encodeTraceParam(traceSource, 180);
+        if (encoded) {
+          u.searchParams.set("tr", encoded);
+          if (state.traceName) u.searchParams.set("tn", state.traceName.slice(0, 60));
+        }
+      } else if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        u.searchParams.set("lat", lat.toFixed(5));
+        u.searchParams.set("lon", lon.toFixed(5));
+        u.searchParams.set("z", String(map.getZoom()));
+      }
       u.searchParams.set("scen", state.scen);
       u.searchParams.set("group", state.group);
       if (state.tracked) u.searchParams.set("tracked", "1");
+      if (!state.showRunout) u.searchParams.set("runout", "0");
+      if (state.overlay !== "risk") u.searchParams.set("overlay", state.overlay);
+      if (state.basemap !== "ign") u.searchParams.set("base", state.basemap);
       if (state.dem) u.searchParams.set("dem", state.dem);
       return u.toString();
     }
 
     function syncUrlBar() {
-      if (!state.lastPt) return;
+      const pt = state.lastPt || { lat: 45.145, lon: 5.955 };
       try {
-        window.history.replaceState(null, "", buildShareUrl(state.lastPt.lat, state.lastPt.lon));
+        window.history.replaceState(null, "", buildShareUrl(pt.lat, pt.lon, { includeTrace: true }));
       } catch {}
     }
 
     window.copyPointLink = async () => {
       if (!state.lastPt) return;
-      const link = buildShareUrl(state.lastPt.lat, state.lastPt.lon);
+      const link = buildShareUrl(state.lastPt.lat, state.lastPt.lon, { includeTrace: false });
       const btn = document.getElementById("btn-copy-pt");
       try {
         await navigator.clipboard.writeText(link);
@@ -1210,6 +1362,33 @@
         btn.textContent = "Lien prêt";
       }
       setTimeout(() => { btn.textContent = "Copier lien"; }, 1800);
+    };
+
+    window.shareTraceLink = async () => {
+      const traceSource = state.rawTracePts.length >= 2 ? state.rawTracePts : state.tracePts;
+      if (traceSource.length < 2) return;
+      const pt = state.lastPt || { lat: traceSource[0][0], lon: traceSource[0][1] };
+      const link = buildShareUrl(pt.lat, pt.lon, { includeTrace: true });
+      syncUrlBar();
+      const btn = document.getElementById("btn-share-trace");
+      try {
+        await navigator.clipboard.writeText(link);
+        if (btn) btn.textContent = "Lien copié ✓";
+      } catch {
+        if (navigator.share) {
+          try {
+            await navigator.share({ title: state.traceName || "Trace NivoDiff", url: link });
+            if (btn) btn.textContent = "Partagé ✓";
+          } catch {
+            window.prompt("Copie ce lien pour partager la trace :", link);
+            if (btn) btn.textContent = "Lien prêt";
+          }
+        } else {
+          window.prompt("Copie ce lien pour partager la trace :", link);
+          if (btn) btn.textContent = "Lien prêt";
+        }
+      }
+      if (btn) setTimeout(() => { btn.textContent = "Partager"; }, 2000);
     };
 
     async function inspectPoint(lat, lon, showPin = true) {
@@ -1859,6 +2038,8 @@
           : "Revenir au point de départ par le même itinéraire (aller-retour), sans tout recliquer.");
       }
       document.getElementById("btn-export-gpx").style.display = canExport ? "inline-block" : "none";
+      const bShare = document.getElementById("btn-share-trace");
+      if (bShare) bShare.style.display = canExport ? "inline-block" : "none";
       document.getElementById("btn-clear-trace").style.display = hasTrace ? "inline-block" : "none";
       const tc = document.getElementById("trace-count");
       tc.style.display = hasTrace ? "inline-block" : "none";
@@ -1867,6 +2048,7 @@
     }
 
     function reevaluateCurrent() {
+      syncUrlBar();
       if (state.tracePts.length >= 2) evaluateTrace();
       else inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
     }
@@ -1878,6 +2060,7 @@
       state.overlay = ov;
       syncButtons();
       refreshRiskLayer();
+      syncUrlBar();
     };
     window.setBasemap = (b) => {
       if (!BASEMAPS[b]) return;
@@ -1889,6 +2072,7 @@
       if (state.overlay === "slopes" && map.hasLayer(ignSlopesLayer)) ignSlopesLayer.bringToFront();
       else if (riskTileLayer) riskTileLayer.bringToFront();
       syncButtons();
+      syncUrlBar();
     };
     window.flyToMassif = (k) => {
       const v = MASSIF_VIEWS[k];
@@ -1939,6 +2123,7 @@
         clearRouteOverlays();
         renderTraceWaypoints();
         syncButtons();
+        syncUrlBar();
         inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
         return;
       }
@@ -1952,9 +2137,11 @@
         clearRouteOverlays();
         if (marker) { map.removeLayer(marker); marker = null; }
         syncButtons();
+        syncUrlBar();
         inspectPoint(state.tracePts[0][0], state.tracePts[0][1], false);
       } else {
         syncButtons();
+        syncUrlBar();
         evaluateTrace();
       }
     }
@@ -1990,6 +2177,7 @@
       else { traceLine.setLatLngs(disp); traceLine.setStyle({ opacity: 1 }); }
       renderTraceWaypoints();
       syncButtons();
+      syncUrlBar();
       evaluateTrace();
     };
     window.clearTrace = () => {
@@ -2006,6 +2194,7 @@
       renderTraceWaypoints();
       document.getElementById("inp-gpx").value = "";
       syncButtons();
+      syncUrlBar();
       inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
     };
 
@@ -2051,6 +2240,7 @@
         if (mobBtn) mobBtn.textContent = "▾";
         map.fitBounds(traceLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
         syncButtons();
+        syncUrlBar();
         await evaluateTrace();
         if (window.innerWidth <= 820 && traceLine) {
           requestAnimationFrame(() => {
@@ -2080,6 +2270,7 @@
     document.getElementById("chk-runout").addEventListener("change", (e) => {
       state.showRunout = e.target.checked;
       refreshRiskLayer();
+      syncUrlBar();
     });
 
     map.on("moveend", updateMapHint);
@@ -2096,6 +2287,7 @@
         renderTraceWaypoints();
         syncButtons();
         if (state.tracePts.length >= 2) {
+          syncUrlBar();
           evaluateTrace();
         } else {
           if (marker) { map.removeLayer(marker); marker = null; }
@@ -2444,6 +2636,30 @@
 
     // Load live BRA metadata once and mount the risk tile layer with the authoritative BRA version
     // (avoids fetching a wasted first batch of tiles with v=init before /api/meta responds).
+    async function hydrateInitialView() {
+      refreshRiskLayer();
+      if (state.hasSharedTrace && state.tracePts.length >= 2) {
+        if (!traceLine) traceLine = L.polyline(state.tracePts, { color: "#2563eb", weight: 3.5 }).addTo(map);
+        else { traceLine.setLatLngs(state.tracePts); traceLine.setStyle({ opacity: 1 }); }
+        renderTraceWaypoints();
+        const mobDock = document.getElementById("mobile-profile-dock");
+        const mobBtn = document.getElementById("btn-mob-prof-toggle");
+        if (mobDock) mobDock.classList.remove("collapsed");
+        if (mobBtn) mobBtn.textContent = "▾";
+        map.fitBounds(traceLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
+        syncButtons();
+        await evaluateTrace();
+        if (window.innerWidth <= 820 && traceLine) {
+          requestAnimationFrame(() => {
+            map.invalidateSize({ animate: false });
+            if (traceLine) map.fitBounds(traceLine.getBounds(), { padding: [24, 24], maxZoom: 14 });
+          });
+        }
+      } else {
+        inspectPoint(state.lastPt.lat, state.lastPt.lon, state.hasSharedPt);
+      }
+    }
+
     metaFetchPromise.then((r) => r.json()).then((meta) => {
       if (meta.snowpack_date) state.snowpackDate = meta.snowpack_date;
       if (meta.forecast_mode) state.forecastMode = meta.forecast_mode;
@@ -2452,11 +2668,9 @@
       applyBraSync(meta.braSync, meta.target_date);
       populateMassifSelect(meta.massifs);
       updateMapHint();
-      inspectPoint(state.lastPt.lat, state.lastPt.lon, state.hasSharedPt);
-      refreshRiskLayer();
+      hydrateInitialView();
     }).catch(() => {
-      inspectPoint(state.lastPt.lat, state.lastPt.lon, state.hasSharedPt);
-      refreshRiskLayer();
+      hydrateInitialView();
     });
 
     // Silently auto-refresh open tabs every 2 minutes when Météo-France publishes new regional BRA bulletins
