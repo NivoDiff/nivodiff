@@ -455,10 +455,10 @@
             <button id="btn-roundtrip" class="pill" style="display:none;color:#a7f3d0;border-color:#047857;" data-tip="Revenir au point de départ par le même itinéraire (aller-retour), sans tout recliquer." onclick="makeRoundTrip()">⇄ Boucler A/R</button>
             <button id="btn-gpx" class="pill" data-tip="Importe un fichier .gpx (Skitour, Camptocamp, Garmin, Strava…) pour repérer son passage le plus exposé." onclick="document.getElementById('inp-gpx').click()">Importer GPX</button>
             <button id="btn-export-gpx" class="pill" style="display:none;color:#93c5fd;border-color:#1d4ed8;" data-tip="Télécharge ta trace au format .gpx (compatible Garmin, Suunto, Skitour, Iphigénie…)." onclick="exportGpx()">Exporter GPX</button>
+            <button id="btn-export-pdf" class="pill" style="display:none;color:#c4b5fd;border-color:#6d28d9;" data-tip="Télécharge une fiche PDF A4 complète : carte du risque, profil altimétrique coloré et bilan des passages exposés." onclick="exportPdf()">Exporter PDF</button>
             <button id="btn-share-trace" class="pill" style="display:none;color:#fde68a;border-color:#b45309;" data-tip="Copie un lien direct vers cette trace avec tes réglages actuels (facteurs Munter, scénario, affichage)." onclick="shareTraceLink()">Partager</button>
             <input id="inp-gpx" type="file" accept=".gpx,application/gpx+xml,text/xml" style="display:none;" />
             <button id="btn-clear-trace" class="pill" style="display:none;color:#fca5a5;border-color:#7f1d1d;" aria-label="Effacer la trace" onclick="clearTrace()">Effacer</button>
-            <span id="trace-count" class="trace-count-pill mono" style="display:none;"></span>
           </div>
         </div>
 
@@ -2049,6 +2049,58 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
+    window.exportPdf = async () => {
+      const pts = state.tracePts.length >= 2 ? state.tracePts : [];
+      if (pts.length < 2) return;
+      const btn = document.getElementById("btn-export-pdf");
+      if (btn) { btn.disabled = true; btn.textContent = "PDF…"; }
+      try {
+        const res = await fetch("/api/route/pdf", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            points: pts,
+            traceName: state.traceName || "",
+            scen: state.scen,
+            group: state.group,
+            tracked: state.tracked,
+            showRunout: state.showRunout,
+            overlay: state.overlay,
+            basemap: state.basemap,
+            opacity: state.opacity,
+            dem: state.dem || undefined,
+          }),
+        });
+        if (!res.ok) {
+          const errObj = await res.json().catch(() => ({}));
+          alert(errObj.error || "Impossible de générer le PDF pour cette trace.");
+          return;
+        }
+        const blob = await res.blob();
+        const ymd = new Date().toISOString().slice(0, 10);
+        const trackName = (state.traceName && state.traceName.trim()) || `trace-nivodiff-${ymd}`;
+        const slug =
+          trackName
+            .toLowerCase()
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-+|-+$/g, "") || `trace-nivodiff-${ymd}`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${slug}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      } catch {
+        alert("Erreur réseau lors de la génération du PDF.");
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "Exporter PDF"; }
+      }
+    };
+
     function downsamplePoints(pts, maxPts = 180) {
       if (pts.length <= maxPts) return pts;
       const out = [];
@@ -2108,13 +2160,11 @@
           : "Revenir au point de départ par le même itinéraire (aller-retour), sans tout recliquer.");
       }
       document.getElementById("btn-export-gpx").style.display = canExport ? "inline-block" : "none";
+      const bPdf = document.getElementById("btn-export-pdf");
+      if (bPdf) bPdf.style.display = canExport ? "inline-block" : "none";
       const bShare = document.getElementById("btn-share-trace");
       if (bShare) bShare.style.display = canExport ? "inline-block" : "none";
       document.getElementById("btn-clear-trace").style.display = hasTrace ? "inline-block" : "none";
-      const tc = document.getElementById("trace-count");
-      tc.style.display = hasTrace ? "inline-block" : "none";
-      const dispCount = state.rawTracePts.length > state.tracePts.length ? state.rawTracePts.length : state.tracePts.length;
-      tc.textContent = state.traceName ? `GPX (${dispCount} pts)` : `${state.tracePts.length} jalon(s)`;
     }
 
     function reevaluateCurrent() {
