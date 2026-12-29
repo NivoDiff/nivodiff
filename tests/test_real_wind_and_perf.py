@@ -103,10 +103,11 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     assert.ok(Math.abs(skill.mae - 0.333) < 0.002);
     assert.ok(Math.abs(skill.bias - 0.333) < 0.002);
 
-    // 7) perfMonitor tracks latency rings, cache hit rate, and health checks
+    // 7) perfMonitor tracks pure CPU tile latency separately from end-to-end IGN/queue wait
     const pm = createPerfMonitor({ reportPath: path.join(__dirname, "data", "perf_monitor.json") });
     for (let i = 1; i <= 10; i++) {
-      pm.recordTile(i * 10, false);
+      // Simulate burst/IGN fetch wall time (up to 2500ms) while pure CPU render stays fast (~20-38ms)
+      pm.recordTile(i === 10 ? 2500 : i * 40, false, 18 + i * 2);
       pm.recordTile(0.5, true);
       pm.recordInspect(2.5);
     }
@@ -122,7 +123,7 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
         forecastSkill: skill,
       },
       gridSync: { appliedPatchId: "test-patch" },
-      ignStats: { cachedTiles: 12, hits: 45 },
+      ignStats: { cachedTiles: 12, hits: 45, misses: 12, errors: 0, lastFetchMs: 1120 },
       snowpackDate: "2026-12-28",
       nivoseDate: "2026-12-28",
       nivoseStationsActive: 27,
@@ -130,8 +131,19 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     assert.strictEqual(snap.health.level, "ok");
     assert.strictEqual(snap.runtime.tile_cache_hit_pct, 50.0);
     assert.strictEqual(snap.runtime.tile_render.n, 10);
+    assert.ok(snap.runtime.tile_render.p95_ms < 50, `Expected pure CPU p95 < 50ms, got ${snap.runtime.tile_render.p95_ms}`);
+    assert.ok(snap.runtime.tile_total.p95_ms >= 360, `Expected end-to-end total p95 to reflect burst/IGN wait, got ${snap.runtime.tile_total.p95_ms}`);
     assert.strictEqual(snap.runtime.inspect.n, 10);
     assert.strictEqual(snap.runtime.route.n, 1);
+
+    // Genuine CPU tile slowdown MUST still flag degraded
+    const pmSlow = createPerfMonitor({ reportPath: path.join(__dirname, "data", "perf_monitor.json") });
+    for (let i = 0; i < 10; i++) pmSlow.recordTile(650, false, 600);
+    const snapSlow = pmSlow.getSnapshot({
+      braSync: { activeMassifCount: 36, upToDateCount: 36, windMultilevelCount: 36, meteoUpdated: true, latestValidDate: "2026-12-29" },
+      snowpackDate: "2026-12-28",
+    });
+    assert.strictEqual(snapSlow.health.level, "degraded");
 
     // 8) Server samplePoint exposes altitude-stratified wind fields and /api/perf UI hooks exist
     const srv = require("./server");

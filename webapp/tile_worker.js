@@ -61,6 +61,7 @@ parentPort.on("message", (msg) => {
       }
       const activeRegions = msg.regionIndices.map((i) => REGIONS[i]);
       const ignPatch = msg.ignPatch ? hydrateWorkerPatch(msg.ignPatch) : null;
+      const t0 = performance.now();
       const pngBuf = renderTilePng(
         msg.z,
         msg.x,
@@ -73,9 +74,10 @@ parentPort.on("message", (msg) => {
         msg.showRunout,
         ignPatch
       );
+      const renderMs = performance.now() - t0;
       // Copy into a dedicated transferable ArrayBuffer (tiny ~5-12 KB) for zero-copy return
       const ab = pngBuf.buffer.slice(pngBuf.byteOffset, pngBuf.byteOffset + pngBuf.byteLength);
-      parentPort.postMessage({ id: msg.id, ver: compiledVer, ab }, [ab]);
+      parentPort.postMessage({ id: msg.id, ver: compiledVer, ab, renderMs }, [ab]);
     } catch (err) {
       parentPort.postMessage({ id: msg.id, error: err && err.message ? err.message : String(err) });
     }

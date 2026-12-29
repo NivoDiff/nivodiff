@@ -1703,12 +1703,12 @@ function waitForTileWorkerIdle() {
   });
 }
 
-function finishActiveTileJob(outBuf, err) {
+function finishActiveTileJob(outBuf, err, cpuRenderMs = null) {
   const job = activeTileJob;
   activeTileJob = null;
   if (job && job.startedAtMs != null) {
     if (err) perfMonitor.recordError();
-    else perfMonitor.recordTile(performance.now() - job.startedAtMs, false);
+    else perfMonitor.recordTile(performance.now() - job.startedAtMs, false, cpuRenderMs);
   }
   if (job && !job.cancelled && !job.res.destroyed && !job.res.writableEnded) {
     if (err) {
@@ -1766,7 +1766,7 @@ function getTileWorker() {
     if (msg.error) {
       finishActiveTileJob(null, new Error(msg.error));
     } else {
-      finishActiveTileJob(Buffer.from(msg.ab), null);
+      finishActiveTileJob(Buffer.from(msg.ab), null, Number.isFinite(msg.renderMs) ? msg.renderMs : null);
     }
   });
   w.on("error", (err) => {
@@ -1797,6 +1797,7 @@ function dispatchNextTileJob() {
     if (!job.skipCache) {
       const hit = getCachedTile(job.cacheKey, braVer);
       if (hit) {
+        if (job.startedAtMs != null) perfMonitor.recordTile(performance.now() - job.startedAtMs, true);
         job.res.set({ "Content-Type": "image/png", "Cache-Control": `public, max-age=${job.cacheMaxAge}` });
         job.res.send(hit);
         continue;

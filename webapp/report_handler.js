@@ -237,8 +237,12 @@ function createReportHandler(opts = {}) {
           signal: ac.signal,
         });
         if (res && res.ok) return { sent: true, channel: "resend" };
-      } catch {
-        // Fallback safely
+        if (res) {
+          const errTxt = typeof res.text === "function" ? await res.text().catch(() => "") : "";
+          console.warn("[NivoDiff Report] Resend HTTP error", res.status, errTxt.slice(0, 240));
+        }
+      } catch (err) {
+        console.warn("[NivoDiff Report] Resend network error", err && err.message ? err.message : String(err));
       } finally {
         clearTimeout(t);
       }
