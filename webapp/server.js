@@ -9,6 +9,7 @@ const { createGridUpdater, applyPlanarChannelsInPlace } = require("./grid_update
 const { createStatsTracker } = require("./stats");
 const { createPerfMonitor } = require("./perf_monitor");
 const { createReportHandler } = require("./report_handler");
+const { generateRoutePdf } = require("./pdf_export");
 const {
   createIgnDemCache,
   latLonToMetaKey,
@@ -32,6 +33,7 @@ const {
   computeFcstCritWeight,
   computeWindDriftFactor,
   compileMassifsList,
+  renderTilePng,
 } = require("./tile_renderer");
 
 function readFileIntoSharedBuffer(filePath) {
@@ -1324,32 +1326,27 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
-app.post("/api/route", async (req, res) => {
-  const routeT0 = performance.now();
-  stats.record("route", req);
-  bra.maybeTriggerBackgroundRefresh();
-  const rawPts = Array.isArray(req.body?.points) ? req.body.points : [];
-  if (rawPts.length < 2 || rawPts.length > 600) {
-    return res.status(400).json({ error: "Provide between 2 and 600 waypoints" });
+function parseRoutePoints(rawPts) {
+  if (!Array.isArray(rawPts) || rawPts.length < 2 || rawPts.length > 600) {
+    return { error: "Provide between 2 and 600 waypoints" };
   }
   const pts = [];
   for (let i = 0; i < rawPts.length; i++) {
     const p = rawPts[i];
     if (!Array.isArray(p) || p.length < 2) {
-      return res.status(400).json({ error: `Invalid waypoint at index ${i}` });
+      return { error: `Invalid waypoint at index ${i}` };
     }
     const la = Number(p[0]);
     const lo = Number(p[1]);
     if (!Number.isFinite(la) || !Number.isFinite(lo) || la < -90 || la > 90 || lo < -180 || lo > 180) {
-      return res.status(400).json({ error: `Out-of-range coordinate at index ${i}` });
+      return { error: `Out-of-range coordinate at index ${i}` };
     }
     pts.push([la, lo]);
   }
-  const scen = req.body.scen === "fcst" || req.body.scen === "d3" ? "fcst" : "live";
-  const group = normalizeGroup(req.body.group);
-  const tracked = Boolean(req.body.tracked);
-  const useIgn = req.body.dem !== "30m";
+  return { pts };
+}
 
+async function analyzeRoute({ pts, scen, group, tracked, useIgn }) {
   // Pre-fetch unique IGN ~8 m meta-tiles overlapped by the route (typically 1..4 tiles)
   const routeIgnTiles = new Map();
   if (useIgn) {
@@ -1446,7 +1443,7 @@ app.post("/api/route", async (req, res) => {
     distKm += segKm;
   }
   const chosen = crux || fallbackCrux;
-  if (!chosen) return res.json({ outOfBounds: true });
+  if (!chosen) return { outOfBounds: true };
 
   // Group contiguous problematic passages (rank >= 2), bridging tiny safe gaps <= 80 m
   const rawPassages = [];
@@ -1583,8 +1580,7 @@ app.post("/api/route", async (req, res) => {
     totalM: Math.round(distKm * 1000),
   };
 
-  perfMonitor.recordRoute(performance.now() - routeT0);
-  return res.json({
+  return {
     crux: chosen,
     waypointCount: pts.length,
     waypointElevs,
@@ -1599,7 +1595,109 @@ app.post("/api/route", async (req, res) => {
     passages: topPassages,
     totalPassages: mergedPassages.length,
     profile,
-  });
+  };
+}
+
+app.post("/api/route", async (req, res) => {
+  const routeT0 = performance.now();
+  stats.record("route", req);
+  bra.maybeTriggerBackgroundRefresh();
+  const parsed = parseRoutePoints(req.body?.points);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const scen = req.body.scen === "fcst" || req.body.scen === "d3" ? "fcst" : "live";
+  const group = normalizeGroup(req.body.group);
+  const tracked = Boolean(req.body.tracked);
+  const useIgn = req.body.dem !== "30m";
+
+  const data = await analyzeRoute({ pts: parsed.pts, scen, group, tracked, useIgn });
+  if (data.outOfBounds) return res.json({ outOfBounds: true });
+  perfMonitor.recordRoute(performance.now() - routeT0);
+  return res.json(data);
+});
+
+app.post("/api/route/pdf", async (req, res) => {
+  stats.record("route", req);
+  bra.maybeTriggerBackgroundRefresh();
+  const parsed = parseRoutePoints(req.body?.points);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const scen = req.body.scen === "fcst" || req.body.scen === "d3" ? "fcst" : "live";
+  const isD3 = scen === "fcst";
+  const group = normalizeGroup(req.body.group);
+  const frGroup = groupReductionFR(group);
+  const tracked = Boolean(req.body.tracked);
+  const showRunout = req.body.showRunout !== false && req.body.runout !== 0 && req.body.runout !== "0";
+  const overlay = req.body.overlay === "slopes" ? "slopes" : "risk";
+  const basemap = ["ign", "ortho", "otm"].includes(req.body.basemap) ? req.body.basemap : "ign";
+  const opacity = Number.isFinite(Number(req.body.opacity)) ? Number(req.body.opacity) : 0.68;
+  const traceName = String(req.body.traceName || "").trim().slice(0, 80);
+  const useIgn = req.body.dem !== "30m" && ignDem.stats().enabled;
+
+  const routeData = await analyzeRoute({ pts: parsed.pts, scen, group, tracked, useIgn });
+  if (routeData.outOfBounds) {
+    return res.status(400).json({ error: "Trace hors des 36 massifs BRA français." });
+  }
+
+  const { ver: braVer, compiled } = getCompiledMassifs();
+  const renderOverlayTile = async (z, tx, ty) => {
+    const lonW = tile2lon(tx, z);
+    const lonE = tile2lon(tx + 1, z);
+    const latN = tile2lat(ty, z);
+    const latS = tile2lat(ty + 1, z);
+    const activeRegions = [];
+    for (let i = 0; i < REGIONS.length; i++) {
+      const reg = REGIONS[i];
+      if (!(latN < reg.latMin || latS > reg.latMax || lonE < reg.lonMin || lonW > reg.lonMax)) {
+        activeRegions.push(reg);
+      }
+    }
+    if (activeRegions.length === 0) return null;
+    const demTag = z >= 14 && useIgn ? "ign" : "30m";
+    const cacheKey = `${isD3 ? `fcst-${braVer}` : braVer}|${z}/${tx}/${ty}|${group}|${tracked ? 1 : 0}|${showRunout ? 1 : 0}|${demTag}`;
+    const cached = getCachedTile(cacheKey, braVer);
+    if (cached) return cached;
+    let patch = null;
+    if (z >= 14 && useIgn) {
+      patch = await ignDem.getPatchForBbox(latS, latN, lonW, lonE).catch(() => null);
+    }
+    const pngBuf = renderTilePng(z, tx, ty, activeRegions, compiled, isD3, frGroup, tracked, showRunout, patch);
+    if (patch || z < 14 || !useIgn) putCachedTile(cacheKey, pngBuf, braVer);
+    return pngBuf;
+  };
+
+  try {
+    const braSummary = bra.getSyncSummary();
+    const pdfBuf = await generateRoutePdf({
+      routeData,
+      points: parsed.pts,
+      traceName,
+      scen,
+      group,
+      tracked,
+      showRunout,
+      overlay,
+      basemap,
+      opacity,
+      braDate: braSummary.latestValidDate || META.target_date || "",
+      forecastDate: braSummary.latestForecastDate || META.forecast_date || "",
+      renderOverlayTile,
+    });
+    const slug =
+      (traceName || `trace-nivodiff-${new Date().toISOString().slice(0, 10)}`)
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "trace-nivodiff";
+    res.set({
+      "Content-Type": "application/pdf",
+      "Content-Disposition": `attachment; filename="${slug}.pdf"`,
+      "Cache-Control": "no-store",
+    });
+    return res.send(pdfBuf);
+  } catch (err) {
+    console.error("[NivoDiff PDF] generation error:", err && err.message ? err.message : err);
+    return res.status(500).json({ error: "Impossible de générer le PDF pour le moment." });
+  }
 });
 
 // --- Precompiled per-massif lookup cache (rebuilt only when BRA/AROME version changes) ---

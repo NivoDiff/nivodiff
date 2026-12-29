@@ -238,6 +238,8 @@ def test_report_handler_and_map_trace_ux() -> None:
       assert.ok(html.includes("trace-start-pin") && html.includes("function renderTraceWaypoints()"), "Start pin and waypoint dot renderer missing");
       assert.ok(html.includes('id="btn-report-modal"') && html.includes('id="report-modal"'), "Report button or modal missing");
       assert.ok(html.includes('id="btn-share-trace"'), "Share trace button missing");
+      assert.ok(html.includes('id="btn-export-pdf"') && html.includes("window.exportPdf"), "Exporter PDF button/handler missing");
+      assert.ok(!html.includes('id="trace-count"'), "trace-count (X jalons) pill should be removed from UI");
       assert.ok(html.includes('id="analysis-cards"') && html.includes('id="point-verdict-card"') && html.includes("function setAnalysisPriority("), "Point vs GPX card priority swap missing");
       const runoutIdx = html.indexOf('id="chk-runout"');
       const munterIdx = html.indexOf('id="munter-factors-card"');
@@ -246,6 +248,54 @@ def test_report_handler_and_map_trace_ux() -> None:
         const srv = require("./server");
         assert.ok(srv.reportHandler && typeof srv.reportHandler.submitReport === "function", "server.js must export reportHandler");
       }
+
+      // 2a) Offline unit test of pdf_export.js (valid %PDF-1.4 header, %%EOF trailer, WinAnsi accents, map + profile + passages)
+      const { generateRoutePdf, pdfStr } = require("./pdf_export");
+      assert.ok(pdfStr("Col de la Pra — 37° · <= 4 espacés").startsWith("("));
+      const mockPdf = await generateRoutePdf({
+        routeData: {
+          distKm: 8.4,
+          dplusM: 940,
+          maxSlope: 38,
+          maxLevel: "danger",
+          exposure: { criticalM: 0, dangerM: 420, cautionM: 880, runoutM: 310, safeM: 6790, totalM: 8400 },
+          crux: {
+            massif: "Belledonne",
+            lat: 45.145,
+            lon: 5.955,
+            z: 2150,
+            slope: 38,
+            aspect8: "NE",
+            dLocal: 2.6,
+            rrNivo: 1.85,
+            rrMunter: 1.5,
+            wind_speed_kmh: 34,
+            sx: 9.2,
+            bra_summary: "Plaques à vent en versants Nord à Est au-dessus de 2000 m.",
+          },
+          passages: [
+            { num: 1, level: "danger", peakKm: 4.2, kmList: [4.2], roundTrip: false, lengthM: 420, lat: 45.145, lon: 5.955, z: 2150, slope: 38, aspect8: "NE", rrNivo: 1.85, dLocal: 2.6 },
+          ],
+          totalPassages: 1,
+          profile: [
+            { d: 0.0, z: 1350, l: "G", la: 45.130, lo: 5.940, s: 18, r: 0.3 },
+            { d: 2.5, z: 1750, l: "O", la: 45.138, lo: 5.948, s: 33, r: 1.2 },
+            { d: 4.2, z: 2150, l: "R", la: 45.145, lo: 5.955, s: 38, r: 1.85 },
+            { d: 6.4, z: 2290, l: "B", la: 45.150, lo: 5.962, s: 24, r: 0.6 },
+            { d: 8.4, z: 1350, l: "G", la: 45.130, lo: 5.940, s: 18, r: 0.3 },
+          ],
+        },
+        points: [[45.130, 5.940], [45.145, 5.955], [45.150, 5.962]],
+        traceName: "Col de la Pra — Belledonne",
+        scen: "live",
+        group: "large_unspaced",
+        braDate: "2026-12-29",
+        fetchFn: async () => ({ ok: false }), // offline fallback
+        renderOverlayTile: async () => null,
+      });
+      assert.ok(Buffer.isBuffer(mockPdf) && mockPdf.length > 4000, `PDF too small: ${mockPdf.length}`);
+      assert.strictEqual(mockPdf.subarray(0, 8).toString("ascii"), "%PDF-1.4");
+      assert.ok(mockPdf.subarray(mockPdf.length - 16).toString("ascii").includes("%%EOF"));
 
       // 2b) Extract and round-trip test v2 encodeTraceParam / decodeTraceParam (settings + UTF-8 name + Alps/Pyrenees + large GPX)
       const codecStart = html.indexOf("function simplifyTraceDouglasPeucker(");
