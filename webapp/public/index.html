@@ -42,7 +42,7 @@
     * { box-sizing: border-box; }
     html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--fg); overflow: hidden; }
     .app-shell { display: flex; height: 100vh; width: 100vw; }
-    #map-wrap { position: relative; flex: 1; height: 100%; min-width: 0; }
+    #map-wrap { position: relative; flex: 1; height: 100%; min-width: 0; display: flex; flex-direction: column; }
     #map { width: 100%; height: 100%; background: #cbd5e1; }
     aside {
       width: 375px; max-width: 100vw; height: 100%; overflow-y: auto;
@@ -255,12 +255,84 @@
     .perf-cal-track { position: relative; height: 10px; background: #1e293b; border-radius: 999px; overflow: hidden; }
     .perf-cal-pred { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(96, 165, 250, 0.55); border-radius: 999px; }
     .perf-cal-obs { position: absolute; top: 1px; bottom: 1px; width: 3px; background: #4ade80; border-radius: 2px; }
+    #map-stage { position: relative; flex: 1; min-height: 0; width: 100%; }
+    .mobile-profile-dock {
+      display: none;
+      flex-direction: column;
+      gap: 4px;
+      background: #0b1222;
+      border-top: 1px solid var(--border);
+      padding: 6px 10px 6px;
+      flex-shrink: 0;
+      z-index: 460;
+    }
+    .mobile-profile-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
+    .mobile-profile-info {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .mobile-profile-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mobile-profile-body {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .mobile-profile-dock.collapsed .mobile-profile-body { display: none; }
+    .mobile-prof-readout {
+      color: var(--fg);
+      font-size: 10px;
+      text-align: center;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .mobile-profile-svg {
+      height: 60px;
+      touch-action: none;
+    }
     @media (max-width: 820px) {
-      .app-shell { flex-direction: column; }
-      #map-wrap { height: 55vh; }
-      aside { width: 100%; height: 45vh; border-left: none; border-top: 1px solid var(--border); }
-      .massif-bar { left: 46px; }
-      .place-search { width: 195px; }
+      .app-shell { flex-direction: column; height: 100vh; height: 100dvh; }
+      #map-wrap { height: 55%; flex: none; }
+      aside { width: 100%; height: 45%; border-left: none; border-top: 1px solid var(--border); }
+      .app-shell.has-mobile-profile #map-wrap { height: 64%; }
+      .app-shell.has-mobile-profile aside { height: 36%; }
+      .app-shell.has-mobile-profile #mobile-profile-dock { display: flex; }
+      .app-shell.has-mobile-profile #route-profile-wrap { display: none !important; }
+      .app-shell.has-mobile-profile .legend-bar {
+        bottom: 8px; left: 8px; padding: 4px 7px; font-size: 10px; gap: 6px;
+      }
+      .app-shell.has-mobile-profile .map-hint { bottom: 38px; left: 8px; font-size: 10.5px; }
+      .massif-bar {
+        top: 10px; left: 46px; right: 10px; flex-wrap: nowrap; gap: 6px;
+      }
+      .massif-bar .region-pill { display: none; }
+      .massif-bar select {
+        flex: 0 1 44%; min-width: 112px; max-width: 170px;
+        font-size: 11.5px; padding: 5px 8px;
+      }
+      .place-search {
+        flex: 1 1 56%; min-width: 0; width: auto; max-width: none;
+      }
+      .place-search-input { font-size: 12px; padding: 5px 24px 5px 10px; }
+      .place-search-list {
+        left: auto; right: 0; min-width: 240px; max-width: calc(100vw - 24px);
+      }
       .perf-grid { grid-template-columns: 1fr; }
     }
   </style>
@@ -269,36 +341,60 @@
   <div class="app-shell">
     <!-- Left / Top: Full Interactive Leaflet OpenStreetMap / OpenTopoMap -->
     <div id="map-wrap">
-      <div id="map"></div>
+      <div id="map-stage">
+        <div id="map"></div>
 
-      <!-- Quick Region Pills + 36-Massif Selector + Place Search -->
-      <div class="massif-bar">
-        <button onclick="flyToMassif('alpes_nord')">Alpes du Nord</button>
-        <button onclick="flyToMassif('alpes_sud')">Alpes du Sud</button>
-        <button onclick="flyToMassif('pyrenees')">Pyrénées</button>
-        <button onclick="flyToMassif('corse')">Corse</button>
-        <button onclick="flyToMassif('france')">Vue France</button>
-        <select id="massif-select" aria-label="Choisir un massif français" onchange="onSelectMassif(this.value)">
-          <option value="">Aller au massif (36)…</option>
-        </select>
-        <div class="place-search" id="place-search-wrap">
-          <input
-            id="place-search-input"
-            class="place-search-input"
-            type="search"
-            autocomplete="off"
-            spellcheck="false"
-            aria-label="Rechercher un sommet, col, refuge ou commune"
-            placeholder="Sommet, col, refuge, lieu…"
-          />
-          <button id="place-search-clear" class="place-search-clear" type="button" aria-label="Effacer la recherche">×</button>
-          <div id="place-search-list" class="place-search-list" role="listbox"></div>
+        <!-- Quick Region Pills + 36-Massif Selector + Place Search -->
+        <div class="massif-bar">
+          <button class="region-pill" onclick="flyToMassif('alpes_nord')">Alpes du Nord</button>
+          <button class="region-pill" onclick="flyToMassif('alpes_sud')">Alpes du Sud</button>
+          <button class="region-pill" onclick="flyToMassif('pyrenees')">Pyrénées</button>
+          <button class="region-pill" onclick="flyToMassif('corse')">Corse</button>
+          <button class="region-pill" onclick="flyToMassif('france')">Vue France</button>
+          <select id="massif-select" aria-label="Choisir un massif français" onchange="onSelectMassif(this.value)">
+            <option value="">Aller au massif (36)…</option>
+          </select>
+          <div class="place-search" id="place-search-wrap">
+            <input
+              id="place-search-input"
+              class="place-search-input"
+              type="search"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label="Rechercher un sommet, col, refuge ou commune"
+              placeholder="Sommet, col, refuge, lieu…"
+            />
+            <button id="place-search-clear" class="place-search-clear" type="button" aria-label="Effacer la recherche">×</button>
+            <div id="place-search-list" class="place-search-list" role="listbox"></div>
+          </div>
         </div>
+
+        <!-- Floating Hint & Legend -->
+        <div class="map-hint" id="map-hint" role="status"></div>
+        <div class="legend-bar" id="map-legend"></div>
       </div>
 
-      <!-- Floating Hint & Legend -->
-      <div class="map-hint" id="map-hint" role="status"></div>
-      <div class="legend-bar" id="map-legend"></div>
+      <!-- Mobile-only docked elevation & risk profile (always visible alongside the map) -->
+      <div id="mobile-profile-dock" class="mobile-profile-dock" aria-label="Profil altimétrique de la trace">
+        <div class="mobile-profile-head">
+          <div class="mobile-profile-info">
+            <span id="mob-prof-title" class="mobile-profile-title">—</span>
+            <span id="mob-prof-sub" class="muted mono" style="font-size:10px;white-space:nowrap;">—</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <span id="mob-prof-badge" class="badge" style="font-size:10px;padding:2px 7px;">—</span>
+            <button id="btn-mob-prof-toggle" type="button" class="pill" style="padding:2px 7px;font-size:11px;line-height:1.1;" aria-label="Replier ou déplier le profil" onclick="toggleMobileProfileDock()">▾</button>
+          </div>
+        </div>
+        <div id="mob-prof-body" class="mobile-profile-body">
+          <div class="profile-meta" style="margin-bottom:1px;">
+            <span id="mob-prof-min" class="mono">—</span>
+            <span id="mob-prof-readout" class="mono mobile-prof-readout">Glisser sur le profil</span>
+            <span id="mob-prof-max" class="mono">—</span>
+          </div>
+          <svg id="mob-profile-svg" class="profile-svg mobile-profile-svg" viewBox="0 0 320 76" preserveAspectRatio="none"></svg>
+        </div>
+      </div>
     </div>
 
     <!-- Right / Bottom: Skier Controls & Decision Card -->
@@ -1055,6 +1151,36 @@
       return `km ${formatKmFr(p.peakKm)}`;
     }
 
+    function setMobileProfileVisible(visible) {
+      const shell = document.querySelector(".app-shell");
+      if (!shell) return;
+      const had = shell.classList.contains("has-mobile-profile");
+      shell.classList.toggle("has-mobile-profile", Boolean(visible));
+      if (had !== Boolean(visible)) {
+        requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+      }
+    }
+
+    window.toggleMobileProfileDock = () => {
+      const dock = document.getElementById("mobile-profile-dock");
+      const btn = document.getElementById("btn-mob-prof-toggle");
+      if (!dock) return;
+      const isCollapsed = dock.classList.toggle("collapsed");
+      if (btn) btn.textContent = isCollapsed ? "▴" : "▾";
+      requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+    };
+
+    function resetProfileSvg(svg) {
+      if (!svg) return;
+      svg.onpointerdown = null;
+      svg.onpointermove = null;
+      svg.onpointerup = null;
+      svg.onpointercancel = null;
+      svg.onpointerleave = null;
+      svg.onclick = null;
+      svg.innerHTML = "";
+    }
+
     function clearRouteOverlays() {
       if (traceRiskLayer) { map.removeLayer(traceRiskLayer); traceRiskLayer = null; }
       if (passageLayer) { map.removeLayer(passageLayer); passageLayer = null; }
@@ -1062,13 +1188,9 @@
       activePassages = [];
       const card = document.getElementById("route-summary-card");
       if (card) card.style.display = "none";
-      const svg = document.getElementById("route-profile-svg");
-      if (svg) {
-        svg.onmousemove = null;
-        svg.onmouseleave = null;
-        svg.onclick = null;
-        svg.innerHTML = "";
-      }
+      setMobileProfileVisible(false);
+      resetProfileSvg(document.getElementById("route-profile-svg"));
+      resetProfileSvg(document.getElementById("mob-profile-svg"));
     }
 
     function renderColoredTrace(profile, passages) {
@@ -1117,15 +1239,8 @@
       }
     }
 
-    function renderElevationProfile(profile) {
-      const wrap = document.getElementById("route-profile-wrap");
-      const svg = document.getElementById("route-profile-svg");
-      const readout = document.getElementById("prof-readout");
-      if (!Array.isArray(profile) || profile.length < 2) {
-        wrap.style.display = "none";
-        return;
-      }
-      wrap.style.display = "block";
+    function renderProfileIntoSvg(svg, readout, minEl, maxEl, profile, defaultReadout) {
+      if (!svg || !readout) return;
       const W = 320, H = 76, padTop = 6, padBot = 3;
       const dMax = Math.max(profile[profile.length - 1].d, 0.01);
       let zMin = Infinity, zMax = -Infinity;
@@ -1138,9 +1253,8 @@
       const xOf = (d) => (d / dMax) * W;
       const yOf = (z) => H - padBot - ((z - yLo) / (yHi - yLo)) * (H - padTop - padBot);
 
-      document.getElementById("prof-min").textContent = formatElevFr(zMin);
-      document.getElementById("prof-max").textContent = formatElevFr(zMax);
-      const defaultReadout = "Survoler ou cliquer le profil";
+      if (minEl) minEl.textContent = formatElevFr(zMin);
+      if (maxEl) maxEl.textContent = formatElevFr(zMax);
       readout.textContent = defaultReadout;
 
       const ns = "http://www.w3.org/2000/svg";
@@ -1166,18 +1280,24 @@
       }
 
       const cursor = document.createElementNS(ns, "line");
-      cursor.setAttribute("id", "prof-cursor");
       cursor.setAttribute("y1", "0");
       cursor.setAttribute("y2", String(H));
       cursor.setAttribute("stroke", "#f8fafc");
-      cursor.setAttribute("stroke-width", "1.2");
+      cursor.setAttribute("stroke-width", "1.4");
       cursor.setAttribute("stroke-dasharray", "2 2");
       cursor.setAttribute("visibility", "hidden");
       svg.appendChild(cursor);
 
-      const pickPoint = (ev) => {
+      const dot = document.createElementNS(ns, "circle");
+      dot.setAttribute("r", "3.5");
+      dot.setAttribute("stroke", "#fff");
+      dot.setAttribute("stroke-width", "1.2");
+      dot.setAttribute("visibility", "hidden");
+      svg.appendChild(dot);
+
+      const pickPoint = (clientX) => {
         const rect = svg.getBoundingClientRect();
-        const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(rect.width, 1)));
+        const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(rect.width, 1)));
         const targetD = frac * dMax;
         let bestIdx = 0, bestDiff = Infinity;
         for (let i = 0; i < profile.length; i++) {
@@ -1187,13 +1307,17 @@
         return profile[bestIdx];
       };
 
-      svg.onmousemove = (ev) => {
-        const pt = pickPoint(ev);
+      const showPoint = (pt, panIfOffscreen = false) => {
         const cx = xOf(pt.d).toFixed(1);
+        const cy = yOf(pt.z).toFixed(1);
+        const meta = RISK_CODE_META[pt.l] || RISK_CODE_META.G;
         cursor.setAttribute("x1", cx);
         cursor.setAttribute("x2", cx);
         cursor.setAttribute("visibility", "visible");
-        const meta = RISK_CODE_META[pt.l] || RISK_CODE_META.G;
+        dot.setAttribute("cx", cx);
+        dot.setAttribute("cy", cy);
+        dot.setAttribute("fill", meta.color);
+        dot.setAttribute("visibility", "visible");
         let tail = `risque rés. ${Number(pt.r).toFixed(2).replace(".", ",")}`;
         if (pt.l === "B") tail = "Coulée amont";
         else if (pt.l === "N") tail = "Hors neige";
@@ -1201,22 +1325,86 @@
         readout.textContent = `km ${formatKmFr(pt.d)} · ${formatElevFr(pt.z)} · ${Math.round(pt.s)}° · ${tail}`;
         if (!profileHoverMarker) {
           profileHoverMarker = L.circleMarker([pt.la, pt.lo], {
-            radius: 6, color: "#fff", weight: 2, fillColor: meta.color, fillOpacity: 1, interactive: false,
+            radius: 6.5, color: "#fff", weight: 2.2, fillColor: meta.color, fillOpacity: 1, interactive: false,
           }).addTo(map);
         } else {
           profileHoverMarker.setLatLng([pt.la, pt.lo]).setStyle({ fillColor: meta.color });
         }
+        if (panIfOffscreen && !map.getBounds().pad(-0.08).contains([pt.la, pt.lo])) {
+          map.panTo([pt.la, pt.lo], { animate: false });
+        }
       };
-      svg.onmouseleave = () => {
+
+      let activePointerId = null;
+      let lastScrubPt = null;
+
+      svg.onpointerdown = (ev) => {
+        activePointerId = ev.pointerId;
+        if (svg.setPointerCapture) {
+          try { svg.setPointerCapture(ev.pointerId); } catch {}
+        }
+        lastScrubPt = pickPoint(ev.clientX);
+        showPoint(lastScrubPt, ev.pointerType !== "mouse");
+      };
+
+      svg.onpointermove = (ev) => {
+        if (ev.pointerType !== "mouse" && activePointerId !== ev.pointerId) return;
+        lastScrubPt = pickPoint(ev.clientX);
+        showPoint(lastScrubPt, activePointerId === ev.pointerId && ev.pointerType !== "mouse");
+      };
+
+      svg.onpointerup = (ev) => {
+        if (activePointerId !== ev.pointerId) return;
+        activePointerId = null;
+        if (svg.releasePointerCapture) {
+          try { svg.releasePointerCapture(ev.pointerId); } catch {}
+        }
+        const pt = pickPoint(ev.clientX) || lastScrubPt;
+        if (pt) {
+          showPoint(pt, false);
+          map.panTo([pt.la, pt.lo], { animate: true, duration: 0.25 });
+          inspectPoint(pt.la, pt.lo, true);
+        }
+      };
+
+      svg.onpointercancel = () => {
+        activePointerId = null;
+      };
+
+      svg.onpointerleave = (ev) => {
+        if (ev.pointerType !== "mouse" || activePointerId !== null) return;
         cursor.setAttribute("visibility", "hidden");
+        dot.setAttribute("visibility", "hidden");
         readout.textContent = defaultReadout;
         if (profileHoverMarker) { map.removeLayer(profileHoverMarker); profileHoverMarker = null; }
       };
-      svg.onclick = (ev) => {
-        const pt = pickPoint(ev);
-        map.panTo([pt.la, pt.lo], { animate: true, duration: 0.3 });
-        inspectPoint(pt.la, pt.lo, true);
-      };
+    }
+
+    function renderElevationProfile(profile) {
+      const wrap = document.getElementById("route-profile-wrap");
+      if (!Array.isArray(profile) || profile.length < 2) {
+        wrap.style.display = "none";
+        setMobileProfileVisible(false);
+        return;
+      }
+      wrap.style.display = "block";
+      setMobileProfileVisible(true);
+      renderProfileIntoSvg(
+        document.getElementById("route-profile-svg"),
+        document.getElementById("prof-readout"),
+        document.getElementById("prof-min"),
+        document.getElementById("prof-max"),
+        profile,
+        "Survoler ou cliquer le profil"
+      );
+      renderProfileIntoSvg(
+        document.getElementById("mob-profile-svg"),
+        document.getElementById("mob-prof-readout"),
+        document.getElementById("mob-prof-min"),
+        document.getElementById("mob-prof-max"),
+        profile,
+        "Glisser le doigt sur le profil"
+      );
     }
 
     window.focusPassage = (idx) => {
@@ -1241,7 +1429,9 @@
     function renderRouteSummary(data) {
       const card = document.getElementById("route-summary-card");
       card.style.display = "flex";
-      document.getElementById("route-sum-title").textContent = state.traceName || "Trace personnalisée";
+      const titleTxt = state.traceName || "Trace personnalisée";
+      const subTxt = `${formatKmFr(data.distKm)} km · D+ ${formatElevFr(data.dplusM)} · max ${data.maxSlope}°`;
+      document.getElementById("route-sum-title").textContent = titleTxt;
       document.getElementById("route-sum-sub").textContent =
         `${formatKmFr(data.distKm)} km · D+ ${formatElevFr(data.dplusM)} · pente max ${data.maxSlope}°`;
 
@@ -1250,6 +1440,18 @@
       badge.textContent = lv.badge;
       badge.style.color = lv.color;
       badge.style.borderColor = lv.color;
+
+      // Keep mobile docked GPX header synchronized
+      const mobTitle = document.getElementById("mob-prof-title");
+      const mobSub = document.getElementById("mob-prof-sub");
+      const mobBadge = document.getElementById("mob-prof-badge");
+      if (mobTitle) mobTitle.textContent = titleTxt;
+      if (mobSub) mobSub.textContent = subTxt;
+      if (mobBadge) {
+        mobBadge.textContent = lv.badge;
+        mobBadge.style.color = lv.color;
+        mobBadge.style.borderColor = lv.color;
+      }
 
       const chipsEl = document.getElementById("route-exp-chips");
       chipsEl.innerHTML = "";
@@ -1679,12 +1881,26 @@
         const latLngs = pts.map((p) => [p[0], p[1]]);
         if (!traceLine) traceLine = L.polyline(latLngs, { color: "#2563eb", weight: 3.5 }).addTo(map);
         else { traceLine.setLatLngs(latLngs); traceLine.setStyle({ opacity: 1 }); }
+        const mobDock = document.getElementById("mobile-profile-dock");
+        const mobBtn = document.getElementById("btn-mob-prof-toggle");
+        if (mobDock) mobDock.classList.remove("collapsed");
+        if (mobBtn) mobBtn.textContent = "▾";
         map.fitBounds(traceLine.getBounds(), { padding: [36, 36], maxZoom: 14 });
         syncButtons();
-        evaluateTrace();
+        await evaluateTrace();
+        if (window.innerWidth <= 820 && traceLine) {
+          requestAnimationFrame(() => {
+            map.invalidateSize({ animate: false });
+            if (traceLine) map.fitBounds(traceLine.getBounds(), { padding: [24, 24], maxZoom: 14 });
+          });
+        }
       } catch {
         alert("Impossible de lire ce fichier GPX.");
       }
+    });
+
+    window.addEventListener("resize", () => {
+      if (map) map.invalidateSize({ animate: false });
     });
 
     document.getElementById("inp-opacity").addEventListener("input", (e) => {

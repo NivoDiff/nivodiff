@@ -145,6 +145,10 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     assert.ok(html.includes('id="m-wind-sub"'), "Missing m-wind-sub in index.html");
     assert.ok(html.includes('id="perf-modal"'), "Missing perf-modal in index.html");
     assert.ok(html.includes('id="btn-perf-modal"'), "Missing btn-perf-modal in index.html");
+    assert.ok(html.includes('id="mobile-profile-dock"'), "Missing mobile-profile-dock in index.html");
+    assert.ok(html.includes('id="mob-profile-svg"'), "Missing mob-profile-svg in index.html");
+    assert.ok(html.includes(".massif-bar .region-pill { display: none; }"), "Missing mobile region-pill hiding rule");
+    assert.ok(html.includes("svg.onpointerdown") && html.includes("svg.onpointermove"), "Missing touch/pointer profile scrubbing");
 
     // 9) Tile renders cleanly with 3-band compiled wind
     const compiled = compileMassifsList(
