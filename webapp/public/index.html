@@ -78,8 +78,12 @@
       font-size: 11px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
     }
     .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 4px; vertical-align: middle; }
-    .massif-bar {
+    .map-top-controls {
       position: absolute; top: 12px; left: 52px; right: 12px; z-index: 450;
+      display: flex; flex-direction: column; gap: 6px; pointer-events: none;
+    }
+    .massif-bar {
+      position: relative; z-index: 2;
       display: flex; flex-wrap: wrap; align-items: center; gap: 6px; pointer-events: none;
     }
     .massif-bar button, .massif-bar select {
@@ -88,6 +92,66 @@
     }
     .massif-bar select { cursor: pointer; max-width: 215px; outline: none; }
     .massif-bar button:hover, .massif-bar select:hover { border-color: var(--primary); }
+    .trace-map-bar {
+      position: relative; z-index: 1;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px; pointer-events: none;
+    }
+    .trace-map-bar button {
+      pointer-events: auto;
+      background: rgba(17, 24, 39, 0.92);
+      backdrop-filter: blur(6px);
+      border: 1px solid var(--border);
+      color: var(--fg);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }
+    .trace-map-bar button:hover:not(:disabled) { border-color: var(--primary); }
+    .trace-map-bar button.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+      font-weight: 600;
+    }
+    .trace-map-bar button.trace-hist-btn {
+      min-width: 38px;
+      min-height: 32px;
+      padding: 4px 11px;
+      font-size: 17px;
+      font-weight: 700;
+      line-height: 1;
+      align-items: center;
+      justify-content: center;
+    }
+    .trace-count-pill {
+      pointer-events: auto;
+      background: rgba(15, 23, 42, 0.88);
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+    }
+    .trace-start-pin {
+      width: 24px; height: 24px; border-radius: 999px;
+      background: #16a34a; color: #fff;
+      border: 2.5px solid #fff;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.58);
+      display: flex; align-items: center; justify-content: center;
+      font-size: 11px; font-weight: 800; line-height: 1;
+    }
+    .report-field { display: flex; flex-direction: column; gap: 4px; }
+    .report-label { font-size: 11.5px; font-weight: 600; color: #cbd5e1; }
+    .report-input {
+      width: 100%; background: var(--bg); border: 1px solid var(--border);
+      color: var(--fg); border-radius: 8px; padding: 8px 10px;
+      font: inherit; font-size: 12.5px; outline: none;
+    }
+    .report-input:focus { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25); }
+    textarea.report-input { resize: vertical; min-height: 88px; line-height: 1.45; }
     .place-search {
       position: relative; pointer-events: auto; display: flex; align-items: center;
       width: 235px; max-width: calc(100vw - 68px);
@@ -318,8 +382,11 @@
         bottom: 8px; left: 8px; padding: 4px 7px; font-size: 10px; gap: 6px;
       }
       .app-shell.has-mobile-profile .map-hint { bottom: 38px; left: 8px; font-size: 10.5px; }
+      .map-top-controls {
+        top: 10px; left: 46px; right: 10px; gap: 5px;
+      }
       .massif-bar {
-        top: 10px; left: 46px; right: 10px; flex-wrap: nowrap; gap: 6px;
+        flex-wrap: nowrap; gap: 6px;
       }
       .massif-bar .region-pill { display: none; }
       .massif-bar select {
@@ -333,6 +400,12 @@
       .place-search-list {
         left: auto; right: 0; min-width: 240px; max-width: calc(100vw - 24px);
       }
+      .trace-map-bar { gap: 5px; }
+      .trace-map-bar button { padding: 5px 9px; font-size: 11.5px; }
+      .trace-map-bar button.trace-hist-btn {
+        min-width: 42px; min-height: 36px; padding: 4px 12px; font-size: 19px;
+      }
+      .trace-count-pill { font-size: 10.5px; padding: 3px 8px; }
       .perf-grid { grid-template-columns: 1fr; }
     }
   </style>
@@ -344,28 +417,42 @@
       <div id="map-stage">
         <div id="map"></div>
 
-        <!-- Quick Region Pills + 36-Massif Selector + Place Search -->
-        <div class="massif-bar">
-          <button class="region-pill" onclick="flyToMassif('alpes_nord')">Alpes du Nord</button>
-          <button class="region-pill" onclick="flyToMassif('alpes_sud')">Alpes du Sud</button>
-          <button class="region-pill" onclick="flyToMassif('pyrenees')">Pyrénées</button>
-          <button class="region-pill" onclick="flyToMassif('corse')">Corse</button>
-          <button class="region-pill" onclick="flyToMassif('france')">Vue France</button>
-          <select id="massif-select" aria-label="Choisir un massif français" onchange="onSelectMassif(this.value)">
-            <option value="">Aller au massif (36)…</option>
-          </select>
-          <div class="place-search" id="place-search-wrap">
-            <input
-              id="place-search-input"
-              class="place-search-input"
-              type="search"
-              autocomplete="off"
-              spellcheck="false"
-              aria-label="Rechercher un sommet, col, refuge ou commune"
-              placeholder="Sommet, col, refuge, lieu…"
-            />
-            <button id="place-search-clear" class="place-search-clear" type="button" aria-label="Effacer la recherche">×</button>
-            <div id="place-search-list" class="place-search-list" role="listbox"></div>
+        <!-- Floating Top Controls: Massifs / Search + Trace & GPX Toolbar -->
+        <div class="map-top-controls">
+          <div class="massif-bar">
+            <button class="region-pill" onclick="flyToMassif('alpes_nord')">Alpes du Nord</button>
+            <button class="region-pill" onclick="flyToMassif('alpes_sud')">Alpes du Sud</button>
+            <button class="region-pill" onclick="flyToMassif('pyrenees')">Pyrénées</button>
+            <button class="region-pill" onclick="flyToMassif('corse')">Corse</button>
+            <button class="region-pill" onclick="flyToMassif('france')">Vue France</button>
+            <select id="massif-select" aria-label="Choisir un massif français" onchange="onSelectMassif(this.value)">
+              <option value="">Aller au massif (36)…</option>
+            </select>
+            <div class="place-search" id="place-search-wrap">
+              <input
+                id="place-search-input"
+                class="place-search-input"
+                type="search"
+                autocomplete="off"
+                spellcheck="false"
+                aria-label="Rechercher un sommet, col, refuge ou commune"
+                placeholder="Sommet, col, refuge, lieu…"
+              />
+              <button id="place-search-clear" class="place-search-clear" type="button" aria-label="Effacer la recherche">×</button>
+              <div id="place-search-list" class="place-search-list" role="listbox"></div>
+            </div>
+          </div>
+
+          <div class="trace-map-bar" id="trace-map-bar" aria-label="Outils de tracé et GPX">
+            <button id="btn-trace" class="pill" data-tip="Clique ensuite sur la carte pour tracer ton itinéraire et repérer automatiquement le passage le plus exposé." onclick="toggleTrace()">+ Tracer</button>
+            <button id="btn-undo-trace" class="pill trace-hist-btn" style="display:none;" aria-label="Annuler la dernière action sur la trace" data-tip="Défaire le dernier point ou le dernier aller-retour (Ctrl+Z)." onclick="undoTrace()">↶</button>
+            <button id="btn-redo-trace" class="pill trace-hist-btn" style="display:none;" aria-label="Rétablir la dernière action sur la trace" data-tip="Refaire le point ou l'aller-retour annulé (Ctrl+Y)." onclick="redoTrace()">↷</button>
+            <button id="btn-roundtrip" class="pill" style="display:none;color:#a7f3d0;border-color:#047857;" data-tip="Revenir au point de départ par le même itinéraire (aller-retour), sans tout recliquer." onclick="makeRoundTrip()">⇄ Boucler A/R</button>
+            <button id="btn-gpx" class="pill" data-tip="Importe un fichier .gpx (Skitour, Camptocamp, Garmin, Strava…) pour repérer son passage le plus exposé." onclick="document.getElementById('inp-gpx').click()">Importer GPX</button>
+            <button id="btn-export-gpx" class="pill" style="display:none;color:#93c5fd;border-color:#1d4ed8;" data-tip="Télécharge ta trace au format .gpx (compatible Garmin, Suunto, Skitour, Iphigénie…)." onclick="exportGpx()">Exporter GPX</button>
+            <input id="inp-gpx" type="file" accept=".gpx,application/gpx+xml,text/xml" style="display:none;" />
+            <button id="btn-clear-trace" class="pill" style="display:none;color:#fca5a5;border-color:#7f1d1d;" aria-label="Effacer la trace" onclick="clearTrace()">Effacer</button>
+            <span id="trace-count" class="trace-count-pill mono" style="display:none;"></span>
           </div>
         </div>
 
@@ -407,19 +494,6 @@
             <div class="muted" id="header-date" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Chargement du BRA…</div>
           </div>
         </div>
-      </div>
-
-      <!-- Trace & GPX Action Bar -->
-      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
-        <button id="btn-trace" class="pill" data-tip="Clique ensuite sur la carte pour tracer ton itinéraire et repérer automatiquement le passage le plus exposé." onclick="toggleTrace()">+ Tracer</button>
-        <button id="btn-undo-trace" class="pill" style="display:none;padding:5px 8px;" aria-label="Annuler la dernière action sur la trace" data-tip="Défaire le dernier point ou le dernier aller-retour (Ctrl+Z)." onclick="undoTrace()">↶</button>
-        <button id="btn-redo-trace" class="pill" style="display:none;padding:5px 8px;" aria-label="Rétablir la dernière action sur la trace" data-tip="Refaire le point ou l'aller-retour annulé (Ctrl+Y)." onclick="redoTrace()">↷</button>
-        <button id="btn-roundtrip" class="pill" style="display:none;color:#a7f3d0;border-color:#047857;" data-tip="Revenir au point de départ par le même itinéraire (aller-retour), sans tout recliquer." onclick="makeRoundTrip()">⇄ Boucler A/R</button>
-        <button id="btn-gpx" class="pill" data-tip="Importe un fichier .gpx (Skitour, Camptocamp, Garmin, Strava…) pour repérer son passage le plus exposé." onclick="document.getElementById('inp-gpx').click()">Importer GPX</button>
-        <button id="btn-export-gpx" class="pill" style="display:none;color:#93c5fd;border-color:#1d4ed8;" data-tip="Télécharge ta trace au format .gpx (compatible Garmin, Suunto, Skitour, Iphigénie…)." onclick="exportGpx()">Exporter GPX</button>
-        <input id="inp-gpx" type="file" accept=".gpx,application/gpx+xml,text/xml" style="display:none;" />
-        <button id="btn-clear-trace" class="pill" style="display:none;color:#fca5a5;border-color:#7f1d1d;" onclick="clearTrace()">Effacer la trace</button>
-        <span id="trace-count" class="muted mono" style="display:none;font-size:11px;margin-left:auto;"></span>
       </div>
 
       <!-- Scenario & Basemap Controls -->
@@ -563,6 +637,8 @@
         <a href="https://github.com/NivoDiff/nivodiff" target="_blank" rel="noopener" style="color:var(--muted);text-decoration:underline;text-underline-offset:2px;">Code &amp; papier (GitHub)</a>
         ·
         <button id="btn-perf-modal" type="button" onclick="openPerfModal()" style="background:none;border:none;padding:0;color:#60a5fa;font-size:10.5px;cursor:pointer;text-decoration:underline;text-underline-offset:2px;">Suivi perf</button>
+        ·
+        <button id="btn-report-modal" type="button" onclick="openReportModal()" style="background:none;border:none;padding:0;color:#60a5fa;font-size:10.5px;cursor:pointer;text-decoration:underline;text-underline-offset:2px;">Signaler un problème</button>
       </div>
     </aside>
   </div>
@@ -581,6 +657,46 @@
       <div id="perf-modal-body" style="display:flex;flex-direction:column;gap:10px;font-size:12px;">
         <div class="muted">Interrogation de <code>/api/perf</code>…</div>
       </div>
+    </div>
+  </div>
+  <div id="report-modal" class="perf-backdrop" role="dialog" aria-modal="true" aria-labelledby="report-modal-title" onclick="if(event.target===this)closeReportModal()">
+    <div class="perf-dialog" style="max-width:460px;">
+      <div class="row">
+        <div>
+          <div id="report-modal-title" style="font-size:15px;font-weight:700;">Signaler un problème</div>
+          <div class="muted" style="font-size:11px;margin-top:2px;">Bug, souci de tracé GPX, BRA manquant ou suggestion</div>
+        </div>
+        <button type="button" class="pill" onclick="closeReportModal()" style="padding:3px 9px;font-size:11px;">Fermer</button>
+      </div>
+      <form id="report-form" onsubmit="submitProblemReport(event)" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="report-field">
+          <label class="report-label" for="rep-category">Catégorie</label>
+          <select id="rep-category" class="report-input">
+            <option value="bug">Bug technique / affichage</option>
+            <option value="gpx">Tracé / import-export GPX</option>
+            <option value="carte">Carte / pente / risque</option>
+            <option value="bra">Bulletin BRA / météo</option>
+            <option value="autre">Autre / suggestion</option>
+          </select>
+        </div>
+        <div class="report-field">
+          <label class="report-label" for="rep-message">Description *</label>
+          <textarea id="rep-message" class="report-input" rows="4" maxlength="2000" required placeholder="Décris brièvement le problème constaté…"></textarea>
+        </div>
+        <div class="report-field">
+          <label class="report-label" for="rep-contact">Votre e-mail <span class="muted" style="font-weight:400;">(facultatif, pour vous répondre)</span></label>
+          <input id="rep-contact" class="report-input" type="email" maxlength="160" placeholder="prenom@exemple.fr" />
+        </div>
+        <input id="rep-website" name="website" type="text" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0;" aria-hidden="true" />
+        <div class="muted" style="font-size:10.5px;line-height:1.4;">
+          Le contexte technique (point/massif affiché, format d'écran) est joint automatiquement pour faciliter le diagnostic.
+        </div>
+        <div id="rep-status" style="display:none;font-size:11.5px;line-height:1.4;padding:8px 10px;border-radius:8px;"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:2px;">
+          <button type="button" class="pill" onclick="closeReportModal()">Annuler</button>
+          <button id="btn-rep-submit" type="submit" class="pill active" style="padding:6px 14px;">Envoyer</button>
+        </div>
+      </form>
     </div>
   </div>
   <div id="floating-tip" role="tooltip"></div>
@@ -662,6 +778,7 @@
     let marker = null;
     let traceLine = null;
     let traceRiskLayer = null;
+    let traceWaypointLayer = null;
     let passageLayer = null;
     let profileHoverMarker = null;
     let activePassages = [];
@@ -1193,6 +1310,46 @@
       resetProfileSvg(document.getElementById("mob-profile-svg"));
     }
 
+    function renderTraceWaypoints() {
+      if (traceWaypointLayer) { map.removeLayer(traceWaypointLayer); traceWaypointLayer = null; }
+      const pts = state.rawTracePts.length >= 2 && state.traceName
+        ? state.rawTracePts
+        : state.tracePts;
+      if (!Array.isArray(pts) || pts.length === 0) return;
+
+      traceWaypointLayer = L.layerGroup().addTo(map);
+      // Small crisp waypoint dot on every subsequent clicked point for manual traces
+      if (!state.traceName && state.tracePts.length > 1) {
+        for (let i = 1; i < state.tracePts.length; i++) {
+          const p = state.tracePts[i];
+          if (!p || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
+          L.circleMarker([p[0], p[1]], {
+            radius: 4.5,
+            color: "#1d4ed8",
+            weight: 2,
+            fillColor: "#ffffff",
+            fillOpacity: 1,
+            interactive: false,
+          }).addTo(traceWaypointLayer);
+        }
+      }
+      // Distinctive green "D" (Départ) marker on the first point
+      const startPt = pts[0];
+      if (startPt && Number.isFinite(startPt[0]) && Number.isFinite(startPt[1])) {
+        const startIcon = L.divIcon({
+          className: "",
+          html: `<div class="trace-start-pin" title="Départ">D</div>`,
+          iconSize: [24, 24],
+          iconAnchor: [12, 12],
+        });
+        L.marker([startPt[0], startPt[1]], {
+          icon: startIcon,
+          zIndexOffset: 750,
+          interactive: false,
+        }).addTo(traceWaypointLayer);
+      }
+    }
+
     function renderColoredTrace(profile, passages) {
       if (traceRiskLayer) { map.removeLayer(traceRiskLayer); traceRiskLayer = null; }
       if (passageLayer) { map.removeLayer(passageLayer); passageLayer = null; }
@@ -1237,6 +1394,7 @@
           });
         });
       }
+      renderTraceWaypoints();
     }
 
     function renderProfileIntoSvg(svg, readout, minEl, maxEl, profile, defaultReadout) {
@@ -1690,8 +1848,8 @@
       const bUndo = document.getElementById("btn-undo-trace");
       const bRedo = document.getElementById("btn-redo-trace");
       const bRt = document.getElementById("btn-roundtrip");
-      if (bUndo) { bUndo.style.display = showHistory ? "inline-block" : "none"; bUndo.disabled = traceUndoStack.length === 0; }
-      if (bRedo) { bRedo.style.display = showHistory ? "inline-block" : "none"; bRedo.disabled = traceRedoStack.length === 0; }
+      if (bUndo) { bUndo.style.display = showHistory ? "inline-flex" : "none"; bUndo.disabled = traceUndoStack.length === 0; }
+      if (bRedo) { bRedo.style.display = showHistory ? "inline-flex" : "none"; bRedo.disabled = traceRedoStack.length === 0; }
       if (bRt) {
         bRt.style.display = state.tracePts.length >= 2 ? "inline-block" : "none";
         const alreadyClosed = isTraceClosedAtStart(state.tracePts);
@@ -1703,7 +1861,7 @@
       document.getElementById("btn-export-gpx").style.display = canExport ? "inline-block" : "none";
       document.getElementById("btn-clear-trace").style.display = hasTrace ? "inline-block" : "none";
       const tc = document.getElementById("trace-count");
-      tc.style.display = hasTrace ? "inline" : "none";
+      tc.style.display = hasTrace ? "inline-block" : "none";
       const dispCount = state.rawTracePts.length > state.tracePts.length ? state.rawTracePts.length : state.tracePts.length;
       tc.textContent = state.traceName ? `GPX (${dispCount} pts)` : `${state.tracePts.length} jalon(s)`;
     }
@@ -1779,6 +1937,7 @@
       if (state.tracePts.length === 0) {
         if (traceLine) { map.removeLayer(traceLine); traceLine = null; }
         clearRouteOverlays();
+        renderTraceWaypoints();
         syncButtons();
         inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
         return;
@@ -1788,10 +1947,12 @@
         : state.tracePts;
       if (!traceLine) traceLine = L.polyline(disp, { color: "#2563eb", weight: 3.5 }).addTo(map);
       else { traceLine.setLatLngs(disp); traceLine.setStyle({ opacity: 1 }); }
+      renderTraceWaypoints();
       if (state.tracePts.length === 1) {
         clearRouteOverlays();
+        if (marker) { map.removeLayer(marker); marker = null; }
         syncButtons();
-        inspectPoint(state.tracePts[0][0], state.tracePts[0][1], true);
+        inspectPoint(state.tracePts[0][0], state.tracePts[0][1], false);
       } else {
         syncButtons();
         evaluateTrace();
@@ -1827,6 +1988,7 @@
         : state.tracePts;
       if (!traceLine) traceLine = L.polyline(disp, { color: "#2563eb", weight: 3.5 }).addTo(map);
       else { traceLine.setLatLngs(disp); traceLine.setStyle({ opacity: 1 }); }
+      renderTraceWaypoints();
       syncButtons();
       evaluateTrace();
     };
@@ -1841,6 +2003,7 @@
       state.traceMode = false;
       if (traceLine) { map.removeLayer(traceLine); traceLine = null; }
       clearRouteOverlays();
+      renderTraceWaypoints();
       document.getElementById("inp-gpx").value = "";
       syncButtons();
       inspectPoint(state.lastPt.lat, state.lastPt.lon, Boolean(marker));
@@ -1881,6 +2044,7 @@
         const latLngs = pts.map((p) => [p[0], p[1]]);
         if (!traceLine) traceLine = L.polyline(latLngs, { color: "#2563eb", weight: 3.5 }).addTo(map);
         else { traceLine.setLatLngs(latLngs); traceLine.setStyle({ opacity: 1 }); }
+        renderTraceWaypoints();
         const mobDock = document.getElementById("mobile-profile-dock");
         const mobBtn = document.getElementById("btn-mob-prof-toggle");
         if (mobDock) mobDock.classList.remove("collapsed");
@@ -1929,9 +2093,14 @@
         state.traceElevs = [];
         if (!traceLine) traceLine = L.polyline(state.tracePts, { color: "#2563eb", weight: 3.5 }).addTo(map);
         else { traceLine.setLatLngs(state.tracePts); traceLine.setStyle({ opacity: 1 }); }
+        renderTraceWaypoints();
         syncButtons();
-        if (state.tracePts.length >= 2) evaluateTrace();
-        else inspectPoint(lat, lng, true);
+        if (state.tracePts.length >= 2) {
+          evaluateTrace();
+        } else {
+          if (marker) { map.removeLayer(marker); marker = null; }
+          inspectPoint(lat, lng, false);
+        }
       } else {
         inspectPoint(lat, lng, true);
       }
@@ -2489,8 +2658,90 @@
       }
     };
 
+    window.openReportModal = () => {
+      const m = document.getElementById("report-modal");
+      const st = document.getElementById("rep-status");
+      const msg = document.getElementById("rep-message");
+      const btn = document.getElementById("btn-rep-submit");
+      if (!m) return;
+      if (st) { st.style.display = "none"; st.textContent = ""; }
+      if (btn) { btn.disabled = false; btn.textContent = "Envoyer"; }
+      m.classList.add("open");
+      if (msg) setTimeout(() => msg.focus(), 40);
+    };
+
+    window.closeReportModal = () => {
+      const m = document.getElementById("report-modal");
+      if (m) m.classList.remove("open");
+    };
+
+    window.submitProblemReport = async (ev) => {
+      ev.preventDefault();
+      const catEl = document.getElementById("rep-category");
+      const msgEl = document.getElementById("rep-message");
+      const contactEl = document.getElementById("rep-contact");
+      const webEl = document.getElementById("rep-website");
+      const stEl = document.getElementById("rep-status");
+      const btn = document.getElementById("btn-rep-submit");
+      const message = (msgEl && msgEl.value || "").trim();
+      const showStatus = (text, isErr) => {
+        if (!stEl) return;
+        stEl.style.display = "block";
+        stEl.style.background = isErr ? "rgba(239,68,68,0.14)" : "rgba(34,197,94,0.14)";
+        stEl.style.border = isErr ? "1px solid rgba(239,68,68,0.45)" : "1px solid rgba(34,197,94,0.45)";
+        stEl.style.color = isErr ? "#fca5a5" : "#86efac";
+        stEl.textContent = text;
+      };
+      if (message.length < 5) {
+        showStatus("Merci de décrire brièvement le problème (au moins 5 caractères).", true);
+        return;
+      }
+      if (btn) { btn.disabled = true; btn.textContent = "Envoi…"; }
+      try {
+        const selTitle = (document.getElementById("sel-title")?.textContent || "").trim();
+        const payload = {
+          category: (catEl && catEl.value) || "bug",
+          message,
+          contact: (contactEl && contactEl.value || "").trim(),
+          website: (webEl && webEl.value) || "",
+          context: {
+            url: window.location.href,
+            massif: selTitle.split("·")[0].trim(),
+            scen: state.scen,
+            viewport: `${window.innerWidth}x${window.innerHeight}`,
+            lat: state.lastPt ? state.lastPt.lat : null,
+            lon: state.lastPt ? state.lastPt.lon : null,
+          },
+        };
+        const res = await fetch("/api/report", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          showStatus(data.error || "Impossible d'envoyer le signalement pour le moment.", true);
+          if (btn) { btn.disabled = false; btn.textContent = "Envoyer"; }
+          return;
+        }
+        showStatus("Merci ! Ton signalement a bien été transmis.", false);
+        if (msgEl) msgEl.value = "";
+        if (btn) { btn.disabled = false; btn.textContent = "Envoyé ✓"; }
+        setTimeout(() => {
+          closeReportModal();
+          if (btn) btn.textContent = "Envoyer";
+        }, 1600);
+      } catch {
+        showStatus("Erreur réseau : impossible d'envoyer le signalement.", true);
+        if (btn) { btn.disabled = false; btn.textContent = "Envoyer"; }
+      }
+    };
+
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closePerfModal();
+      if (e.key === "Escape") {
+        closePerfModal();
+        closeReportModal();
+      }
     });
 
     syncButtons();

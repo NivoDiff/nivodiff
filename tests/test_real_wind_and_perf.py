@@ -199,3 +199,122 @@ def test_track_live_performance_offline(tmp_path: Path) -> None:
     assert data["historical_9y"]["skitour"]["spatial_auroc_bra"] >= 0.69
     assert len(data["historical_9y"]["calibration_bins"]) == 5
     assert len(data["daily_log"]) == 1
+
+
+def test_report_handler_and_map_trace_ux() -> None:
+    """Verify problem report backend (anti-spam, hidden recipient, webhook/Resend/Firestore) and floating map trace UX."""
+    js_test = r"""
+    const assert = require("assert");
+    const fs = require("fs");
+    const path = require("path");
+    const { createReportHandler } = require("./report_handler");
+    const srv = require("./server");
+
+    (async () => {
+      // 1) Privacy invariant: recipient email must NEVER appear in client HTML/JS
+      const html = fs.readFileSync(path.join(__dirname, "public", "index.html"), "utf8");
+      assert.ok(!html.toLowerCase().includes("nivodiff@gmail.com"), "Recipient email must NOT be exposed in client HTML");
+
+      // 2) Floating map trace controls, enlarged undo/redo, start pin & waypoint dots, report modal
+      const mapStageIdx = html.indexOf('<div id="map-stage">');
+      const asideIdx = html.indexOf("<aside>");
+      const traceBarIdx = html.indexOf('id="trace-map-bar"');
+      assert.ok(mapStageIdx > 0 && traceBarIdx > mapStageIdx && traceBarIdx < asideIdx, "trace-map-bar must live inside #map-stage above <aside>");
+      assert.ok(html.includes('class="pill trace-hist-btn"'), "Undo/redo buttons must have enlarged trace-hist-btn class");
+      assert.ok(html.includes("trace-start-pin") && html.includes("function renderTraceWaypoints()"), "Start pin and waypoint dot renderer missing");
+      assert.ok(html.includes('id="btn-report-modal"') && html.includes('id="report-modal"'), "Report button or modal missing");
+      assert.ok(srv.reportHandler && typeof srv.reportHandler.submitReport === "function", "server.js must export reportHandler");
+
+      // 3) Validation, honeypot, webhook forwarding, Firestore persist callback, and rate limiting
+      const persisted = [];
+      const fetched = [];
+      const rh = createReportHandler({
+        webhookUrl: "https://script.google.com/macros/s/fake-test/exec",
+        webhookSecret: "s3cr3t",
+        emailTo: "nivodiff@gmail.com",
+        persistFn: async (rec) => { persisted.push(rec); },
+        fetchFn: async (url, init) => {
+          fetched.push({ url, body: JSON.parse(init.body) });
+          return { ok: true, status: 200 };
+        },
+      });
+
+      const fakeReq = { headers: { "x-forwarded-for": "203.0.113.10", "user-agent": "PytestUA/1.0" } };
+
+      // Too short message -> 400
+      const rShort = await rh.submitReport({ category: "bug", message: "hi" }, fakeReq);
+      assert.strictEqual(rShort.status, 400);
+      assert.strictEqual(rShort.payload.ok, false);
+
+      // Invalid email contact -> 400
+      const rBadMail = await rh.submitReport({ category: "bug", message: "Problème de tracé", contact: "pas-un-mail" }, fakeReq);
+      assert.strictEqual(rBadMail.status, 400);
+
+      // Honeypot filled -> silent 200, nothing persisted or emailed
+      const rBot = await rh.submitReport({ category: "bug", message: "Spam message here", website: "http://spam.example" }, fakeReq);
+      assert.strictEqual(rBot.status, 200);
+      assert.strictEqual(rBot.payload.id, "ignored");
+      assert.strictEqual(persisted.length, 0);
+      assert.strictEqual(fetched.length, 0);
+
+      // Valid submission -> persisted + forwarded via webhook to nivodiff@gmail.com
+      const rOk = await rh.submitReport({
+        category: "gpx",
+        message: "Le bouton annuler est super sur mobile !",
+        contact: "skieur@example.fr",
+        context: { massif: "Belledonne", scen: "live", viewport: "390x844", lat: 45.2, lon: 6.02 },
+      }, fakeReq);
+      assert.strictEqual(rOk.status, 200);
+      assert.strictEqual(rOk.payload.ok, true);
+      assert.strictEqual(rOk.payload.emailed, true);
+      assert.strictEqual(rOk.payload.stored, true);
+      assert.strictEqual(persisted.length, 1);
+      assert.strictEqual(fetched.length, 1);
+      assert.strictEqual(fetched[0].body.to, "nivodiff@gmail.com");
+      assert.strictEqual(fetched[0].body.secret, "s3cr3t");
+      assert.strictEqual(fetched[0].body.replyTo, "skieur@example.fr");
+      assert.ok(fetched[0].body.subject.includes("gpx") && fetched[0].body.subject.includes("Belledonne"));
+
+      // Rate limit: 5 total accepted per IP/hour -> 6th returns 429
+      for (let i = 0; i < 4; i++) {
+        const rr = await rh.submitReport({ category: "bug", message: `Report number ${i + 2}` }, fakeReq);
+        assert.strictEqual(rr.status, 200);
+      }
+      const rLimited = await rh.submitReport({ category: "bug", message: "Sixth report should be limited" }, fakeReq);
+      assert.strictEqual(rLimited.status, 429);
+
+      // Resend API fallback test
+      const resendCalls = [];
+      const rhResend = createReportHandler({
+        resendApiKey: "re_test_123",
+        emailTo: "nivodiff@gmail.com",
+        firestoreEnabled: false,
+        fetchFn: async (url, init) => {
+          resendCalls.push({ url, auth: init.headers.Authorization, body: JSON.parse(init.body) });
+          return { ok: true, status: 200 };
+        },
+      });
+      const rResend = await rhResend.submitReport({ category: "bra", message: "BRA Vercors absent" }, { headers: { "x-forwarded-for": "198.51.100.7" } });
+      assert.strictEqual(rResend.status, 200);
+      assert.strictEqual(rResend.payload.emailed, true);
+      assert.strictEqual(resendCalls.length, 1);
+      assert.strictEqual(resendCalls[0].url, "https://api.resend.com/emails");
+      assert.deepStrictEqual(resendCalls[0].body.to, ["nivodiff@gmail.com"]);
+
+      console.log("REPORT_AND_TRACE_UX_OK");
+    })().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+    """
+    proc = subprocess.run(
+        ["node", "-e", js_test],
+        cwd=str(WEBAPP_DIR),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "REPORT_AND_TRACE_UX_OK" in proc.stdout
+

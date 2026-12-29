@@ -8,6 +8,7 @@ const { createBraManager, dangerForElevation, snowlineForAspect, sampleWindAtEle
 const { createGridUpdater, applyPlanarChannelsInPlace } = require("./grid_updater");
 const { createStatsTracker } = require("./stats");
 const { createPerfMonitor } = require("./perf_monitor");
+const { createReportHandler } = require("./report_handler");
 const {
   createIgnDemCache,
   latLonToMetaKey,
@@ -56,6 +57,7 @@ app.use(express.json({ limit: "256kb" }));
 const stats = createStatsTracker();
 const ignDem = createIgnDemCache();
 const perfMonitor = createPerfMonitor();
+const reportHandler = createReportHandler();
 
 const DATA_DIR = path.join(__dirname, "data");
 const FRANCE_META_PATH = path.join(DATA_DIR, "france_meta.json");
@@ -1064,6 +1066,12 @@ app.get("/api/perf", async (_req, res) => {
       nivoseStationsActive: Number(META.nivose_stations_active || 0),
     })
   );
+});
+
+app.post("/api/report", async (req, res) => {
+  const out = await reportHandler.submitReport(req.body, req);
+  res.set("Cache-Control", "no-store");
+  return res.status(out.status).json(out.payload);
 });
 
 app.post("/api/bra/refresh", async (req, res) => {
@@ -2079,6 +2087,7 @@ module.exports = {
   applyLiveGridPatch,
   stats,
   perfMonitor,
+  reportHandler,
   ignDem,
   REGIONS,
   samplePoint,
