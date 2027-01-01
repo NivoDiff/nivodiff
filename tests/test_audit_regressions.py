@@ -296,14 +296,19 @@ def test_webapp_node_server_and_frontend_non_regressions() -> None:
         assert(Math.abs(wEdge - 0.5) < 1e-6);
         assert(Math.abs(srv.continuousAspectFR(0.5) - Math.SQRT2) < 1e-6);
 
-        // 4. Pic Saint-Michel non-regression: uniform J+ forecast danger (or BRA 3 in legacy D3), ~15° 60m mean slope,
-        //    and finite outputs even if wind_dir is temporarily null!
+        // 4. Pic Saint-Michel non-regression: J+ forecast danger preserves any BERA altitude split delta (or BRA 3 in legacy D3),
+        //    ~15° 60m mean slope, and finite outputs even if wind_dir is temporarily null!
+        const ptLive = srv.samplePoint(45.09273, 5.61470, "live", "small_spaced", false);
         const ptD3 = srv.samplePoint(45.09273, 5.61470, "d3", "small_spaced", false);
         const ptFcst = srv.samplePoint(45.09273, 5.61470, "fcst", "small_spaced", false);
         assert(ptD3 && ptD3.massif === "Vercors");
         assert.strictEqual(ptD3.danger, ptFcst.danger);
         assert.strictEqual(ptD3.dLocal, ptFcst.dLocal);
-        const expFcstD = ptD3.forecast_mode === "snowpack_arome_jplus" ? ptD3.fcst_danger : 3;
+        const vLiveM = srv.bra.state.liveMassifs.find((m) => m.key === "vercors");
+        const vLiveRmax = Math.max(1, Math.min(5, Math.round(Number(vLiveM.rmax ?? vLiveM.r1 ?? 2))));
+        const expFcstD = ptD3.forecast_mode === "snowpack_arome_jplus"
+          ? Math.max(1, Math.min(5, ptLive.danger + (ptD3.fcst_danger - vLiveRmax)))
+          : 3;
         assert.strictEqual(ptD3.danger, expFcstD);
         assert.strictEqual(ptD3.bera_alt, null);
         assert(ptD3.slope >= 12 && ptD3.slope <= 21, `Unexpected Pic St-Michel slope: ${ptD3.slope}`);

@@ -148,19 +148,21 @@ jobs:
           # Wake Cloud Run cleanly if scaled to zero
           curl -fsS --max-time 30 "https://nivodiff.cloud.run/api/meta" > /dev/null || true
 
+          # Allow GitHub Releases CDN a few seconds to invalidate before polling Cloud Run
+          sleep 8
           RESP=""
-          for attempt in 1 2 3; do
-            echo "Attempt ${attempt}/3: POST /api/grids/refresh"
+          for attempt in 1 2 3 4 5 6; do
+            echo "Attempt ${attempt}/6: POST /api/grids/refresh"
             if RESP=$(curl -fsS --max-time 120 -X POST "https://nivodiff.cloud.run/api/grids/refresh"); then
               LIVE_PATCH=$(echo "$RESP" | jq -r '.gridSync.appliedPatchId // ""')
               if [ "$LIVE_PATCH" = "$EXPECTED_PATCH_ID" ]; then
                 break
               fi
-              echo "Cloud Run returned patch_id='${LIVE_PATCH}', expected '${EXPECTED_PATCH_ID}'; waiting 12s for CDN propagation..."
+              echo "Cloud Run returned patch_id='${LIVE_PATCH}', expected '${EXPECTED_PATCH_ID}'; waiting 15s for CDN propagation..."
             else
-              echo "Attempt ${attempt} failed, retrying in 12s..."
+              echo "Attempt ${attempt} failed, retrying in 15s..."
             fi
-            sleep 12
+            sleep 15
           done
 
           echo "$RESP" | jq '{updated, reason, snowpack_date, built_at_utc, nivose_date, nivose_stations_active, gridSync}'

@@ -105,6 +105,7 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     assert.ok(Math.abs(skill.bias - 0.333) < 0.002);
 
     // 7) perfMonitor tracks pure CPU tile latency separately from end-to-end IGN/queue wait
+    const todayIso = new Date().toISOString().slice(0, 10);
     const pm = createPerfMonitor({ reportPath: path.join(__dirname, "data", "perf_monitor.json") });
     for (let i = 1; i <= 10; i++) {
       // Simulate burst/IGN fetch wall time (up to 2500ms) while pure CPU render stays fast (~20-38ms)
@@ -119,14 +120,14 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
         upToDateCount: 36,
         windMultilevelCount: 36,
         meteoUpdated: true,
-        latestValidDate: "2026-12-29",
+        latestValidDate: todayIso,
         historyDaysStored: 10,
         forecastSkill: skill,
       },
       gridSync: { appliedPatchId: "test-patch" },
       ignStats: { cachedTiles: 12, hits: 45, misses: 12, errors: 0, lastFetchMs: 1120 },
-      snowpackDate: "2026-12-28",
-      nivoseDate: "2026-12-28",
+      snowpackDate: todayIso,
+      nivoseDate: todayIso,
       nivoseStationsActive: 27,
     });
     assert.strictEqual(snap.health.level, "ok");
@@ -141,8 +142,8 @@ def test_multilevel_wind_and_perf_monitor_node() -> None:
     const pmSlow = createPerfMonitor({ reportPath: path.join(__dirname, "data", "perf_monitor.json") });
     for (let i = 0; i < 10; i++) pmSlow.recordTile(650, false, 600);
     const snapSlow = pmSlow.getSnapshot({
-      braSync: { activeMassifCount: 36, upToDateCount: 36, windMultilevelCount: 36, meteoUpdated: true, latestValidDate: "2026-12-29" },
-      snowpackDate: "2026-12-28",
+      braSync: { activeMassifCount: 36, upToDateCount: 36, windMultilevelCount: 36, meteoUpdated: true, latestValidDate: todayIso },
+      snowpackDate: todayIso,
     });
     assert.strictEqual(snapSlow.health.level, "degraded");
 

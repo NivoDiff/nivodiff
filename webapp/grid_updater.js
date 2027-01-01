@@ -193,10 +193,14 @@ function createGridUpdater({ meta, regions, onApplyPatch, opts = {} }) {
       state.lastError = null;
       try {
         const reqHeaders = { Accept: "application/json" };
-        if (!force && state.manifestEtag) {
+        if (force) {
+          reqHeaders["Cache-Control"] = "no-cache";
+          reqHeaders["Pragma"] = "no-cache";
+        } else if (state.manifestEtag) {
           reqHeaders["If-None-Match"] = state.manifestEtag;
         }
-        const mRes = await fetchWithTimeout(`${baseUrl}/live_patch_manifest.json`, reqHeaders, manifestTimeoutMs);
+        const cbSuffix = force ? `?cb=${Date.now()}` : "";
+        const mRes = await fetchWithTimeout(`${baseUrl}/live_patch_manifest.json${cbSuffix}`, reqHeaders, manifestTimeoutMs);
         if (mRes.status === 304) {
           state.status = state.appliedPatchId ? "ok" : "baseline";
           return { updated: false, reason: "not_modified", gridSync: getSyncSummary() };
@@ -222,7 +226,8 @@ function createGridUpdater({ meta, regions, onApplyPatch, opts = {} }) {
         // Stage and verify ALL regional payloads sequentially before touching any live SharedArrayBuffer
         const staged = new Map();
         for (const rm of manifest.regions) {
-          const aRes = await fetchWithTimeout(`${baseUrl}/${rm.file}`, {}, assetTimeoutMs);
+          const assetHeaders = force ? { "Cache-Control": "no-cache" } : {};
+          const aRes = await fetchWithTimeout(`${baseUrl}/${rm.file}${cbSuffix}`, assetHeaders, assetTimeoutMs);
           if (!aRes.ok) {
             throw new Error(`Asset ${rm.file} HTTP ${aRes.status}`);
           }

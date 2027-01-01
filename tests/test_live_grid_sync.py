@@ -161,7 +161,7 @@ let return304 = false;
 let overrideDate = null;
 
 async function mockFetch(url, reqOpts) {
-  const name = path.basename(url);
+  const name = path.basename(String(url).split("?")[0]);
   if (name === "live_patch_manifest.json") {
     if (return304 && reqOpts && reqOpts.headers && reqOpts.headers["If-None-Match"] === '"v1"') {
       return { status: 304, ok: false, headers: new Map() };
